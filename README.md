@@ -131,3 +131,8 @@ Light bounced between surfaces is calculated beforehand in Blender.
 Trees, rocks, surfaces, props and sky from [Poly Haven](https://polyhaven.com), CC0. `tools/scenery/fetch.py` lists them.
 
 The cage and panels of the rock buggy: "SCX24 Buggy" by 1_24Buddy, [Printables](https://www.printables.com/model/1156782-scx24-buggy), CC BY 4.0, simplified and scaled to 95 %.
+
+## License
+
+[MIT](LICENSE), except for the rock buggy's cage and panels (`web/trucks-buggy-mesh.js`), which stay under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The Poly Haven scans are CC0.
