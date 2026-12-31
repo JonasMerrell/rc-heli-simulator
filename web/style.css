@@ -1,0 +1,65 @@
+@font-face { font-family: "Barlow Semi Condensed"; font-weight: 400; src: url("FONT400") format("woff2"); }
+@font-face { font-family: "Barlow Semi Condensed"; font-weight: 600 700; src: url("FONT600") format("woff2"); }
+:root { --ink: #f1f4ec; --dim: #aab3a4; --panel: rgba(18, 23, 20, .9); --line: rgba(255, 255, 255, .13); --go: #b4f000; --warn: #ffb020; --bad: #ff5a47; color-scheme: dark; }
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; overflow: hidden; background: #3f5a36; color: var(--ink); font: 400 17px/1.4 "Barlow Semi Condensed", "Arial Narrow", sans-serif; touch-action: none; }
+[hidden] { display: none !important; }
+#view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+button, select, input { font: inherit; color: inherit; }
+button { cursor: pointer; background: rgba(255, 255, 255, .08); border: 1px solid var(--line); border-radius: 6px; padding: 8px 14px; min-height: 40px; }
+button:hover { background: rgba(255, 255, 255, .16); }
+:focus-visible { outline: 2px solid var(--go); outline-offset: 2px; }
+button.go { background: var(--go); border-color: var(--go); color: #10140a; font-weight: 600; }
+#load { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 12px 20px; background: var(--panel); border-radius: 8px; }
+
+#menu { position: fixed; inset: 0 auto 0 0; width: min(410px, 100%); background: var(--panel); padding: calc(24px + env(safe-area-inset-top)) 22px 0 calc(22px + env(safe-area-inset-left)); display: flex; flex-direction: column; gap: 16px; }
+#menu h1 { font-size: 34px; font-weight: 600; line-height: 1; }
+#craft { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+#craft button { text-align: left; padding: 9px 10px; border-width: 2px; line-height: 1.2; white-space: nowrap; } #craft b { display: block; font-size: 21px; font-weight: 600; } #craft span { color: var(--dim); }
+#craft [aria-pressed=true] { border-color: var(--go); background: rgba(180, 240, 0, .1); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+#status { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; } #radio, #full-help { color: var(--dim); } #full-help { margin-top: 8px; }
+.full { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; } .full svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+nav { display: flex; gap: 20px; border-bottom: 1px solid var(--line); }
+nav button { background: none; border: 0; border-bottom: 3px solid transparent; border-radius: 0; padding: 6px 0; color: var(--dim); font-weight: 600; }
+nav button:hover { background: none; color: var(--ink); }
+nav button[aria-selected=true] { color: var(--ink); border-color: var(--go); }
+#menu section { overflow-y: auto; flex: 1; min-height: 0; margin: 0 -22px; padding: 2px 22px 28px; touch-action: pan-y; }
+#menu h2 { font-size: 17px; font-weight: 600; margin: 20px 0 8px; }
+#menu h2:first-child { margin-top: 0; }
+#menu section p { color: var(--dim); max-width: 46ch; }
+.lesson { display: grid; grid-template-columns: 26px 1fr auto; align-items: baseline; gap: 0 8px; width: 100%; text-align: left; background: none; border: 0; border-top: 1px solid var(--line); border-radius: 0; padding: 10px 0; }
+.lesson:hover { background: rgba(255, 255, 255, .06); }
+.lesson b { font-weight: 600; } .lesson span { color: var(--dim); font-variant-numeric: tabular-nums; } .lesson small { grid-column: 2 / 4; color: var(--dim); font-size: 15px; }
+.lesson.done span:first-child { color: var(--go); }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.row { display: grid; grid-template-columns: 1fr 170px; align-items: center; gap: 12px; min-height: 44px; border-top: 1px solid var(--line); padding: 5px 0; }
+.row small { grid-column: 1 / 3; color: var(--dim); font-size: 15px; line-height: 1.3; padding-bottom: 5px; }
+.row select { background: #232a25; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; width: 100%; }
+.row label output { color: var(--dim); margin-left: 6px; font-variant-numeric: tabular-nums; }
+input[type=range] { width: 100%; accent-color: var(--go); }
+table { border-collapse: collapse; width: 100%; } td { border-top: 1px solid var(--line); padding: 7px 0; } td:first-child { font-weight: 600; width: 42%; }
+
+#hud { position: fixed; inset: 0; pointer-events: none; text-shadow: 0 1px 3px rgba(0, 0, 0, .75); }
+#hud button { pointer-events: auto; }
+#brief { position: absolute; top: 18px; left: 50%; transform: translateX(-50%); text-align: center; width: min(600px, calc(100% - 32px)); }
+#task { font-size: 25px; font-weight: 600; line-height: 1.2; } #hint { font-size: 18px; margin-top: 3px; }
+#bar { height: 6px; width: 260px; max-width: 70%; margin: 10px auto 0; background: rgba(0, 0, 0, .45); border-radius: 3px; overflow: hidden; }
+#bar i { display: block; height: 100%; width: 0; background: var(--ink); } #bar.in i { background: var(--go); }
+#data { position: absolute; left: 22px; bottom: 20px; display: grid; grid-template-columns: auto auto; gap: 1px 12px; font-variant-numeric: tabular-nums; }
+#data dt { opacity: .85; } #data dd { font-weight: 600; } #data .low { color: var(--warn); } #data .bad { color: var(--bad); }
+#sticks { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); width: 220px; height: 105px; }
+#speed { position: absolute; right: 20px; bottom: 70px; width: 250px; display: flex; align-items: center; gap: 10px; pointer-events: auto; font-weight: 600; } #speed[hidden] { display: none; } #speed input { flex: 1; min-width: 0; height: 28px; } #speed output { width: 44px; text-align: right; font-variant-numeric: tabular-nums; }
+#buttons { position: absolute; right: 20px; bottom: 20px; display: flex; gap: 8px; }
+#buttons button { background: rgba(18, 23, 20, .65); text-shadow: none; } #b-hold.on { background: var(--bad); border-color: var(--bad); color: #180503; font-weight: 600; }
+#result { position: fixed; left: 50%; top: 24%; transform: translateX(-50%); width: min(440px, calc(100% - 32px)); background: var(--panel); border-radius: 10px; padding: 20px 22px; }
+#result h2 { font-size: 26px; font-weight: 600; line-height: 1.15; } #result p { margin: 6px 0 16px; } #result div { display: flex; gap: 10px; }
+.gimbal { position: fixed; bottom: 70px; width: min(42vw, 210px); aspect-ratio: 1; border: 1px solid rgba(255, 255, 255, .35); background: rgba(18, 23, 20, .35); border-radius: 14px; touch-action: none; }
+#g-left { left: max(14px, env(safe-area-inset-left)); } #g-right { right: max(14px, env(safe-area-inset-right)); }
+.gimbal i { position: absolute; width: 54px; height: 54px; margin: -27px; border-radius: 50%; background: rgba(241, 244, 236, .8); left: 50%; top: 50%; pointer-events: none; }
+.touch #sticks { display: none; } .touch #data { bottom: auto; top: calc(150px + env(safe-area-inset-top)); left: 14px; font-size: 15px; } .touch #task { font-size: 20px; } .touch #hint { font-size: 16px; }
+@media (max-width: 700px) { #data { font-size: 15px; bottom: 130px; } #buttons { right: 12px; bottom: 14px; } #sticks { left: 12px; transform: none; width: 160px; height: 76px; } }
+.touch .gimbal { bottom: 14px; } .touch #buttons { flex-wrap: wrap; justify-content: flex-end; max-width: calc(100% - 28px); top: max(14px, env(safe-area-inset-top)); bottom: auto; right: max(14px, env(safe-area-inset-right)); } .touch #brief { width: calc(100% - 32px); top: calc(62px + env(safe-area-inset-top)); }
+.touch #speed { bottom: auto; top: calc(146px + env(safe-area-inset-top)); right: max(14px, env(safe-area-inset-right)); width: 210px; }
+@media (max-width: 700px) { body:not(.touch) #speed { right: 12px; bottom: 62px; width: 210px; } }
+@media (max-height: 500px) { .touch #speed { top: calc(64px + env(safe-area-inset-top)); } .touch #data { display: none; } .touch #brief { top: 10px; left: max(16px, env(safe-area-inset-left)); width: calc(100% - 370px); transform: none; text-align: left; } .touch #bar { margin-left: 0; } .gimbal { width: 190px; } }

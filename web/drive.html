@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="<!--NAME-->">
+<title><!--NAME--></title>
+<link rel="icon" href="<!--ICON-->">
+<style>/*STYLE*/</style>
+</head>
+<body>
+<canvas id="view" aria-label="The map with your truck"></canvas>
+<div id="hud" hidden>
+  <div id="brief"><p id="hint" role="status"></p></div>
+  <dl id="data"></dl>
+  <canvas id="sticks" width="440" height="210" aria-hidden="true"></canvas>
+  <label id="speed"><span>Speed</span><input type="range" min="20" max="200" step="5" aria-label="Truck speed"><output></output></label>
+  <div id="buttons"><button class="full" aria-label="Full screen" title="Full screen" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path/></svg></button><button id="b-gear">Low gear</button><button id="b-lamps" aria-pressed="false">Lights</button><button id="b-view">View</button><button id="b-lift">Pick up</button><button id="b-reset">Restart</button><button id="b-menu">Menu</button></div>
+</div>
+<div class="gimbal" id="g-left" hidden><i></i></div>
+<div class="gimbal" id="g-right" hidden><i></i></div>
+<main id="menu">
+  <header><h1>Rock Crawler</h1><div id="status"><p id="radio"></p><button class="full" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path/></svg><span>Full screen</span></button></div><p id="full-help" role="status" hidden></p></header>
+  <nav role="tablist"><button data-tab="drive" aria-selected="true">Drive</button><button data-tab="garage" aria-selected="false">Garage</button><button data-tab="setup" aria-selected="false">Setup</button><button data-tab="radio-tab" aria-selected="false">Radio</button><button data-tab="help" aria-selected="false">Controls</button></nav>
+  <section id="drive"></section>
+  <section id="garage" hidden></section>
+  <section id="setup" hidden></section>
+  <section id="radio-tab" hidden></section>
+  <section id="help" hidden></section>
+  <footer><button id="go" class="go">Drive</button></footer>
+</main>
+<p id="load" role="status">Loading…</p>
+<!--ASSETS-->
+<script type="module">/*SCRIPT*/</script>
+</body>
+</html>

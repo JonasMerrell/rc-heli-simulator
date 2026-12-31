@@ -1,0 +1,221 @@
+namespace heli
+
+/// A Tiny Twig with the simulator's normal rates, in calm air and open space.
+priv fn twig() -> Sim {
+    Sim {
+        cfg_plane: 1.0, cfg_roll_rate: 600.0 * RAD, cfg_pitch_rate: 320.0 * RAD, cfg_throw: 28.0 * RAD, cfg_expo: 0.3, cfg_ceiling: 120.0
+        cfg_limit: 500.0
+    }
+}
+
+priv fn Sim.fly(mut s: Sim, seconds: f64) {
+    let n = (seconds / H).to_u64()
+    for _i in 0..n { s.tick() }
+}
+
+/// Just handed over by the instructor in level flight, sticks where the handover wants them.
+priv fn cruising() -> Sim {
+    let s = twig()
+    s.start(0, true)
+    s.in_coll = s.hover_stick
+    for _i in 0..40000u64 {
+        if s.handover < 0.5 { break }
+        s.tick()
+    }
+    s
+}
+
+test "the Tiny Twig sits still on its wheels and tail" {
+    let s = twig()
+    s.in_coll = -1.0
+    s.start(0, false)
+    s.fly(3.0)
+    assert s.contacts == 3.0 && s.crash == 0.0
+    assert s.vel.length() < 0.02
+    assert s.nose() > 0.15 && s.nose() < 0.3
+}
+
+test "full power on the ground pulls about as hard as the plane weighs" {
+    let s = twig()
+    s.start(0, false)
+    s.in_coll = 1.0
+    s.fly(0.6)
+    assert s.thrust > 0.85 * P_MASS * G && s.thrust < 1.2 * P_MASS * G
+}
+
+test "it flies itself level for a few seconds with the sticks centred" {
+    let s = cruising()
+    assert s.handover == 0.0
+    let y = s.pos.y
+    s.fly(4.0)
+    assert std.f64.abs(s.pos.y - y) < 4.0
+    assert std.f64.abs(s.bank()) < 0.35
+    assert s.airspeed > 7.0 && s.airspeed < 10.0
+}
+
+test "each stick turns it the right way" {
+    let right = cruising()
+    right.in_roll = 0.6
+    right.fly(0.4)
+    assert right.bank() > 0.2
+    let up = cruising()
+    up.in_pitch = -0.6
+    up.fly(0.4)
+    assert up.nose() > cruising().nose() + 0.1
+    let yaw = cruising()
+    let before = yaw.heading()
+    yaw.in_yaw = 0.8
+    yaw.fly(0.5)
+    assert wrap_angle(yaw.heading() - before) < -0.05
+}
+
+/// Level at full throttle, where the roll and pitch rates are set.
+priv fn flat_out() -> Sim {
+    let s = cruising()
+    s.pos.y = 60.0
+    s.in_coll = 1.0
+    for _i in 0..10000u64 {
+        s.in_pitch = std.f64.clamp(0.08 * s.vel.y, -0.15, 0.15)
+        s.tick()
+    }
+    s
+}
+
+test "full stick rolls and pitches it at the rates that are set" {
+    for step in 0..2u64 {
+        let k = 0.6 + 0.4 * step.to_f64()
+        let s = flat_out()
+        s.cfg_roll_rate *= k
+        s.in_pitch = 0.0
+        s.in_roll = 1.0
+        s.fly(0.6)
+        let roll = -s.omega.z / s.cfg_roll_rate
+        assert roll > 0.8 && roll < 1.2
+        let p = flat_out()
+        p.cfg_pitch_rate *= 0.7 + 0.3 * step.to_f64()
+        p.in_pitch = -1.0
+        let best: f64 = 0.0
+        for _i in 0..1000u64 { p.tick()
+            best = std.f64.max(best, p.omega.x) }
+        let pitch = best / p.cfg_pitch_rate
+        assert pitch > 0.8 && pitch < 1.2
+    }
+}
+
+test "slow flight with full up elevator stalls the wing" {
+    let s = cruising()
+    s.in_coll = -1.0
+    s.in_pitch = -1.0
+    let worst: f64 = 0.0
+    for _i in 0..6000u64 {
+        s.tick()
+        worst = std.f64.max(worst, s.stall)
+    }
+    assert worst > 0.4
+}
+
+test "with the motor cut it glides several metres for each metre it sinks" {
+    let s = cruising()
+    s.pos.y = 60.0
+    s.in_hold = 1.0
+    s.fly(2.0)
+    let from = s.pos
+    s.fly(6.0)
+    let d = s.pos.sub(from)
+    let ratio = sqrt(d.x * d.x + d.z * d.z) / -d.y
+    assert ratio > 4.5 && ratio < 10.0
+}
+
+test "diving into the ground breaks it" {
+    let s = cruising()
+    s.in_pitch = 1.0
+    s.fly(0.6)
+    // Held any longer it bunts right round and climbs away again.
+    s.in_pitch = 0.0
+    s.fly(3.0)
+    assert s.crash > 0.0
+}
+
+test "the instructor can fly every airplane lesson, calm or windy" {
+    for windy in 0..2u64 {
+        for id in 21..26u64 {
+            let s = twig()
+            s.cfg_wind = 3.0 * windy.to_f64()
+            s.cfg_wind_dir = 1.0
+            s.cfg_gust = 0.3
+            s.start(id, true)
+            for _i in 0..60000u64 {
+                if s.handover < 0.5 { break }
+                s.in_coll = s.hover_stick
+                s.tick()
+            }
+            assert s.handover == 0.0
+            s.auto_coll = 1.0
+            s.auto_cyc = 1.0
+            s.auto_pitch = 1.0
+            for _i in 0..300000u64 {
+                if s.done > 0.5 { break }
+                s.tick()
+            }
+            assert s.done == 1.0 && s.crash == 0.0
+        }
+    }
+}
+
+test "the instructor can fly every upside-down airplane lesson" {
+    for id in 29..33u64 {
+        let s = twig()
+        s.start(id, true)
+        for _i in 0..60000u64 {
+            if s.handover < 0.5 { break }
+            s.in_coll = s.hover_stick
+            s.in_pitch = s.hover_pitch
+            s.tick()
+        }
+        assert s.handover == 0.0
+        s.auto_coll = 1.0
+        s.auto_cyc = 1.0
+        s.auto_pitch = 1.0
+        for _i in 0..200000u64 {
+            if s.done > 0.5 { break }
+            s.tick()
+        }
+        assert s.done == 1.0 && s.crash == 0.0
+    }
+}
+
+test "on its back the airplane needs a push to stay up" {
+    let hold = twig()
+    hold.start(32, true)
+    for _i in 0..20000u64 {
+        if hold.handover < 0.5 { break }
+        hold.in_coll = hold.hover_stick
+        hold.in_pitch = hold.hover_pitch
+        hold.tick()
+    }
+    assert hold.handover == 0.0 && hold.in_pitch > 0.15
+    let y = hold.pos.y
+    hold.fly(1.0)
+    let held = hold.pos.y - y
+    hold.in_pitch = 0.0
+    hold.fly(1.0)
+    assert held > -1.0 && hold.pos.y < y + held - 1.5
+}
+
+/// Whatever the sticks do, the state stays finite and nothing sinks through the ground.
+test "wild sticks never break the airplane" (seed: u64, mut random: std.Tape) {
+    let s = twig()
+    s.start(0, true)
+    s.handover = 0.0
+    s.cfg_wind = random.pick(8).to_f64()
+    s.cfg_gust = 0.3
+    for _i in 0..8u64 {
+        s.in_coll = random.pick(201).to_f64() / 100.0 - 1.0
+        s.in_roll = random.pick(201).to_f64() / 100.0 - 1.0
+        s.in_pitch = random.pick(201).to_f64() / 100.0 - 1.0
+        s.in_yaw = random.pick(201).to_f64() / 100.0 - 1.0
+        s.fly(0.25)
+        assert std.f64.is_finite(s.pos.x + s.pos.y + s.pos.z + s.omega.x + s.rotor + s.quat.w)
+        assert s.pos.y > -0.15 && s.vel.length() < 45.0
+    }
+}

@@ -1,0 +1,224 @@
+namespace heli
+
+/// A part of the airframe that can touch things, in skid-level axes (mm, from the mast at skid
+/// height, z to the rear), and which kind of crash it causes: 0 skid, 3 body, 4 tail.
+@derive(Copy)
+pub struct Touch { pub x: f64, pub y: f64, pub z: f64, pub kind: u64 }
+
+const TOUCHES: [Touch; 9] = [
+    Touch { x: 27.0, y: 0.0, z: -28.0, kind: 0 },
+    Touch { x: -27.0, y: 0.0, z: -28.0, kind: 0 },
+    Touch { x: 27.0, y: 0.0, z: 27.0, kind: 0 },
+    Touch { x: -27.0, y: 0.0, z: 27.0, kind: 0 },
+    Touch { x: 0.0, y: 38.0, z: -81.0, kind: 3 },
+    Touch { x: 0.0, y: 18.0, z: 194.0, kind: 4 },
+    Touch { x: 0.0, y: 85.0, z: 180.0, kind: 4 },
+    Touch { x: 0.0, y: 92.0, z: 0.0, kind: 3 },
+    Touch { x: 0.0, y: 72.0, z: -10.0, kind: 3 },
+]
+
+/// Skid-level millimetres to body axes in metres from the centre of gravity.
+pub fn to_body(x: f64, y: f64, z: f64) -> Vec3 {
+    let p = Vec3.new(x * 0.001, y * 0.001 - CG_H, z * 0.001 - 0.0041)
+    Rot.about_x(MAST_TILT).turn(p)
+}
+
+pub fn Sim.crash_with(mut s: Sim, kind: f64, speed: f64) {
+    if s.crash > 0.0 { return }
+    s.crash = kind
+    s.crash_speed = speed
+    s.crash_time = s.time
+}
+
+/// The force of the ground on one point moving at `v`, `depth` below the surface.
+pub fn ground_push(depth: f64, v: Vec3, k: f64, c: f64, grip: f64) -> Vec3 {
+    let n = std.f64.max(k * depth - c * v.y, 0.0)
+    let slide = sqrt(v.x * v.x + v.z * v.z)
+    let f = std.f64.min(grip * n, 12.0 * slide) / std.f64.max(slide, 0.0001)
+    Vec3.new(-f * v.x, n, -f * v.z)
+}
+
+/// Mean wind plus gusts, weaker close to the ground.
+priv fn Sim.step_wind(mut s: Sim, dt: f64) {
+    let sigma = s.cfg_gust * s.cfg_wind
+    let k = std.f64.min(dt / 1.1, 1.0)
+    let kick = sigma * sqrt(6.0 * k)
+    s.gust.x += -s.gust.x * k + kick * s.noise()
+    s.gust.y += -s.gust.y * k + 0.35 * kick * s.noise()
+    s.gust.z += -s.gust.z * k + kick * s.noise()
+    let h = std.f64.max(s.pos.y, 0.0)
+    let shear = std.f64.min(0.35 + 0.3 * std.f64.ln(1.0 + 2.0 * h), 1.2)
+    let mean = Vec3.new(-std.f64.sin(s.cfg_wind_dir), 0.0, -std.f64.cos(s.cfg_wind_dir)).scale(s.cfg_wind)
+    s.wind = mean.add(s.gust).scale(shear)
+}
+
+/// One 2 kHz step of the whole model.
+pub fn Sim.tick(mut s: Sim) {
+    let dt = H
+    s.time += dt
+    s.step_wind(dt)
+    if s.cfg_plane > 1.5 {
+        s.tick_crawler(dt)
+        if sqrt(s.pos.x * s.pos.x + s.pos.z * s.pos.z) > s.cfg_limit { s.crash_with(12.0, s.vel.length()) }
+        return
+    }
+    if s.cfg_plane > 0.5 {
+        s.tick_plane(dt)
+        s.step_limits()
+        s.step_lesson(dt)
+        return
+    }
+    s.step_control(dt)
+    let motor = s.step_power(dt)
+
+    let inv = s.quat.inverse()
+    let u = inv.turn(s.vel.sub(s.wind))
+    let mast = s.quat.turn(Vec3.Y)
+    let hub = s.pos.add(mast.scale(HUB_H))
+    let load = s.step_rotor(u, mast.y, hub.y, dt)
+    let force = load.force
+    let moment = load.moment
+
+    // Torque reaction of the direct-drive motor swings the nose left; the tail pushes it back.
+    moment.y += motor
+    let slip = u.x + s.omega.y * TAIL_L - s.omega.z * TAIL_H
+    let spin = std.f64.max(s.tail, 50.0)
+    let push = TAIL_KT * s.tail * s.tail * std.f64.clamp(1.0 + slip / (TAIL_J * spin), -0.4, 1.8)
+    force.x -= push
+    moment.y -= push * TAIL_L
+    moment.z += push * TAIL_H
+
+    // Airframe drag, with the side area centred behind the mast so the tail weathervanes.
+    let sp = u.length()
+    let d = 0.5 * RHO * sp
+    let side = -d * 0.006 * u.x
+    force.x += side
+    force.y -= d * 0.004 * u.y
+    force.z -= d * 0.0022 * u.z
+    moment.y += 0.03 * side
+    moment = moment.sub(s.omega.scale(0.00001))
+
+    let f = s.quat.turn(force)
+    f.y -= MASS * G
+
+    // Ground.
+    let touching: f64 = 0.0
+    let wreck = Vec3.ZERO
+    if s.pos.y < 0.35 {
+        for i in 0..TOUCHES.len() {
+            let t = TOUCHES[i]
+            let b = to_body(t.x, t.y, t.z)
+            let r = s.quat.turn(b)
+            let y = s.pos.y + r.y
+            if y < 0.0 {
+                let v = s.vel.add(s.quat.turn(s.omega.cross(b)))
+                let hit = -v.y
+                if t.kind == 0 {
+                    if touching == 0.0 && s.contacts == 0.0 { s.touch_speed = hit }
+                    touching += 1.0
+                    if hit > 3.0 { s.crash_with(2.0, hit) }
+                } else if hit > (if t.kind == 4 { 2.2 } else { 1.0 }) {
+                    s.crash_with(t.kind.to_f64(), hit)
+                }
+                let p = ground_push(-y, v, 420.0, 2.2, 0.55)
+                f = f.add(p)
+                wreck = wreck.add(r.cross(p))
+            }
+        }
+        // Lowest point of the rotor disc.
+        let n = s.quat.turn(Vec3.new(s.flap_x, 1.0, s.flap_z)).unit()
+        let down = n.scale(n.y).sub(Vec3.Y).unit()
+        let tip = hub.sub(s.pos).add(down.scale(ROTOR_R))
+        let y = s.pos.y + tip.y
+        if y < 0.0 {
+            if s.rotor > 60.0 {
+                s.crash_with(1.0, s.rotor * ROTOR_R)
+                // The blades dig in: the head stops and kicks the airframe around.
+                let hit = std.f64.min(s.rotor / 400.0, 1.2)
+                s.rotor *= 0.25
+                s.vel.y += 0.7 * hit
+                s.vel.x += 0.9 * hit * s.noise()
+                s.vel.z += 0.9 * hit * s.noise()
+                s.omega.x += 14.0 * hit * s.noise()
+                s.omega.y -= 12.0 * hit
+                s.omega.z += 14.0 * hit * s.noise()
+            }
+            let local = inv.turn(tip)
+            let v = s.vel.add(s.quat.turn(s.omega.cross(local)))
+            let p = ground_push(-y, v, 120.0, 0.8, 0.5)
+            f = f.add(p)
+            wreck = wreck.add(tip.cross(p))
+        }
+    }
+    if s.near_n > 0.0 {
+        s.perch = 0.0
+        for i in 0..TOUCHES.len() {
+            let t = TOUCHES[i]
+            let h = s.hit_solids(to_body(t.x, t.y, t.z), t.kind == 0, if t.kind == 3 { 1.0 } else { 1.5 })
+            f = f.add(h.force)
+            wreck = wreck.add(h.moment)
+        }
+        // Four points of the rotor's rim, at a new angle every step.
+        for i in 0..4u64 {
+            let a = s.time / H * 0.7 + i.to_f64() * 1.5707963267948966
+            let rim = Vec3.new(ROTOR_R * std.f64.cos(a), HUB_H, ROTOR_R * std.f64.sin(a))
+            rim.y -= s.flap_x * rim.x + s.flap_z * rim.z
+            let d = s.inside_solid(s.pos.add(s.quat.turn(rim)))
+            if d.depth <= 0.0 { continue }
+            if s.rotor > 60.0 {
+                s.crash_with(if d.leaves { 11.0 } else { 13.0 }, s.rotor * ROTOR_R)
+                let hit = std.f64.min(s.rotor / 400.0, 1.2)
+                s.rotor *= if d.leaves { 0.9 } else { 0.25 }
+                if !d.leaves {
+                    s.vel = s.vel.add(d.out.scale(0.9 * hit))
+                    s.omega.x += 14.0 * hit * s.noise()
+                    s.omega.y -= 12.0 * hit
+                    s.omega.z += 14.0 * hit * s.noise()
+                }
+            } else if !d.leaves {
+                let p = surface_push(d.depth, d.out, s.vel, 60.0, 0.6, 0.4)
+                f = f.add(p)
+                wreck = wreck.add(s.quat.turn(rim).cross(p))
+            }
+        }
+        touching += s.perch
+    }
+    s.contacts = touching
+    if touching == 0.0 && s.crash == 0.0 { s.air_time += dt }
+    moment = moment.add(inv.turn(wreck))
+
+    // Rigid body, semi-implicit Euler.
+    s.vel = s.vel.add(f.scale(dt / MASS))
+    let w = s.omega
+    s.omega = Vec3.new(
+        w.x + dt * (moment.x - (I_ROLL - I_YAW) * w.y * w.z) / I_PITCH,
+        w.y + dt * (moment.y - (I_PITCH - I_ROLL) * w.z * w.x) / I_YAW,
+        w.z + dt * (moment.z - (I_YAW - I_PITCH) * w.x * w.y) / I_ROLL,
+    )
+    s.omega.x = clip(s.omega.x, 40.0)
+    s.omega.y = clip(s.omega.y, 40.0)
+    s.omega.z = clip(s.omega.z, 40.0)
+    s.pos = s.pos.add(s.vel.scale(dt))
+    s.quat = s.quat.spin(s.omega, dt)
+
+    s.step_limits()
+    s.step_lesson(dt)
+}
+
+/// Size of `Sim` in bytes, so the page can check its generated layout.
+@export("heli_size")
+pub fn export_size() -> u32 { std.mem.size_of<Sim>().to_u32() }
+
+/// Starts free flight (`lesson` 0) or a lesson. `airborne` starts free flight in a hover.
+@export("heli_start")
+pub fn export_start(mut s: Sim, lesson: u32, airborne: u32) { s.start(lesson.to_u64(), airborne != 0) }
+
+/// Advances the simulation by `dt` seconds of real time.
+@export("heli_step")
+pub fn export_step(mut s: Sim, dt: f64) {
+    s.acc = std.f64.min(s.acc + dt, 0.1)
+    while s.acc >= H {
+        s.tick()
+        s.acc -= H
+    }
+}

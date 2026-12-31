@@ -1,0 +1,239 @@
+namespace heli
+
+priv fn truck() -> Sim {
+    Sim { cfg_plane: 2.0, cfg_steer: 0.6, cfg_grip: 1.05, cfg_expo: 0.4, cfg_limit: 500.0, cfg_ceiling: 40.0 }
+}
+
+/// Fills the ground under the truck from a height function, as the page does, and drives on.
+priv fn Sim.drive(mut s: Sim, seconds: f64, land: fn(f64, f64) -> f64) {
+    let n = (seconds / 0.02).to_u64()
+    for _i in 0..n {
+        s.patch_x = std.f64.floor(s.pos.x / CELL) * CELL - 0.32
+        s.patch_z = std.f64.floor(s.pos.z / CELL) * CELL - 0.32
+        for j in 0..PATCH {
+            for i in 0..PATCH { s.patch[j * PATCH + i] = land(s.patch_x + i.to_f64() * CELL, s.patch_z + j.to_f64() * CELL) }
+        }
+        for _k in 0..40u64 { s.tick() }
+    }
+}
+
+priv fn Sim.stand(mut s: Sim, x: f64, z: f64, hdg: f64) {
+    s.start(0, false)
+    s.start_crawler(x, z, hdg)
+}
+
+priv fn level(_x: f64, _z: f64) -> f64 { 0.0 }
+/// A slope that rises away from the pilot, about 35 degrees.
+priv fn hill(_x: f64, z: f64) -> f64 { std.f64.max(-z * 0.7, 0.0) }
+/// About 60 degrees: more than rubber holds.
+priv fn wall(_x: f64, z: f64) -> f64 { std.f64.max(-z * 1.75, 0.0) }
+/// Rises to the right, about 24 degrees, then about 52.
+priv fn bank(x: f64, _z: f64) -> f64 { x * 0.45 }
+priv fn steep_bank(x: f64, _z: f64) -> f64 { x * 1.3 }
+/// A ledge 3 cm high across the way.
+priv fn ledge(_x: f64, z: f64) -> f64 { if z < -0.3 { 0.03 } else { 0.0 } }
+/// A rock under the right wheels only.
+priv fn bump(x: f64, z: f64) -> f64 { if x > 0.01 && z < -0.05 { 0.025 } else { 0.0 } }
+
+test "the crawler stands still at the height it was drawn" {
+    let s = truck()
+    s.stand(0.0, 0.0, 0.0)
+    s.drive(1.5, level)
+    assert s.contacts == 4.0 && s.crash == 0.0
+    assert s.vel.length() < 0.001
+    assert near_to(s.pos.y, C_CG_H, 0.0015)
+    assert std.f64.abs(s.front_y) < 0.001 && std.f64.abs(s.rear_y) < 0.001
+}
+
+test "full throttle on the flat is a jog, not a race" {
+    let s = truck()
+    s.stand(0.0, 0.0, 0.0)
+    s.in_pitch = 1.0
+    s.drive(3.0, level)
+    assert s.vel.z < -1.3 && s.vel.z > -2.0
+    assert std.f64.abs(s.pos.x) < 0.05
+}
+
+test "steering right turns it right, forwards, and reversing swings the tail right" {
+    let s = truck()
+    s.stand(0.0, 0.0, 0.0)
+    s.in_pitch = 0.5
+    s.in_roll = 1.0
+    s.drive(1.0, level)
+    assert s.pos.x > 0.02 && s.heading() < -0.3
+    let b = truck()
+    b.stand(0.0, 0.0, 0.0)
+    b.in_pitch = -0.5
+    b.in_roll = 1.0
+    b.drive(1.0, level)
+    assert b.pos.z > 0.05 && b.pos.x > 0.02 && b.heading() > 0.3
+}
+
+test "the drag brake holds it on a steep slope" {
+    let s = truck()
+    s.stand(0.0, -1.0, 0.0)
+    s.quat = Rot.about_x(0.61)
+    s.drive(1.0, hill)
+    let z = s.pos.z
+    s.drive(3.0, hill)
+    assert std.f64.abs(s.pos.z - z) < 0.01
+    assert s.contacts == 4.0
+}
+
+test "it climbs 35 degrees but not 60" {
+    let s = truck()
+    s.stand(0.0, 0.3, 0.0)
+    s.in_pitch = 0.6
+    s.drive(3.0, hill)
+    assert s.pos.y > 0.3
+    let t = truck()
+    t.stand(0.0, 0.3, 0.0)
+    t.in_pitch = 0.6
+    t.drive(3.0, wall)
+    assert t.pos.y < 0.3
+}
+
+test "it stays on its wheels on a side slope, until that gets too steep" {
+    let s = truck()
+    s.stand(0.0, 0.0, 0.0)
+    s.quat = Rot.about_z(0.42)
+    s.drive(2.0, bank)
+    assert s.up_y() > 0.8 && s.contacts == 4.0
+    let t = truck()
+    t.stand(0.0, 0.0, 0.0)
+    t.quat = Rot.about_z(0.91)
+    t.drive(2.0, steep_bank)
+    assert t.up_y() < 0.3
+}
+
+test "it crawls up a 3 cm ledge" {
+    let s = truck()
+    s.stand(0.0, 0.0, 0.0)
+    s.in_pitch = 0.5
+    s.drive(3.0, ledge)
+    assert s.pos.z < -0.6 && s.up_y() > 0.95
+}
+
+test "the axles tilt so that all four wheels stay on uneven ground" {
+    let s = truck()
+    s.stand(0.0, 0.0, 0.0)
+    s.drive(1.5, bump)
+    assert s.contacts == 4.0
+    assert s.front_tilt > 0.05 && s.front_tilt > s.rear_tilt
+}
+
+test "picking it up puts it back on its wheels" {
+    let s = truck()
+    s.stand(0.0, 0.0, 0.0)
+    s.drive(2.0, level)
+    s.quat = Rot.about_z(3.1)
+    s.pos.y = 0.12
+    s.drive(2.0, level)
+    assert s.rolled > 0.5
+    s.in_right = 1.0
+    s.drive(0.5, level)
+    assert s.up_y() > 0.99 && s.contacts == 4.0
+    assert s.rescues == 1.0
+}
+
+test "high gear is faster, low gear is slower, and both still climb" {
+    let low = truck()
+    low.cfg_gear = 0.6
+    low.stand(0.0, 0.0, 0.0)
+    low.in_pitch = 1.0
+    low.drive(3.0, level)
+    let high = truck()
+    high.cfg_gear = 1.5
+    high.stand(0.0, 0.0, 0.0)
+    high.in_pitch = 1.0
+    high.drive(3.0, level)
+    assert low.vel.z < -0.75 && low.vel.z > -1.15
+    assert high.vel.z < -2.0 && high.vel.z > -2.8
+    // Changing down at speed slows it, without a wheelie or a roll.
+    high.cfg_gear = 0.6
+    high.drive(2.0, level)
+    assert near_to(high.vel.z, low.vel.z, 0.06) && high.up_y() > 0.99
+    let climb = truck()
+    climb.cfg_gear = 0.6
+    climb.stand(0.0, 0.3, 0.0)
+    climb.in_pitch = 0.8
+    climb.drive(4.0, hill)
+    assert climb.pos.y > 0.3
+}
+
+test "low gear moves at a throttle that leaves high gear standing on a slope" {
+    let low = truck()
+    low.cfg_gear = 0.6
+    low.stand(0.0, -1.0, 0.0)
+    low.quat = Rot.about_x(0.61)
+    low.in_pitch = 0.45
+    low.drive(3.0, hill)
+    let high = truck()
+    high.cfg_gear = 1.5
+    high.stand(0.0, -1.0, 0.0)
+    high.quat = Rot.about_x(0.61)
+    high.in_pitch = 0.45
+    high.drive(3.0, hill)
+    assert low.pos.z < -1.1
+    assert high.pos.z > low.pos.z
+}
+
+test "the speed setting changes how fast it goes, not how hard it pulls" {
+    let slow = truck()
+    slow.cfg_speed = 0.4
+    slow.stand(0.0, 0.0, 0.0)
+    slow.in_pitch = 1.0
+    slow.drive(3.0, level)
+    assert slow.vel.z < -0.5 && slow.vel.z > -0.8
+    slow.stand(0.0, 0.3, 0.0)
+    slow.in_pitch = 0.9
+    slow.drive(5.0, hill)
+    assert slow.pos.y > 0.3
+    let fast = truck()
+    fast.cfg_gear = 1.5
+    fast.cfg_speed = 2.0
+    fast.stand(0.0, 0.0, 0.0)
+    fast.in_pitch = 1.0
+    fast.drive(4.0, level)
+    assert fast.vel.z < -3.5 && fast.vel.z > -5.5 && fast.up_y() > 0.98
+}
+
+/// A tall step a good way behind the place where it is picked up.
+priv fn plateau(_x: f64, z: f64) -> f64 { if z < -0.6 { 0.4 } else { 0.0 } }
+
+test "set back far from where it fell, it waits for the ground there instead of being thrown" {
+    let s = truck()
+    s.stand(0.0, 0.0, 0.0)
+    s.drive(2.5, plateau)
+    s.pos = Vec3.new(0.0, 0.5, -1.0)
+    s.drive(0.3, plateau)
+    s.in_right = 1.0
+    s.drive(0.5, plateau)
+    assert s.vel.length() < 0.05
+    assert near_to(s.pos.z, 0.0, 0.02) && near_to(s.pos.y, C_CG_H, 0.003)
+}
+
+test "mud slows it down and slips sooner than rock" {
+    let rock = truck()
+    rock.stand(0.0, 0.0, 0.0)
+    rock.in_pitch = 1.0
+    rock.drive(3.0, level)
+    let mud = truck()
+    mud.ground_grip = 0.66
+    mud.ground_drag = 1.5
+    mud.stand(0.0, 0.0, 0.0)
+    mud.in_pitch = 1.0
+    mud.drive(3.0, level)
+    assert mud.vel.z > 0.9 * rock.vel.z && mud.vel.z < -0.4
+    // A slope it climbs on dry rock.
+    let climb = truck()
+    climb.ground_grip = 0.66
+    climb.ground_drag = 1.5
+    climb.stand(0.0, 0.0, 0.0)
+    climb.in_pitch = 0.5
+    climb.drive(4.0, hill)
+    assert climb.pos.y < 0.3
+}
+
+priv fn near_to(a: f64, b: f64, tol: f64) -> bool { std.f64.abs(a - b) <= tol }
+priv fn Sim.up_y(s: Sim) -> f64 { s.quat.turn(Vec3.Y).y }

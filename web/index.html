@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="<!--NAME-->">
+<title><!--NAME--></title>
+<link rel="icon" href="<!--ICON-->">
+<style>/*STYLE*/</style>
+</head>
+<body>
+<canvas id="view" aria-label="Flying site"></canvas>
+<div id="hud" hidden>
+  <div id="brief"><p id="task"></p><p id="hint"></p><div id="bar"><i></i></div></div>
+  <dl id="data"></dl>
+  <canvas id="sticks" width="440" height="210" aria-hidden="true"></canvas>
+  <div id="buttons"><button class="full" aria-label="Full screen" title="Full screen" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path/></svg></button><button id="b-hold">Hold</button><button id="b-view">View</button><button id="b-reset">Reset</button><button id="b-menu">Menu</button></div>
+</div>
+<div class="gimbal" id="g-left" hidden><i></i></div>
+<div class="gimbal" id="g-right" hidden><i></i></div>
+<div id="result" role="status" hidden><h2></h2><p></p><div><button id="r-again" class="go"></button><button id="r-next"></button></div></div>
+<main id="menu">
+  <header><div id="craft" role="group" aria-label="Model"><button data-craft="heli"><b>S1 Legend</b><span>Helicopter</span></button><button data-craft="plane"><b>Tiny Twig</b><span>Airplane</span></button></div><h1 class="sr">RC flight simulator</h1><div id="status"><p id="radio"></p><button class="full" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path/></svg><span>Full screen</span></button></div><p id="full-help" role="status" hidden></p></header>
+  <nav role="tablist"><button data-tab="fly" aria-selected="true">Fly</button><button data-tab="setup">Setup</button><button data-tab="radio-tab">Radio</button><button data-tab="help">Controls</button></nav>
+  <section id="fly"></section>
+  <section id="setup" hidden></section>
+  <section id="radio-tab" hidden></section>
+  <section id="help" hidden></section>
+</main>
+<p id="load">Loading the flying site…</p>
+<!--ASSETS-->
+<script type="module">/*SCRIPT*/</script>
+</body>
+</html>

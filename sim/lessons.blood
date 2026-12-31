@@ -1,0 +1,334 @@
+namespace heli
+
+/// One thing to do in a lesson: be near `p`, pointing at `hdg`, for `hold` seconds.
+@derive(Copy)
+pub struct Goal {
+    p: Vec3
+    hdg: f64 = 0.0
+    /// Allowed heading error; anything above pi accepts every heading.
+    tol: f64 = 9.0
+    r: f64 = 0.7
+    hold: f64 = 3.0
+    /// Set to finish by standing on the ground at `p` instead of hovering.
+    land: bool = false
+    /// 1 upright, -1 upside down, 0 either.
+    up: f64 = 0.0
+}
+
+/// Which axes the instructor keeps, how many goals there are, and where the lesson starts.
+@derive(Copy)
+pub struct Lesson {
+    goals: u64
+    auto_coll: bool = false
+    auto_cyc: bool = false
+    auto_yaw: bool = false
+    /// Airplane lessons: the instructor keeps the elevator.
+    auto_pitch: bool = false
+    airborne: bool = true
+    /// Starting height above the pad.
+    height: f64 = 1.5
+    hdg: f64 = 0.0
+    /// Starts upside down.
+    inverted: bool = false
+}
+
+const QUARTER: f64 = 1.5707963267948966
+
+pub fn lesson_of(id: u64) -> Lesson {
+    match id {
+        1 => Lesson { goals: 5, auto_cyc: true, auto_yaw: true, height: 1.2 }
+        2 => Lesson { goals: 6, auto_cyc: true, auto_coll: true }
+        3 => Lesson { goals: 5, auto_coll: true, auto_yaw: true }
+        4 => Lesson { goals: 1 }
+        5 => Lesson { goals: 2, airborne: false }
+        6 => Lesson { goals: 5 }
+        7 => Lesson { goals: 1, hdg: QUARTER }
+        8 => Lesson { goals: 1, hdg: -QUARTER }
+        9 => Lesson { goals: 1, hdg: std.f64.PI }
+        10 => Lesson { goals: 8, height: 1.8 }
+        11 => Lesson { goals: 8, height: 1.8 }
+        12 => Lesson { goals: 1, height: 0.5 }
+        // Upside down.
+        13 => Lesson { goals: 5, auto_cyc: true, auto_yaw: true, height: 2.5, inverted: true }
+        14 => Lesson { goals: 5, auto_coll: true, auto_yaw: true, height: 2.5, inverted: true }
+        15 => Lesson { goals: 6, auto_cyc: true, auto_coll: true, height: 2.5, inverted: true }
+        16 => Lesson { goals: 1, height: 2.5, inverted: true }
+        17 => Lesson { goals: 6, height: 3.2 }
+        18 => Lesson { goals: 8, height: 2.5, inverted: true }
+        // Tiny Twig.
+        21 => Lesson { goals: 5, auto_coll: true, auto_pitch: true, auto_yaw: true, height: 10.0 }
+        22 => Lesson { goals: 5, auto_coll: true, auto_yaw: true, height: 10.0 }
+        23 => Lesson { goals: 8, height: 10.0 }
+        24 => Lesson { goals: 8, height: 10.0 }
+        25 => Lesson { goals: 8, height: 10.0 }
+        26 => Lesson { goals: 4, airborne: false }
+        27 => Lesson { goals: 1, height: 10.0 }
+        28 => Lesson { goals: 1, height: 18.0 }
+        29 => Lesson { goals: 5, auto_coll: true, auto_cyc: true, auto_yaw: true, height: 16.0, inverted: true }
+        30 => Lesson { goals: 6, auto_coll: true, auto_yaw: true, height: 16.0, inverted: true }
+        31 => Lesson { goals: 6, height: 18.0 }
+        32 => Lesson { goals: 8, height: 16.0, inverted: true }
+        _ => Lesson { goals: 0, airborne: false }
+    }
+}
+
+priv fn at(x: f64, y: f64, z: f64) -> Vec3 { Vec3.new(x, y, PAD_Z + z) }
+
+/// A point on the airplane's oval, an eighth of a lap per `i`, starting from the near side.
+/// `way` 1 goes right first and turns left, -1 the other way round.
+priv fn sky(way: f64, i: f64, y: f64) -> Vec3 {
+    let a = i * std.f64.PI / 4.0
+    Vec3.new(way * 26.0 * std.f64.sin(a), y, -31.0 + 14.0 * std.f64.cos(a))
+}
+
+pub fn goal_of(id: u64, i: u64) -> Goal {
+    match id {
+        1 => {
+            let y: f64 = match i { 0 => 1.2, 1 => 2.0, 2 => 0.8, 3 => 1.8, _ => 1.0 }
+            Goal { p: at(0.0, y, 0.0), r: 0.25, hold: 4.0 }
+        }
+        2 => {
+            let h: f64 = match i { 0 => 0.0, 1 => 0.8, 2 => -0.8, 3 => QUARTER, 4 => -QUARTER, _ => 0.0 }
+            Goal { p: at(0.0, 1.5, 0.0), hdg: h, tol: 0.26, r: 5.0, hold: 4.0 }
+        }
+        3 => {
+            let x: f64 = match i { 1 => -1.5, 2 => 1.5, _ => 0.0 }
+            let z: f64 = if i == 3 { -1.5 } else { 0.0 }
+            Goal { p: at(x, 1.5, z), r: if i == 0 { 0.9 } else { 0.6 }, hold: if i == 0 { 12.0 } else { 4.0 } }
+        }
+        4 => Goal { p: at(0.0, 1.5, 0.0), r: 0.9, hold: 30.0, tol: 0.7 }
+        5 => if i == 0 {
+            Goal { p: at(0.0, 1.2, 0.0), r: 0.7, hold: 5.0, tol: 0.8 }
+        } else {
+            Goal { p: at(0.0, 0.0, 0.0), r: 0.45, hold: 1.0, land: true }
+        }
+        6 => {
+            let x: f64 = match i { 0 => -1.5, 1 => -1.5, 2 => 1.5, 3 => 1.5, _ => 0.0 }
+            let z: f64 = match i { 1 => -2.5, 2 => -2.5, _ => 0.0 }
+            Goal { p: at(x, 1.5, z), r: 0.6, hold: 2.5, tol: 0.7 }
+        }
+        7 => Goal { p: at(0.0, 1.5, 0.0), hdg: QUARTER, r: 1.0, hold: 20.0, tol: 0.6 }
+        8 => Goal { p: at(0.0, 1.5, 0.0), hdg: -QUARTER, r: 1.0, hold: 20.0, tol: 0.6 }
+        9 => Goal { p: at(0.0, 1.5, 0.0), hdg: std.f64.PI, r: 1.0, hold: 20.0, tol: 0.6 }
+        10 => {
+            // An oval, flown nose first.
+            let a = i.to_f64() * std.f64.PI / 4.0
+            Goal { p: at(3.0 * std.f64.sin(a), 1.8, -2.0 + 2.0 * std.f64.cos(a)), r: 0.9, hold: 0.0 }
+        }
+        11 => {
+            let a = i.to_f64() * std.f64.PI / 4.0
+            Goal { p: at(3.0 * std.f64.sin(a), 1.8, -1.5 - 1.5 * std.f64.sin(2.0 * a)), r: 0.9, hold: 0.0 }
+        }
+        13 => {
+            let y: f64 = match i { 0 => 2.5, 1 => 3.2, 2 => 2.2, 3 => 3.0, _ => 2.5 }
+            Goal { p: at(0.0, y, 0.0), r: 0.3, hold: 4.0, up: -1.0 }
+        }
+        14 => {
+            let x: f64 = match i { 1 => -1.5, 2 => 1.5, _ => 0.0 }
+            let z: f64 = if i == 3 { -1.5 } else { 0.0 }
+            Goal { p: at(x, 2.5, z), r: if i == 0 { 1.0 } else { 0.7 }, hold: if i == 0 { 10.0 } else { 3.0 }, up: -1.0 }
+        }
+        15 => {
+            let h: f64 = match i { 0 => 0.0, 1 => 0.8, 2 => -0.8, 3 => QUARTER, 4 => -QUARTER, _ => 0.0 }
+            Goal { p: at(0.0, 2.5, 0.0), hdg: h, tol: 0.26, r: 5.0, hold: 3.0, up: -1.0 }
+        }
+        16 => Goal { p: at(0.0, 2.5, 0.0), r: 1.0, hold: 20.0, tol: 0.8, up: -1.0 }
+        // Over, hold it, and back again, three times.
+        17 => Goal { p: at(0.0, 3.2, 0.0), r: 1.5, hold: 3.0, up: if i % 2 == 0 { -1.0 } else { 1.0 } }
+        18 => {
+            let a = i.to_f64() * std.f64.PI / 4.0
+            Goal { p: at(3.0 * std.f64.sin(a), 2.5, -2.0 + 2.0 * std.f64.cos(a)), r: 1.0, hold: 0.0, up: -1.0 }
+        }
+        29 | 30 => {
+            let y: f64 = match i { 1 => 19.0, 2 => 19.0, 3 => 14.0, _ => 16.0 }
+            Goal { p: sky(1.0, i.to_f64() + 1.0, y), r: 6.0, hold: 0.0, up: -1.0 }
+        }
+        // Anywhere over the field.
+        31 => Goal { p: Vec3.new(0.0, 18.0, -30.0), r: 200.0, hold: 2.0, up: if i % 2 == 0 { -1.0 } else { 1.0 } }
+        32 => Goal { p: sky(1.0, i.to_f64() + 1.0, 16.0), r: 6.0, hold: 0.0, up: -1.0 }
+        21 => Goal { p: sky(1.0, i.to_f64() + 1.0, 10.0), r: 6.0, hold: 0.0 }
+        22 => {
+            let y: f64 = match i { 0 => 10.0, 1 => 14.0, 2 => 14.0, 3 => 9.0, _ => 10.0 }
+            Goal { p: sky(1.0, i.to_f64() + 1.0, y), r: 6.0, hold: 0.0 }
+        }
+        23 => Goal { p: sky(1.0, i.to_f64() + 1.0, 10.0), r: 5.0, hold: 0.0 }
+        24 => Goal { p: sky(-1.0, i.to_f64() + 1.0, 10.0), r: 5.0, hold: 0.0 }
+        25 => {
+            let a = (i.to_f64() + 1.0) * std.f64.PI / 4.0
+            Goal { p: Vec3.new(28.0 * std.f64.sin(a), 10.0, -31.0 + 13.0 * std.f64.sin(2.0 * a)), r: 5.5, hold: 0.0 }
+        }
+        26 => if i == 0 { Goal { p: Vec3.new(0.0, 8.0, -30.0), hold: 0.0 } } else { Goal { p: sky(1.0, 2.0 * i.to_f64(), 10.0), r: 7.0, hold: 0.0 } }
+        27 | 28 => Goal { p: Vec3.new(0.0, 0.0, STRIP_Z), r: 20.0, hold: 0.5, land: true }
+        _ => Goal { p: at(0.0, 0.0, 0.0), r: 1.2, hold: 0.6, land: true }
+    }
+}
+
+priv fn Sim.load_goal(mut s: Sim) {
+    let g = goal_of(s.lesson.to_u64(), s.step.to_u64())
+    s.step_t = 0.0
+    s.step_need = g.hold
+    s.target = g.p
+    s.next = goal_of(s.lesson.to_u64(), std.num.min(s.step + 1.0, s.steps - 1.0).to_u64()).p
+    s.target_hdg = g.hdg
+    s.target_r = g.r
+    s.target_tol = g.tol
+    s.target_land = if g.land { 1.0 } else { 0.0 }
+    s.target_up = g.up
+    s.next_hdg = goal_of(s.lesson.to_u64(), std.num.min(s.step + 1.0, s.steps - 1.0).to_u64()).hdg
+}
+
+/// Puts the heli on the pad (free flight) or in the instructor's hands in a hover (lessons).
+pub fn Sim.start(mut s: Sim, lesson: u64, airborne: bool) {
+    let l = lesson_of(lesson)
+    let fly = airborne || l.airborne
+    s.lesson = lesson.to_f64()
+    s.steps = l.goals.to_f64()
+    s.step = 0.0
+    s.done = 0.0
+    s.lesson_time = 0.0
+    s.inside = 0.0
+    s.auto_coll = if l.auto_coll { 1.0 } else { 0.0 }
+    s.auto_cyc = if l.auto_cyc { 1.0 } else { 0.0 }
+    s.auto_yaw = if l.auto_yaw { 1.0 } else { 0.0 }
+    s.auto_pitch = if l.auto_pitch { 1.0 } else { 0.0 }
+    s.handover = if fly { 1.0 } else { 0.0 }
+    s.handover_t = 0.0
+    s.crash = 0.0
+    s.crash_speed = 0.0
+    s.crash_time = 0.0
+    s.touch_speed = 0.0
+    s.time = 0.0
+    s.air_time = 0.0
+    s.acc = 0.0
+    s.contacts = 0.0
+    s.charge = 1.0
+    s.volts = 8.3
+    s.amps = 0.0
+    if s.rng == 0 { s.rng = 0x9E3779B97F4A7C15 }
+    s.gust = Vec3.ZERO
+    s.drift = Vec3.ZERO
+    s.vel = Vec3.ZERO
+    s.omega = Vec3.ZERO
+    s.flap_x = 0.0
+    s.flap_z = 0.0
+    s.servo_x = 0.0
+    s.servo_z = 0.0
+    s.int_x = 0.0
+    s.int_z = 0.0
+    s.int_yaw = 0.0
+    s.int_px = 0.0
+    s.int_pz = 0.0
+    s.int_coll = 0.118
+    s.vortex = 0.0
+    s.hold_time = 10.0
+    s.gov_int = 0.0
+    let flip: f64 = if l.inverted { -1.0 } else { 1.0 }
+    s.hover_stick = s.pitch_to_stick(0.118 * flip)
+    s.hover_pitch = 0.0
+    s.target_up = 0.0
+    if s.cfg_plane > 1.5 {
+        // The skid pad of the park. There are no lessons for it.
+        s.start_crawler(5.3, -1.1, 0.0)
+        return
+    }
+    if s.cfg_plane > 0.5 {
+        s.start_plane(fly, if lesson == 0 { 10.0 } else { l.height }, l.inverted)
+        if l.goals > 0 { s.load_goal() }
+        s.target_up = if l.inverted { -1.0 } else { 0.0 }
+        return
+    }
+    let lean = Rot.about_x(-MAST_TILT)
+    if fly {
+        let w = s.cfg_rpm * std.f64.TAU / 60.0
+        s.pos = at(0.0, l.height, 0.0)
+        s.quat = Rot.about_y(l.hdg).mul(Rot.about_z(if l.inverted { std.f64.PI } else { 0.0 }))
+        s.rotor = w
+        s.gov_target = w
+        s.gov_int = 0.02
+        s.tail = 2500.0
+        s.inflow = 2.9 * flip
+        s.servo_coll = 0.118 * flip
+        s.thrust = MASS * G * flip
+        s.torque = 0.02
+    } else {
+        s.pos = at(0.0, CG_H, 0.0)
+        s.quat = lean
+        s.rotor = 0.0
+        s.gov_target = 0.0
+        s.tail = 0.0
+        s.inflow = 0.0
+        s.servo_coll = s.stick_to_pitch(-1.0)
+        s.thrust = 0.0
+        s.torque = 0.0
+    }
+    if l.goals > 0 { s.load_goal() }
+    if fly {
+        // The instructor holds the starting hover, whatever the first goal is.
+        s.target = s.pos
+        s.target_hdg = l.hdg
+        s.target_up = if l.inverted { -1.0 } else { 0.0 }
+    }
+}
+
+/// True while the pupil's sticks are close enough to the hover to be handed the heli.
+pub fn Sim.sticks_match(s: Sim) -> bool {
+    if s.cfg_plane > 0.5 {
+        let power = s.auto_coll > 0.5 || std.f64.abs(s.in_coll - s.hover_stick) < 0.3
+        let roll = std.f64.abs(s.in_roll) < 0.15 && std.f64.abs(s.lean()) < 0.2
+        let rest = (s.auto_pitch > 0.5 || s.in_pitch > std.f64.min(s.hover_pitch, 0.0) - 0.15 && s.in_pitch < std.f64.max(s.hover_pitch, 0.0) + 0.15) && (s.auto_yaw > 0.5 || std.f64.abs(s.in_yaw) < 0.15)
+        // Only with room ahead, not on the way out to the trees.
+        let room = s.pos.x * s.vel.x < 60.0
+        return power && roll && rest && room && s.in_hold < 0.5
+    }
+    let coll = s.auto_coll > 0.5 || std.f64.abs(s.in_coll - s.hover_stick) < 0.14
+    let yaw = s.auto_yaw > 0.5 || std.f64.abs(s.in_yaw) < 0.12
+    let cyc = s.auto_cyc > 0.5 || std.f64.abs(s.in_roll) < 0.15 && std.f64.abs(s.in_pitch) < 0.15
+    coll && yaw && cyc && s.in_hold < 0.5
+}
+
+/// Runs the handover and scores the current goal.
+pub fn Sim.step_lesson(mut s: Sim, dt: f64) {
+    if s.crash > 0.0 { return }
+    if s.handover > 0.5 {
+        s.handover_t = if s.time > 1.0 && s.sticks_match() { s.handover_t + dt } else { 0.0 }
+        if s.handover_t > (if s.cfg_plane > 0.5 { 0.8 } else { 1.2 }) {
+            s.handover = 0.0
+            if s.cfg_plane > 0.5 { s.int_x = 0.0 }
+            if s.steps > 0.0 { s.load_goal() }
+        }
+        return
+    }
+    if s.steps < 1.0 || s.done > 0.5 { return }
+    s.lesson_time += dt
+    let d = s.pos.sub(s.target)
+    let near = if s.target_land > 0.5 {
+        let flat = sqrt(d.x * d.x + d.z * d.z) < s.target_r
+        if s.cfg_plane > 0.5 {
+            flat && std.f64.abs(d.z) < 5.0 && s.contacts >= 2.0 && s.vel.length() < 0.4
+        } else {
+            flat && s.contacts >= 3.0 && s.vel.length() < 0.1
+        }
+    } else if s.lesson == 26.0 && s.step == 0.0 {
+        s.pos.y > s.target.y
+    } else if s.lesson == 1.0 || s.lesson == 13.0 {
+        std.f64.abs(d.y) < s.target_r
+    } else {
+        d.length() < s.target_r
+    }
+    let facing = std.f64.abs(wrap_angle(s.heading() - s.target_hdg)) < s.target_tol
+    let up = s.quat.turn(Vec3.Y).y * s.target_up >= 0.8 * std.f64.abs(s.target_up)
+    // The hovering autorotation and the glide landing only count with the motor off.
+    let engine = s.lesson != 12.0 && s.lesson != 28.0 || s.in_hold > 0.5
+    s.inside = if near && facing && up && engine { 1.0 } else { 0.0 }
+    if s.inside > 0.5 {
+        s.step_t += dt
+        if s.step_t >= s.step_need {
+            if s.step + 1.0 >= s.steps {
+                s.done = 1.0
+            } else {
+                s.step += 1.0
+                s.load_goal()
+            }
+        }
+    }
+}

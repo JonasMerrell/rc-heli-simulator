@@ -1,0 +1,299 @@
+namespace heli
+
+/// Physical constants of the GooSky Legend S1. Units are SI (m, kg, s, rad).
+///
+/// Published by GooSky: 290 mm main rotor, 53 mm tail rotor, 107 g take-off weight, 278 mm long,
+/// 88 mm high, 54 mm wide, 2S 300 mAh, about 8 minutes of flight, direct-drive main and tail motors.
+/// Everything else is estimated from the drawings and photos, or solved so that the published
+/// numbers come out right (the 8 minute flight time pins hover power, for example).
+pub const G: f64 = 9.81
+pub const RHO: f64 = 1.225
+pub const MASS: f64 = 0.107
+pub const ROTOR_R: f64 = 0.145
+pub const ROTOR_AREA: f64 = 0.06605
+pub const SOLIDITY: f64 = 0.105
+pub const LIFT_SLOPE: f64 = 5.2
+pub const CD0: f64 = 0.027
+/// Flapping inertia of one blade and spin inertia of blades + hub + motor bell.
+pub const BLADE_I: f64 = 0.0000245
+pub const SPIN_I: f64 = 0.000056
+pub const LOCK: f64 = 2.7
+/// Moments of inertia about the body axes: pitch (x), yaw (y), roll (z).
+pub const I_PITCH: f64 = 0.00026
+pub const I_YAW: f64 = 0.00024
+pub const I_ROLL: f64 = 0.00006
+/// Rotor hub height above the centre of gravity, and tail rotor arm behind it.
+pub const HUB_H: f64 = 0.051
+pub const TAIL_L: f64 = 0.176
+pub const TAIL_H: f64 = 0.037
+/// The S1 sits nose-low: its mast leans forward by this much when the skids are level.
+pub const MAST_TILT: f64 = 0.0785
+/// Centre of gravity above the skid soles.
+pub const CG_H: f64 = 0.0355
+pub const TAIL_KT: f64 = 0.0000000185
+pub const TAIL_J: f64 = 0.0072
+pub const TAIL_MAX: f64 = 4700.0
+pub const MOTOR_KE: f64 = 0.0106
+pub const MOTOR_R: f64 = 0.25
+pub const BATTERY_C: f64 = 1080.0
+pub const PAD_Z: f64 = -3.6
+/// Fixed physics step: 2 kHz.
+pub const H: f64 = 0.0005
+pub const RAD: f64 = 0.017453292519943295
+
+/// Everything the simulation knows. Every field is eight bytes wide, so JavaScript reads it as a
+/// flat `Float64Array`; `tools/build.mjs` generates the field offsets from this declaration.
+///
+/// World axes: +x right, +y up, -z away from the pilot. Body axes: +x right, +y along the mast,
+/// -z forward. Positive body rates are nose-up (x), nose-left (y) and roll-left (z).
+@repr(C)
+pub struct Sim {
+    // Inputs, written by the page. Sticks are -1..1.
+    pub in_coll: f64 = 0.0
+    pub in_roll: f64 = 0.0
+    pub in_pitch: f64 = 0.0
+    pub in_yaw: f64 = 0.0
+    pub in_hold: f64 = 0.0
+    pub cfg_attitude: f64 = 0.0
+    pub cfg_rpm: f64 = 0.0
+    pub cfg_pitch_lo: f64 = 0.0
+    pub cfg_pitch_mid: f64 = 0.0
+    pub cfg_pitch_hi: f64 = 0.0
+    pub cfg_rate: f64 = 0.0
+    pub cfg_yaw_rate: f64 = 0.0
+    pub cfg_angle: f64 = 0.0
+    pub cfg_expo: f64 = 0.0
+    pub cfg_wind: f64 = 0.0
+    pub cfg_wind_dir: f64 = 0.0
+    pub cfg_gust: f64 = 0.0
+    pub cfg_ceiling: f64 = 0.0
+    pub cfg_endless: f64 = 0.0
+    /// 0 flies the S1, 1 the Tiny Twig, 2 drives the crawler.
+    pub cfg_plane: f64 = 0.0
+    /// Airplane: how fast full stick rolls and pitches it at full throttle, and the rudder's throw.
+    pub cfg_roll_rate: f64 = 0.0
+    pub cfg_pitch_rate: f64 = 0.0
+    pub cfg_throw: f64 = 0.0
+    /// Crawler: furthest the front wheels turn, and how well rubber grips the rock.
+    pub cfg_steer: f64 = 0.0
+    pub cfg_grip: f64 = 0.0
+    /// Crawler: the gear asked for, as wheel speed against the single gear it was tuned with (0 is that
+    /// one). The gear it is in, and how long the gears are still apart while it changes.
+    pub cfg_gear: f64 = 0.0
+    /// Crawler: how fast the motor turns against the usual one, at the same pull (0 is the usual one).
+    pub cfg_speed: f64 = 0.0
+    pub gear: f64 = 1.0
+    pub shift_t: f64 = 0.0
+    /// Crawler: the truck, in kg, m, N and s. Written by the page (web/vehicles.js) between drives. With
+    /// `v_mass` 0 the first step fills in the pickup; crawler.blood says what each one means there.
+    pub v_mass: f64 = 0.0
+    pub v_i_pitch: f64 = 0.0
+    pub v_i_yaw: f64 = 0.0
+    pub v_i_roll: f64 = 0.0
+    /// Centre of gravity above level ground, tyre radius, and from the middle of a tyre to its outer tread row.
+    pub v_cg: f64 = 0.0
+    pub v_tyre: f64 = 0.0
+    pub v_row: f64 = 0.0
+    pub v_base: f64 = 0.0
+    pub v_track: f64 = 0.0
+    pub v_axle_y: f64 = 0.0
+    pub v_axle_m: f64 = 0.0
+    pub v_axle_i: f64 = 0.0
+    pub v_spring: f64 = 0.0
+    pub v_spring_c: f64 = 0.0
+    pub v_tilt_k: f64 = 0.0
+    pub v_tilt_c: f64 = 0.0
+    pub v_travel: f64 = 0.0
+    pub v_tilt_max: f64 = 0.0
+    pub v_drive_i: f64 = 0.0
+    pub v_stall: f64 = 0.0
+    pub v_free: f64 = 0.0
+    /// Fastest the speed controller lets a full stick speed the wheels up (rad/s²).
+    pub v_punch: f64 = 0.0
+    /// Battery cells in a row, and what the pack holds (coulombs).
+    pub v_cells: f64 = 0.0
+    pub v_capacity: f64 = 0.0
+    /// The rear wheels turn by this times the front angle: 0 not at all, negative the other way.
+    pub v_rear_steer: f64 = 0.0
+    /// Parts that can scrape: how many, and x, y, z in millimetres and kind of each.
+    pub v_scrape_n: f64 = 0.0
+    pub v_scrape: [f64; 192] = [0.0; 192]
+    /// Set to 1 to have the crawler picked up and put back where it last stood well.
+    pub in_right: f64 = 0.0
+
+    // Rigid body.
+    pub pos: Vec3 = Vec3.ZERO
+    pub vel: Vec3 = Vec3.ZERO
+    pub quat: Rot = Rot { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub omega: Vec3 = Vec3.ZERO
+
+    // Rotor system.
+    pub rotor: f64 = 0.0
+    pub rotor_angle: f64 = 0.0
+    pub tail: f64 = 0.0
+    pub flap_x: f64 = 0.0
+    pub flap_z: f64 = 0.0
+    pub inflow: f64 = 0.0
+    pub thrust: f64 = 0.0
+    pub torque: f64 = 0.0
+    pub vortex: f64 = 0.0
+    pub servo_coll: f64 = 0.0
+    pub servo_x: f64 = 0.0
+    pub servo_z: f64 = 0.0
+
+    // Flight controller.
+    pub cmd_coll: f64 = 0.0
+    pub cmd_x: f64 = 0.0
+    pub cmd_z: f64 = 0.0
+    pub cmd_tail: f64 = 0.0
+    pub int_x: f64 = 0.0
+    pub int_z: f64 = 0.0
+    pub int_yaw: f64 = 0.0
+    pub int_coll: f64 = 0.0
+    pub int_px: f64 = 0.0
+    pub int_pz: f64 = 0.0
+    pub gov_target: f64 = 0.0
+    pub gov_int: f64 = 0.0
+    /// Slow gyro drift: why a rate-mode hover never stays put on its own.
+    pub drift: Vec3 = Vec3.ZERO
+    pub hold_time: f64 = 0.0
+
+    // Airplane: control surface angles (right aileron, up elevator, right rudder), throttle 0..1,
+    // airspeed, the stalled share of the wing, and the instructor's racetrack.
+    pub ail: f64 = 0.0
+    pub ele: f64 = 0.0
+    pub rud: f64 = 0.0
+    pub throttle: f64 = 0.0
+    pub airspeed: f64 = 0.0
+    pub stall: f64 = 0.0
+    pub leg: f64 = 0.0
+    pub hold_height: f64 = 0.0
+
+    // Crawler: steering angle (right), wheel speed and angle, how far the held gears have wound up,
+    // and each axle's travel (up) and tilt (left side down) from rest.
+    pub steer: f64 = 0.0
+    pub wheel: f64 = 0.0
+    pub wheel_angle: f64 = 0.0
+    pub brake: f64 = 0.0
+    pub front_y: f64 = 0.0
+    pub front_vy: f64 = 0.0
+    pub front_tilt: f64 = 0.0
+    pub front_spin: f64 = 0.0
+    pub rear_y: f64 = 0.0
+    pub rear_vy: f64 = 0.0
+    pub rear_tilt: f64 = 0.0
+    pub rear_spin: f64 = 0.0
+    /// Speed of whatever scrapes over rock, seconds spent lying down, and times it was picked up.
+    pub scrape: f64 = 0.0
+    pub rolled: f64 = 0.0
+    pub rescues: f64 = 0.0
+    /// 1 until the first step has put it on the ground.
+    pub drop: f64 = 0.0
+    pub safe_t: f64 = 0.0
+    pub last_pos: Vec3 = Vec3.ZERO
+    pub last_quat: Rot = Rot { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub safe_pos: Vec3 = Vec3.ZERO
+    pub safe_quat: Rot = Rot { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+
+    // Power.
+    pub charge: f64 = 0.0
+    pub volts: f64 = 0.0
+    pub amps: f64 = 0.0
+
+    // Air.
+    pub wind: Vec3 = Vec3.ZERO
+    pub gust: Vec3 = Vec3.ZERO
+    pub rng: u64 = 0
+
+    // Status.
+    pub time: f64 = 0.0
+    pub air_time: f64 = 0.0
+    pub acc: f64 = 0.0
+    pub contacts: f64 = 0.0
+    /// 0 flying, 1 blade strike, 2 hard landing, 3 body hit, 4 tail strike, 5 obstacle, 6 pilot,
+    /// 11 leaves, 12 out of range, 13 rotor against something, and for the airplane 7 nose, 8 wingtip, 9 landing gear, 10 tail or
+    /// roof.
+    pub crash: f64 = 0.0
+    pub crash_speed: f64 = 0.0
+    pub crash_time: f64 = 0.0
+    pub touch_speed: f64 = 0.0
+
+    // Lessons and the instructor that flies the axes the pupil does not.
+    pub lesson: f64 = 0.0
+    pub step: f64 = 0.0
+    pub steps: f64 = 0.0
+    pub step_t: f64 = 0.0
+    pub step_need: f64 = 0.0
+    pub done: f64 = 0.0
+    pub lesson_time: f64 = 0.0
+    pub inside: f64 = 0.0
+    pub auto_coll: f64 = 0.0
+    pub auto_cyc: f64 = 0.0
+    pub auto_yaw: f64 = 0.0
+    /// Airplane only: the instructor flies the elevator. `auto_cyc` is then just the ailerons.
+    pub auto_pitch: f64 = 0.0
+    /// 1 while the instructor holds the hover and waits for the sticks to match.
+    pub handover: f64 = 0.0
+    pub handover_t: f64 = 0.0
+    pub hover_stick: f64 = 0.0
+    pub target: Vec3 = Vec3.ZERO
+    /// The goal after this one, so the page can show where the course goes.
+    pub next: Vec3 = Vec3.ZERO
+    pub target_hdg: f64 = 0.0
+    pub next_hdg: f64 = 0.0
+    pub target_r: f64 = 0.0
+    pub target_tol: f64 = 0.0
+    pub target_land: f64 = 0.0
+    /// Which way up the goal wants it: 1 upright, -1 upside down, 0 does not matter. The instructor
+    /// flies upside down while this is -1.
+    pub target_up: f64 = 0.0
+    /// Elevator stick that holds the airplane level, for the sticks shown before a handover.
+    pub hover_pitch: f64 = 0.0
+
+    // Shapes within reach, twelve numbers each (see solids.blood), and how many there are.
+    pub near_n: f64 = 0.0
+    /// How many skid or wheel points stand on a shape instead of the ground.
+    pub perch: f64 = 0.0
+    /// How far away the radio still reaches.
+    pub cfg_limit: f64 = 130.0
+    pub near: [f64; 480] = [0.0; 480]
+    /// Ground heights around the crawler (see crawler.blood), and the corner they start from.
+    pub patch_x: f64 = 0.0
+    pub patch_z: f64 = 0.0
+    pub patch: [f64; 4096] = [0.0; 4096]
+    /// What the crawler stands on: grip against dry rock, how hard loose or wet ground holds it back
+    /// (newtons per m/s), and its number, for the page.
+    pub ground_grip: f64 = 1.0
+    pub ground_drag: f64 = 0.0
+    pub ground_kind: f64 = 0.0
+    /// How far the rubber is stretched at every contact point of the tyres.
+    pub hold: [f64; 864] = [0.0; 864]
+}
+
+@inline
+pub fn sq(x: f64) -> f64 { x * x }
+
+@inline
+pub fn clip(x: f64, m: f64) -> f64 { std.f64.clamp(x, -m, m) }
+
+/// Next uniform random number in -1..1 (xorshift64*).
+@overflow(wrap)
+pub fn Sim.noise(mut s: Sim) -> f64 {
+    let x = s.rng
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    s.rng = x
+    ((x * 0x2545F4914F6CDD1D) >> 12).to_f64() / 2251799813685248.0 - 1.0
+}
+
+/// Heading of the nose: 0 points away from the pilot, positive to the left.
+pub fn Sim.heading(s: Sim) -> f64 {
+    let f = s.quat.turn(Vec3.NEG_Z)
+    std.f64.atan2(-f.x, -f.z)
+}
+
+/// Wraps an angle to -pi..pi.
+pub fn wrap_angle(a: f64) -> f64 {
+    std.f64.rem_euclid(a + std.f64.PI, std.f64.TAU) - std.f64.PI
+}

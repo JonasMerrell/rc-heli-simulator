@@ -1,0 +1,315 @@
+namespace heli
+
+/// A Sim with the page's default settings, in calm air and open space.
+priv fn fresh() -> Sim {
+    Sim {
+        cfg_attitude: 1.0, cfg_rpm: 3800.0
+        cfg_pitch_lo: -3.0 * RAD, cfg_pitch_mid: 5.5 * RAD, cfg_pitch_hi: 11.5 * RAD
+        cfg_rate: 400.0 * RAD, cfg_yaw_rate: 300.0 * RAD, cfg_angle: 35.0 * RAD
+        cfg_expo: 0.25, cfg_ceiling: 100.0
+        cfg_limit: 500.0
+    }
+}
+
+priv fn Sim.run(mut s: Sim, seconds: f64) {
+    let n = (seconds / H).to_u64()
+    for _i in 0..n { s.tick() }
+}
+
+/// Free flight with the sticks centred in a hover, just handed over by the instructor.
+priv fn flying(attitude: bool) -> Sim {
+    let s = fresh()
+    s.cfg_attitude = if attitude { 1.0 } else { 0.0 }
+    s.start(0, true)
+    for _i in 0..16000u64 {
+        if s.handover < 0.5 { break }
+        s.in_coll = s.hover_stick
+        s.tick()
+    }
+    s
+}
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool { std.f64.abs(a - b) <= tol }
+priv fn Sim.up(s: Sim) -> Vec3 { s.quat.turn(Vec3.Y) }
+
+test "a hover burns the 300 mAh pack in about the 8 minutes GooSky quotes" {
+    let s = fresh()
+    s.start(0, true)
+    s.in_roll = 1.0
+    s.run(10.0)
+    let minutes = 0.85 * BATTERY_C / s.amps / 60.0
+    assert minutes > 7.3 && minutes < 8.7
+}
+
+test "the instructor holds a hover, leaning right against the tail rotor" {
+    let s = fresh()
+    s.start(0, true)
+    s.in_roll = 1.0
+    s.run(8.0)
+    assert s.pos.sub(s.target).length() < 0.15
+    assert s.up().x > 0.05 && s.up().x < 0.16
+    assert near(s.thrust, MASS * G, 0.05)
+}
+
+test "the instructor copes with a gusty 4 m/s wind" {
+    let s = fresh()
+    s.cfg_wind = 4.0
+    s.cfg_gust = 0.3
+    s.start(0, true)
+    s.in_roll = 1.0
+    s.run(15.0)
+    assert s.pos.sub(s.target).length() < 0.6
+    assert s.crash == 0.0
+}
+
+test "the handover waits for matching sticks" {
+    let s = fresh()
+    s.start(4, true)
+    s.in_coll = -1.0
+    s.in_hold = 1.0
+    s.run(5.0)
+    assert s.handover == 1.0 && s.crash == 0.0
+    assert s.pos.sub(s.target).length() < 0.15
+    s.in_hold = 0.0
+    s.in_coll = s.hover_stick
+    s.run(3.0)
+    assert s.handover == 0.0
+}
+
+test "it stands still on its skids while the rotor spins up" {
+    let s = fresh()
+    s.in_coll = -1.0
+    s.in_hold = 1.0
+    s.start(0, false)
+    s.run(1.0)
+    assert s.contacts == 4.0 && s.rotor < 1.0
+    s.in_hold = 0.0
+    s.run(8.0)
+    assert near(s.rotor, 3800.0 * std.f64.TAU / 60.0, 5.0)
+    assert s.contacts == 4.0 && s.crash == 0.0
+    assert near(s.pos.z, PAD_Z, 0.1) && near(s.heading(), 0.0, 0.5)
+}
+
+test "full stick reaches the configured rates in 3D mode, in every direction" {
+    for i in 0..2u64 {
+        let d: f64 = if i == 0 { 1.0 } else { -1.0 }
+        let r = flying(false)
+        r.in_roll = d
+        r.run(0.4)
+        assert near(r.omega.z, -d * r.cfg_rate, 1.3)
+        let p = flying(false)
+        p.in_pitch = d
+        p.run(0.4)
+        assert near(p.omega.x, -d * p.cfg_rate, 1.3)
+        let y = flying(false)
+        y.in_yaw = d
+        y.run(0.6)
+        assert near(y.omega.y, -d * y.cfg_yaw_rate, 0.8)
+    }
+}
+
+test "attitude mode levels itself when the stick is let go" {
+    let s = flying(true)
+    s.in_roll = 1.0
+    s.run(0.6)
+    assert s.up().x > 0.5
+    s.in_roll = 0.0
+    s.run(0.8)
+    assert s.up().y > 0.97
+}
+
+test "3D mode stays banked when the stick is let go" {
+    let s = flying(false)
+    s.in_roll = 0.6
+    s.run(0.25)
+    s.in_roll = 0.0
+    s.run(0.2)
+    let bank = s.up().x
+    s.run(0.3)
+    assert bank > 0.4 && near(s.up().x, bank, 0.15)
+}
+
+test "a collective punch climbs and kicks the nose left before the tail catches it" {
+    let s = flying(false)
+    s.in_coll = 1.0
+    let kick: f64 = 0.0
+    for _i in 0..1000u64 {
+        s.tick()
+        kick = std.f64.max(kick, s.omega.y)
+    }
+    assert s.vel.y > 1.5
+    assert kick > 0.2 && kick < 3.0
+    assert std.f64.abs(s.omega.y) < 0.5
+}
+
+priv fn hover_pitch(y: f64) -> f64 {
+    let s = fresh()
+    s.start(0, true)
+    s.in_roll = 1.0
+    s.target.y = y
+    s.run(10.0)
+    s.int_coll
+}
+
+test "ground effect makes a low hover need less pitch" {
+    assert hover_pitch(0.08) < hover_pitch(2.0) - 0.004
+}
+
+test "sinking straight down fast enters the vortex ring state, moving out of it does not" {
+    assert induced_ratio(-1.0, 0.0) > 1.4
+    assert induced_ratio(-1.0, 3.0) < 0.6
+    assert near(induced_ratio(0.0, 0.0), 1.0, 0.01)
+}
+
+test "with the motor cut, falling air keeps the rotor turning" {
+    let s = fresh()
+    s.cfg_pitch_lo = -11.5 * RAD
+    s.cfg_pitch_mid = 0.0
+    s.start(12, true)
+    s.in_roll = 1.0
+    s.run(2.0)
+    s.pos.y = 30.0
+    s.handover = 0.0
+    s.in_roll = 0.0
+    s.in_hold = 1.0
+    s.in_coll = -0.35
+    s.run(3.0)
+    assert s.torque < 0.0
+    assert s.rotor > 250.0
+}
+
+test "a motor cut in a low hover can be cushioned onto the skids" {
+    let s = fresh()
+    s.start(12, true)
+    for _i in 0..8000u64 { s.in_coll = s.hover_stick
+        s.tick() }
+    assert s.handover == 0.0
+    s.in_hold = 1.0
+    s.in_coll = 0.2
+    s.run(0.15)
+    s.in_coll = 1.0
+    s.run(3.0)
+    assert s.crash == 0.0
+    assert s.done == 1.0
+}
+
+test "tipping over on the ground is a blade strike" {
+    let s = flying(false)
+    s.pos.y = 0.12
+    s.in_roll = 1.0
+    s.run(0.5)
+    assert s.crash == 1.0
+}
+
+test "dropping it is a crash that comes to rest on the ground" {
+    let s = flying(true)
+    s.in_hold = 1.0
+    s.in_coll = 0.0
+    s.pos.y = 2.5
+    s.run(6.0)
+    assert s.crash > 0.0
+    assert s.vel.length() < 0.1
+    assert s.pos.y > 0.0 && s.pos.y < 0.12
+}
+
+test "holding the hover box completes the tail-in lesson" {
+    let s = fresh()
+    s.start(4, true)
+    for _i in 0..6000u64 { s.in_coll = s.hover_stick
+        s.tick() }
+    assert s.handover == 0.0
+    // Let the instructor fly the pupil's axes.
+    s.auto_coll = 1.0
+    s.auto_cyc = 1.0
+    s.auto_yaw = 1.0
+    s.run(32.0)
+    assert s.done == 1.0
+}
+
+test "every goal can be flown by the instructor without a crash" {
+    for id in 1..12u64 {
+        if id == 5 { continue }
+        let s = fresh()
+        s.start(id, true)
+        for _i in 0..8000u64 { s.in_coll = s.hover_stick
+            s.tick() }
+        s.auto_coll = 1.0
+        s.auto_cyc = 1.0
+        s.auto_yaw = 1.0
+        for _i in 0..200000u64 {
+            if s.done > 0.5 { break }
+            s.tick()
+        }
+        assert s.done == 1.0
+        assert s.crash == 0.0
+    }
+}
+
+/// The page switches to 3D mode and the 3D collective for these.
+priv fn upside_down(id: u64) -> Sim {
+    let s = fresh()
+    s.cfg_attitude = 0.0
+    s.cfg_pitch_lo = -11.5 * RAD
+    s.cfg_pitch_mid = 0.0
+    s.start(id, true)
+    for _i in 0..8000u64 { s.in_coll = s.hover_stick
+        s.tick() }
+    s
+}
+
+test "the instructor can fly every upside-down lesson" {
+    for id in 13..19u64 {
+        let s = upside_down(id)
+        assert s.handover == 0.0
+        s.auto_coll = 1.0
+        s.auto_cyc = 1.0
+        s.auto_yaw = 1.0
+        for _i in 0..120000u64 {
+            if s.done > 0.5 { break }
+            s.tick()
+        }
+        assert s.done == 1.0 && s.crash == 0.0
+    }
+}
+
+test "upside down, stick down climbs, stick back goes forward and the rudder is swapped" {
+    let c = upside_down(16)
+    assert c.up().y < -0.95 && c.hover_stick < -0.3
+    c.in_coll = c.hover_stick - 0.25
+    c.run(0.5)
+    assert c.vel.y > 0.3
+    let p = upside_down(16)
+    p.in_pitch = -0.3
+    p.run(0.3)
+    p.in_pitch = 0.0
+    p.run(0.4)
+    assert p.vel.z < -0.3
+    let y = upside_down(16)
+    y.in_yaw = -0.4
+    y.run(0.4)
+    assert y.heading() < -0.2
+}
+
+test "an upside-down goal does not count the right way up" {
+    let s = upside_down(17)
+    assert s.up().y > 0.95 && s.target_up == -1.0
+    s.run(0.2)
+    assert s.inside == 0.0
+}
+
+/// Whatever the sticks do, the state stays finite and nothing sinks through the ground.
+test "wild sticks never break the physics" (seed: u64, mut random: std.Tape) {
+    let s = flying(random.pick(2) == 0)
+    s.cfg_wind = random.pick(8).to_f64()
+    s.cfg_gust = 0.3
+    for _i in 0..12u64 {
+        s.in_coll = random.pick(201).to_f64() / 100.0 - 1.0
+        s.in_roll = random.pick(201).to_f64() / 100.0 - 1.0
+        s.in_pitch = random.pick(201).to_f64() / 100.0 - 1.0
+        s.in_yaw = random.pick(201).to_f64() / 100.0 - 1.0
+        s.in_hold = if random.pick(5) == 0 { 1.0 } else { 0.0 }
+        s.run(0.25)
+        assert std.f64.is_finite(s.pos.x + s.pos.y + s.pos.z + s.omega.x + s.rotor + s.quat.w)
+        assert s.pos.y > -0.1 && s.vel.length() < 40.0
+    }
+}

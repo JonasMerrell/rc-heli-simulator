@@ -1,0 +1,27 @@
+
+/* ---- Rock Crawler: added to style.css ---- */
+body { background: #2b2a26; }
+#menu footer { margin: 0 -22px; padding: 12px 22px calc(14px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); }
+#go { width: 100%; min-height: 48px; font-size: 20px; }
+#menu nav { gap: 16px; }
+.map { position: relative; display: block; width: 100%; height: 118px; margin-top: 10px; padding: 0; overflow: hidden; text-align: left; border: 2px solid var(--line); background: #333a35 center / cover no-repeat; }
+.map:first-child { margin-top: 0; }
+.map > span { position: absolute; inset: auto 0 0; padding: 22px 12px 8px; background: linear-gradient(transparent, rgba(10, 13, 11, .88)); line-height: 1.25; }
+.map b, .truck b { display: block; font-size: 20px; font-weight: 600; } .map small { font-size: 15px; }
+.map[aria-pressed=true], .truck[aria-pressed=true] { border-color: var(--go); }
+.truck { display: block; width: 100%; text-align: left; padding: 8px 12px; margin-top: 8px; border-width: 2px; line-height: 1.25; } .truck:first-child { margin-top: 0; } .truck small { color: var(--dim); font-size: 15px; } .truck[aria-pressed=true] { background: rgba(180, 240, 0, .1); }
+#facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 12px; margin: 14px 0 0; } #facts dt { color: var(--dim); font-size: 15px; grid-row: 2; } #facts dd { font-size: 21px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.swatches { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; } .swatches button { width: 30px; height: 30px; min-height: 0; padding: 0; border-radius: 50%; border: 2px solid rgba(255, 255, 255, .25); } .swatches button[aria-pressed=true] { outline: 2px solid var(--go); outline-offset: 2px; }
+.row:has(.swatches) { grid-template-columns: 1fr 232px; padding: 9px 0; }
+.row.check { grid-template-columns: 1fr auto; } .row.check input { width: 22px; height: 22px; accent-color: var(--go); }
+#b-lamps[aria-pressed=true] { background: #ffd98a; border-color: #ffd98a; color: #1d1503; font-weight: 600; }
+#b-gear.high { background: var(--go); border-color: var(--go); color: #10140a; font-weight: 600; }
+#b-gear { min-width: 92px; }
+#hint { font-size: 20px; font-weight: 600; margin: 0; }
+@media (max-width: 700px) { .map { height: 96px; } #menu nav { gap: 14px; } #buttons { flex-wrap: wrap; justify-content: flex-end; max-width: calc(100% - 24px); } body:not(.touch) #speed { bottom: 110px; } }
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; } .tabs button { min-height: 36px; padding: 5px 11px; } .tabs button[aria-pressed=true] { border-color: var(--go); background: rgba(180, 240, 0, .12); }
+.pad { margin: 8px -14px 0; } .pad svg { display: block; width: 100%; } .pad text { font: 600 17px "Barlow Semi Condensed", sans-serif; fill: var(--ink); } .pad .more { font-weight: 400; font-size: 14px; fill: var(--dim); }
+.pad .body { fill: #39423c; stroke: #59645c; stroke-width: 1.5; } .pad .trigger, .pad .bumper { fill: #2a312c; stroke: #59645c; stroke-width: 1.5; } .pad .well { fill: #232925; stroke: #59645c; } .pad .cap { fill: #4b564e; } .pad .arrow { fill: var(--go); } .pad .cross, .pad .key { fill: #1c211e; stroke: #59645c; }
+.pad .cap-text, .pad .mark { text-anchor: middle; font-size: 12px; } .pad .mark { fill: var(--dim); font-size: 11px; } .pad .lead { fill: none; stroke: #aab3a4; stroke-width: 1.2; opacity: .75; } .pad .dot { fill: #f1f4ec; }
+#menu:has(#help:not([hidden])) { width: min(560px, 100%); }
+@media (max-width: 500px) { .touch #speed { width: 180px; } }

@@ -1,0 +1,122 @@
+namespace heli
+
+/// Induced velocity over hover induced velocity, for climb ratio `x` (negative is descent) and
+/// in-plane speed ratio `mu`. Covers climb and forward flight (Glauert momentum theory), the
+/// vortex ring state (Leishman's fit to measured data) and the windmill brake state.
+pub fn induced_ratio(x: f64, mu: f64) -> f64 {
+    let v: f64 = 1.0
+    for _i in 0..12u64 {
+        v = 0.5 * v + 0.5 / std.f64.max(sqrt(mu * mu + sq(x + v)), 0.35)
+    }
+    if x >= 0.0 { return v }
+    let axial = if x > -2.0 {
+        1.0 - 1.125 * x - 1.372 * x * x - 1.718 * x * x * x - 0.655 * x * x * x * x
+    } else {
+        -0.5 * x - sqrt(0.25 * x * x - 1.0)
+    }
+    std.f64.lerp(axial, v, std.f64.smoothstep(0.2, 1.0, mu))
+}
+
+@inline
+pub fn sqrt(x: f64) -> f64 { std.f64.sqrt(std.f64.max(x, 0.0)) }
+
+/// Forces and moments of the main rotor, in body axes.
+@derive(Copy)
+pub struct RotorLoad {
+    force: Vec3
+    moment: Vec3
+}
+
+/// Advances the main rotor by `dt` for air-relative body velocity `u` and hub height `hub_y`.
+/// `up` is how upright the mast is (1 upright, -1 inverted).
+pub fn Sim.step_rotor(mut s: Sim, u: Vec3, up: f64, hub_y: f64, dt: f64) -> RotorLoad {
+    let omega = std.f64.max(s.rotor, 1.0)
+    let vt = omega * ROTOR_R
+    let plane = sqrt(u.x * u.x + u.z * u.z)
+    let mu = std.f64.min(plane / vt, 0.6)
+    let q = RHO * ROTOR_AREA * SOLIDITY * vt * vt
+
+    // Blade-element thrust, with a soft stall limit.
+    let lambda = (s.inflow + u.y) / vt
+    let raw = 0.5 * LIFT_SLOPE * (s.servo_coll / 3.0 * (1.0 + 1.5 * mu * mu) - 0.5 * lambda)
+    let r2 = sq(raw / 0.125)
+    let ct = raw / std.f64.pow(1.0 + r2 * r2 * r2, 1.0 / 6.0)
+    s.thrust = q * ct
+
+    // Momentum-theory inflow, which takes a moment to build up.
+    let sign: f64 = if s.thrust >= 0.0 { 1.0 } else { -1.0 }
+    let vh = std.f64.max(sqrt(std.f64.abs(s.thrust) / (2.0 * RHO * ROTOR_AREA)), 0.3)
+    let x = sign * u.y / vh
+    let want = 1.15 * vh * induced_ratio(x, plane / vh)
+    if up * sign > 0.4 {
+        // Ground effect: the cushion under the disc, gone once the heli moves off it.
+        let z = std.f64.max(hub_y, 0.6 * ROTOR_R)
+        want *= 1.0 - sq(ROTOR_R / (4.0 * z)) / (1.0 + sq(plane / vh))
+    }
+    // Sinking into its own downwash: rough air and lost lift.
+    let ring = std.f64.smoothstep(-0.35, -0.8, x) * (1.0 - std.f64.smoothstep(-1.5, -1.9, x))
+    ring *= 1.0 - std.f64.smoothstep(0.4, 1.1, plane / vh)
+    s.vortex += (ring - s.vortex) * dt / 0.15
+    want += s.vortex * vh * 6.0 * s.noise()
+    s.inflow += (sign * want - s.inflow) * std.f64.min(dt / 0.035, 1.0)
+
+    // Torque the air takes from the rotor. Negative when descending air drives it (autorotation).
+    let cd = CD0 + 1.2 * ct * ct
+    let profile = q * vt * cd / 8.0 * (1.0 + 4.65 * mu * mu)
+    let power = s.thrust * (s.inflow + u.y) + profile
+    s.torque = power / std.f64.max(omega, 40.0)
+
+    // First-order flapping. The disc follows the swashplate and lags the fuselage, and tilts away
+    // from the direction of flight (flap-back).
+    let tau = std.f64.min(16.0 / (LOCK * omega), 0.3)
+    let back = (8.0 / 3.0 * std.f64.abs(s.servo_coll) + 2.0 * std.f64.abs(lambda)) / vt
+    let fx = s.flap_x + dt * ((s.servo_x - back * u.x - s.flap_x) / tau + s.omega.z)
+    let fz = s.flap_z + dt * ((s.servo_z - back * u.z - s.flap_z) / tau - s.omega.x)
+    s.flap_x = clip(fx, 0.2)
+    s.flap_z = clip(fz, 0.2)
+
+    // The stiff micro head passes most of the control moment straight into the mast.
+    let k = 0.02 + 0.08 * BLADE_I * omega * omega + s.thrust * HUB_H
+    let drag = RHO * ROTOR_AREA * vt * SOLIDITY * cd / 4.0
+    RotorLoad {
+        force: Vec3.new(s.thrust * s.flap_x - drag * u.x, s.thrust, s.thrust * s.flap_z - drag * u.z)
+        moment: Vec3.new(k * s.flap_z, 0.0, -k * s.flap_x)
+    }
+}
+
+/// Main motor, speed governor and battery. Returns the motor torque on the rotor.
+pub fn Sim.step_power(mut s: Sim, dt: f64) -> f64 {
+    // The instructor's hover ignores the pupil's throttle hold switch.
+    let hold = s.in_hold > 0.5 && s.handover < 0.5 || s.crash > 0.0
+    let goal = if hold { 0.0 } else { s.cfg_rpm * std.f64.TAU / 60.0 }
+    if hold {
+        s.hold_time += dt
+        s.gov_target = std.f64.min(s.gov_target, s.rotor)
+        s.gov_int = 0.0
+    } else {
+        // Soft start from standstill; quick recovery when hold was only on briefly.
+        let ramp: f64 = if s.hold_time < 3.0 && s.rotor > 120.0 { 320.0 } else { 80.0 }
+        if s.gov_target < goal { s.gov_target = std.f64.min(std.f64.max(s.gov_target, 5.0) + ramp * dt, goal) }
+        if s.gov_target > goal { s.gov_target = goal }
+        if s.gov_target >= goal { s.hold_time = 0.0 }
+    }
+    let motor: f64 = 0.0
+    if !hold {
+        let err = s.gov_target - s.rotor
+        s.gov_int = std.f64.clamp(s.gov_int + 0.012 * err * dt, 0.0, 0.12)
+        let headroom = std.f64.max((s.volts - s.rotor * MOTOR_KE) / MOTOR_R, 0.0)
+        let limit = std.f64.min(headroom, 14.0) * MOTOR_KE
+        motor = std.f64.clamp(0.0035 * err + s.gov_int, 0.0, limit)
+    }
+    let amps_m = motor / MOTOR_KE
+    let tail_w = 0.000000000074 * s.tail * s.tail * s.tail
+    let watts = (motor * s.rotor + amps_m * amps_m * MOTOR_R) / 0.9 + tail_w / 0.6 + 0.9
+    s.amps = watts / std.f64.max(s.volts, 5.0)
+    if s.cfg_endless < 0.5 { s.charge = std.f64.max(s.charge - s.amps * dt / BATTERY_C, 0.0) }
+    let c = s.charge
+    let cell = 3.62 + 0.5 * c + 0.08 * c * c * c - 0.75 * std.f64.exp(-c * 28.0)
+    s.volts += (2.0 * cell - 0.09 * s.amps - s.volts) * std.f64.min(dt / 0.02, 1.0)
+    s.rotor = std.f64.max(s.rotor + dt * (motor - s.torque - 0.0004) / SPIN_I, 0.0)
+    s.rotor_angle = std.f64.rem_euclid(s.rotor_angle + s.rotor * dt, std.f64.TAU)
+    motor
+}

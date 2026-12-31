@@ -1,0 +1,146 @@
+namespace heli
+
+@inline
+pub fn expo(x: f64, e: f64) -> f64 { x * (1.0 - e + e * x * x) }
+
+@inline
+pub fn slew(from: f64, to: f64, tau: f64, rate: f64, dt: f64) -> f64 {
+    from + std.f64.clamp((to - from) * dt / tau, -rate * dt, rate * dt)
+}
+
+/// Blade pitch for a collective stick position, through the three-point pitch curve.
+pub fn Sim.stick_to_pitch(s: Sim, stick: f64) -> f64 {
+    if stick < 0.0 { std.f64.lerp(s.cfg_pitch_mid, s.cfg_pitch_lo, -stick) } else { std.f64.lerp(s.cfg_pitch_mid, s.cfg_pitch_hi, stick) }
+}
+
+/// Collective stick position that gives a blade pitch: the inverse of `stick_to_pitch`.
+pub fn Sim.pitch_to_stick(s: Sim, pitch: f64) -> f64 {
+    let x = if pitch < s.cfg_pitch_mid {
+        -(s.cfg_pitch_mid - pitch) / std.f64.max(s.cfg_pitch_mid - s.cfg_pitch_lo, 0.001)
+    } else {
+        (pitch - s.cfg_pitch_mid) / std.f64.max(s.cfg_pitch_hi - s.cfg_pitch_mid, 0.001)
+    }
+    clip(x, 1.0)
+}
+
+/// How far the S1 leans right in a steady hover, to cancel the sideways push of its tail rotor.
+pub fn Sim.hover_lean(s: Sim) -> f64 {
+    let drag = std.f64.max(s.torque, 0.0) / TAIL_L
+    std.f64.min(drag / std.f64.max(std.f64.abs(s.thrust), 0.6), 0.16)
+}
+
+/// The three-axis flight controller: heading-hold tail and either self-levelling (attitude mode)
+/// or pure rate control (3D mode), plus the instructor's autopilot on any axis it owns.
+pub fn Sim.step_control(mut s: Sim, dt: f64) {
+    let auto_all = s.handover > 0.5
+    let auto_cyc = auto_all || s.auto_cyc > 0.5
+    let auto_coll = auto_all || s.auto_coll > 0.5
+    let auto_yaw = auto_all || s.auto_yaw > 0.5
+    let grounded = s.contacts >= 2.0
+    let hdg = s.heading()
+    let fwd = Vec3.new(-std.f64.sin(hdg), 0.0, -std.f64.cos(hdg))
+    let right = Vec3.new(std.f64.cos(hdg), 0.0, -std.f64.sin(hdg))
+
+    // Upside down the rotor pushes towards the skids, so collective, rudder and the sideways lean
+    // all work the other way. Halfway through a flip the collective passes through zero.
+    let top = s.quat.turn(Vec3.Y).y
+    let side: f64 = if auto_cyc && s.target_up < 0.0 { -1.0 } else { 1.0 }
+
+    // Collective.
+    if auto_coll {
+        let way = clip(3.0 * top, 1.0)
+        let climb = std.f64.clamp(1.6 * (s.target.y - s.pos.y), -0.8, 0.9)
+        let e = climb - s.vel.y
+        s.int_coll = std.f64.clamp(s.int_coll + 0.09 * e * dt, 0.0, 0.2)
+        s.cmd_coll = way * std.f64.clamp(s.int_coll + 0.055 * e, -0.05, 0.2)
+        s.hover_stick += (s.pitch_to_stick(if top < 0.0 { -s.int_coll } else { s.int_coll }) - s.hover_stick) * std.f64.min(dt / 0.4, 1.0)
+    } else {
+        s.cmd_coll = s.stick_to_pitch(clip(s.in_coll, 1.0))
+    }
+
+    // Cyclic: work out the body rates we want.
+    let want_x: f64 = 0.0
+    let want_z: f64 = 0.0
+    if auto_cyc || s.cfg_attitude > 0.5 {
+        let nose: f64 = 0.0
+        let bank: f64 = 0.0
+        if auto_cyc {
+            let e = s.target.sub(s.pos)
+            e.y = 0.0
+            let v = e.scale(1.1)
+            let sp = v.length()
+            if sp > 1.2 { v = v.scale(1.2 / sp) }
+            let ev = v.sub(s.vel)
+            s.int_px = clip(s.int_px + 1.2 * ev.x * dt, 3.0)
+            s.int_pz = clip(s.int_pz + 1.2 * ev.z * dt, 3.0)
+            let a = Vec3.new(2.4 * ev.x + s.int_px, 0.0, 2.4 * ev.z + s.int_pz)
+            nose = clip(-a.dot(fwd) / G, 0.35)
+            bank = clip(a.dot(right) / G, 0.35)
+        } else {
+            nose = -expo(s.in_pitch, s.cfg_expo) * s.cfg_angle
+            bank = expo(s.in_roll, s.cfg_expo) * s.cfg_angle
+        }
+        if !grounded {
+            // The level reference is trimmed for hover, but never quite perfectly.
+            bank += 0.9 * side * s.hover_lean()
+            nose += 0.004
+        }
+        let want = Rot.about_x(nose).mul(Rot.about_z(-bank))
+        let g_want = want.inverse().turn(Vec3.Y)
+        g_want = Vec3.new(side * g_want.x, side * g_want.y, g_want.z)
+        let g_now = s.quat.inverse().turn(Vec3.Y)
+        let axis = g_want.cross(g_now)
+        if g_want.dot(g_now) < 0.0 {
+            axis = if axis.dot(axis) > 0.09 { axis.unit() } else { Vec3.Z }
+        }
+        want_x = clip(7.0 * axis.x, 5.2)
+        want_z = clip(7.0 * axis.z, 5.2)
+    } else {
+        want_x = -expo(s.in_pitch, s.cfg_expo) * s.cfg_rate
+        want_z = -expo(s.in_roll, s.cfg_expo) * s.cfg_rate
+    }
+    let k = dt / 3.0
+    let kick = 0.012 * sqrt(6.0 * k)
+    s.drift.x += kick * s.noise() - k * s.drift.x
+    s.drift.z += kick * s.noise() - k * s.drift.z
+    let ex = want_x - s.omega.x + s.drift.x
+    let ez = want_z - s.omega.z + s.drift.z
+    let lead = 16.0 / (LOCK * std.f64.max(s.rotor, 150.0))
+    if grounded || s.rotor < 150.0 {
+        s.int_x -= s.int_x * dt / 0.2
+        s.int_z -= s.int_z * dt / 0.2
+    } else {
+        s.int_x = clip(s.int_x + 0.07 * ex * dt, 0.09)
+        s.int_z = clip(s.int_z + 0.07 * ez * dt, 0.09)
+    }
+    // Disc tilt back (+z) raises the nose; disc tilt right (+x) rolls right, a negative z rate.
+    let ux = lead * want_x + 0.007 * ex + s.int_x
+    let uz = lead * want_z + 0.004 * ez + s.int_z
+    let mag = sqrt(ux * ux + uz * uz)
+    let scale = if mag > 0.16 { 0.16 / mag } else { 1.0 }
+    s.cmd_z = ux * scale
+    s.cmd_x = -uz * scale
+
+    // Tail: rate loop with heading hold, plus collective-to-tail precompensation.
+    let want_y = if auto_yaw { clip(3.0 * wrap_angle(s.target_hdg - hdg), 2.5) * (if top < 0.0 { -1.0 } else { 1.0 }) } else { -expo(s.in_yaw, s.cfg_expo) * s.cfg_yaw_rate }
+    let ey = want_y - s.omega.y
+    if grounded || s.rotor < 150.0 {
+        s.int_yaw -= s.int_yaw * dt / 0.2
+    } else {
+        s.int_yaw = clip(s.int_yaw + 0.13 * ey * dt, 0.2)
+    }
+    let spin = s.rotor / 398.0
+    let pre = 0.85 * (0.066 + 3.4 * s.cmd_coll * s.cmd_coll) * spin * spin
+    let push = std.f64.max(pre - 0.03 * ey - s.int_yaw, 0.0)
+    let idle: f64 = if s.in_hold > 0.5 && s.rotor < 60.0 || s.crash > 0.0 { 0.0 } else { 0.1 }
+    s.cmd_tail = std.f64.clamp(sqrt(push / TAIL_KT) / TAIL_MAX, idle, 1.0)
+    if s.in_hold > 0.5 && s.rotor < 60.0 || s.crash > 0.0 { s.cmd_tail = 0.0 }
+
+    // Servos and the tail motor. The tail speeds up faster than it can slow down.
+    s.servo_coll = slew(s.servo_coll, s.cmd_coll, 0.012, 3.6, dt)
+    s.servo_x = slew(s.servo_x, s.cmd_x, 0.012, 3.6, dt)
+    s.servo_z = slew(s.servo_z, s.cmd_z, 0.012, 3.6, dt)
+    let tail_goal = s.cmd_tail * TAIL_MAX * std.f64.min(s.volts / 7.6, 1.08)
+    let lag: f64 = if tail_goal > s.tail { 0.03 } else { 0.055 }
+    s.tail += (tail_goal - s.tail) * dt / lag
+}

@@ -1,0 +1,482 @@
+namespace heli
+
+// The owner's 1/24 rock crawler: a Toyota-style pickup body on an SCX24-size chassis with Injora
+// links and shocks, a brushed 050 motor on an Injora MB100 (2-3S, drag brake) and a 550 mAh 2S pack.
+//
+// Known: Swamp King M/T tyres are 64 x 24.5 mm. Measured from the owner's photos with that as the
+// scale: 140 mm wheelbase, 122 mm across the tyres, 107 mm high, 185 mm body. Weight, centre of
+// gravity, springs, damping, motor and grip are estimates.
+//
+// Two solid axles hang from the chassis on links: each can move up and down and tilt, nothing else.
+// These are the pickup's numbers. The other trucks and all parts are in web/vehicles.js, which sets the
+// v_ fields of Sim; with nothing set, `pickup` below fills them from here.
+//
+// Both differentials are locked and there is no centre one, so all four wheels turn together.
+pub const C_MASS: f64 = 0.42
+pub const C_I_PITCH: f64 = 0.0013
+pub const C_I_YAW: f64 = 0.0018
+pub const C_I_ROLL: f64 = 0.0005
+/// Centre of gravity above level ground.
+pub const C_CG_H: f64 = 0.041
+pub const TYRE_R: f64 = 0.032
+/// From the middle of a tyre to its outer rows of tread.
+const ROW: f64 = 0.0098
+/// Half the wheelbase, and from the middle of the truck to the middle of a tyre.
+pub const HALF_BASE: f64 = 0.07
+pub const HALF_TRACK: f64 = 0.0485
+/// Axle centre below the centre of gravity with the truck at rest.
+const AXLE_Y: f64 = -0.0102
+const AXLE_M: f64 = 0.1
+const AXLE_I: f64 = 0.0002
+/// Per axle: both springs together, their damping, and the same for tilting.
+const SPRING: f64 = 260.0
+const SPRING_C: f64 = 3.2
+const TILT_K: f64 = 0.16
+const TILT_C: f64 = 0.0022
+const TRAVEL: f64 = 0.0085
+const TILT_MAX: f64 = 0.42
+/// Turning inertia of wheels, shafts and the geared-up motor; torque of a stalled motor at the
+/// wheels; and wheel speed (rad/s) at full throttle on a full pack with nothing to push.
+const DRIVE_I: f64 = 0.0005
+const STALL: f64 = 0.45
+pub const FREE_SPIN: f64 = 52.0
+/// While it changes gear nothing drives or holds the wheels.
+const SHIFT_TIME: f64 = 0.12
+const STEER_RATE: f64 = 5.0
+pub const C_BATTERY_C: f64 = 1980.0
+/// Most parts that can scrape: `v_scrape` has room for this many.
+const MOST_SCRAPES: u64 = 48
+/// Contact points around a tyre, and across it.
+const SPOKES: u64 = 24
+const ROWS: u64 = 3
+const COS15: f64 = 0.9659258262890683
+const SIN15: f64 = 0.25881904510252074
+/// The piece of ground under the truck, handed over by the page: 64 x 64 heights, 1 cm apart.
+pub const PATCH: u64 = 64
+pub const CELL: f64 = 0.01
+
+/// Parts that can scrape, in millimetres from the point on level ground under the centre of gravity.
+/// Kind 0 is the chassis, 1 the front axle and 2 the rear.
+const SCRAPES: [Touch; 34] = [
+    Touch { x: 20.0, y: 30.0, z: -18.0, kind: 0 },
+    Touch { x: -20.0, y: 30.0, z: -18.0, kind: 0 },
+    Touch { x: 20.0, y: 30.0, z: 14.0, kind: 0 },
+    Touch { x: -20.0, y: 30.0, z: 14.0, kind: 0 },
+    Touch { x: 38.0, y: 34.0, z: -20.0, kind: 0 },
+    Touch { x: -38.0, y: 34.0, z: -20.0, kind: 0 },
+    Touch { x: 38.0, y: 34.0, z: 12.0, kind: 0 },
+    Touch { x: -38.0, y: 34.0, z: 12.0, kind: 0 },
+    Touch { x: 14.0, y: 29.0, z: -42.0, kind: 0 },
+    Touch { x: -14.0, y: 29.0, z: -42.0, kind: 0 },
+    Touch { x: 16.0, y: 31.0, z: 42.0, kind: 0 },
+    Touch { x: -16.0, y: 31.0, z: 42.0, kind: 0 },
+    Touch { x: 12.0, y: 44.0, z: -92.0, kind: 0 },
+    Touch { x: -12.0, y: 44.0, z: -92.0, kind: 0 },
+    Touch { x: 30.0, y: 58.0, z: -96.0, kind: 0 },
+    Touch { x: -30.0, y: 58.0, z: -96.0, kind: 0 },
+    Touch { x: 29.0, y: 74.0, z: -94.0, kind: 0 },
+    Touch { x: -29.0, y: 74.0, z: -94.0, kind: 0 },
+    Touch { x: 30.0, y: 52.0, z: 87.0, kind: 0 },
+    Touch { x: -30.0, y: 52.0, z: 87.0, kind: 0 },
+    Touch { x: 30.0, y: 68.0, z: 88.0, kind: 0 },
+    Touch { x: -30.0, y: 68.0, z: 88.0, kind: 0 },
+    Touch { x: 35.0, y: 105.0, z: -36.0, kind: 0 },
+    Touch { x: -35.0, y: 105.0, z: -36.0, kind: 0 },
+    Touch { x: 36.0, y: 105.0, z: 18.0, kind: 0 },
+    Touch { x: -36.0, y: 105.0, z: 18.0, kind: 0 },
+    Touch { x: 20.0, y: 88.0, z: 60.0, kind: 0 },
+    Touch { x: -20.0, y: 88.0, z: 60.0, kind: 0 },
+    Touch { x: 0.0, y: 19.0, z: -70.0, kind: 1 },
+    Touch { x: 24.0, y: 26.0, z: -70.0, kind: 1 },
+    Touch { x: -24.0, y: 26.0, z: -70.0, kind: 1 },
+    Touch { x: 0.0, y: 19.0, z: 70.0, kind: 2 },
+    Touch { x: 24.0, y: 26.0, z: 70.0, kind: 2 },
+    Touch { x: -24.0, y: 26.0, z: 70.0, kind: 2 },
+]
+
+/// The truck used when the page has not chosen one.
+priv fn Sim.pickup(mut s: Sim) {
+    s.v_mass = C_MASS
+    s.v_i_pitch = C_I_PITCH
+    s.v_i_yaw = C_I_YAW
+    s.v_i_roll = C_I_ROLL
+    s.v_cg = C_CG_H
+    s.v_tyre = TYRE_R
+    s.v_row = ROW
+    s.v_base = HALF_BASE
+    s.v_track = HALF_TRACK
+    s.v_axle_y = AXLE_Y
+    s.v_axle_m = AXLE_M
+    s.v_axle_i = AXLE_I
+    s.v_spring = SPRING
+    s.v_spring_c = SPRING_C
+    s.v_tilt_k = TILT_K
+    s.v_tilt_c = TILT_C
+    s.v_travel = TRAVEL
+    s.v_tilt_max = TILT_MAX
+    s.v_drive_i = DRIVE_I
+    s.v_stall = STALL
+    s.v_free = FREE_SPIN
+    // So high that it never limits.
+    s.v_punch = 10000.0
+    s.v_cells = 2.0
+    s.v_capacity = C_BATTERY_C
+    s.v_rear_steer = 0.0
+    s.v_scrape_n = SCRAPES.len().to_f64()
+    for i in 0..SCRAPES.len() {
+        let t = SCRAPES[i]
+        s.v_scrape[4 * i] = t.x
+        s.v_scrape[4 * i + 1] = t.y
+        s.v_scrape[4 * i + 2] = t.z
+        s.v_scrape[4 * i + 3] = t.kind.to_f64()
+    }
+}
+
+/// Height of the ground and the way its surface faces.
+@derive(Copy)
+pub struct Ground { pub h: f64, pub up: Vec3 }
+
+pub fn Sim.ground_at(s: Sim, x: f64, z: f64) -> Ground {
+    let most = (PATCH - 2).to_f64()
+    let u = std.f64.clamp((x - s.patch_x) / CELL, 0.0, most + 0.999)
+    let v = std.f64.clamp((z - s.patch_z) / CELL, 0.0, most + 0.999)
+    let i = u.to_u64()
+    let j = v.to_u64()
+    let a = u - i.to_f64()
+    let b = v - j.to_f64()
+    let k = j * PATCH + i
+    let h00 = s.patch[k]
+    let h10 = s.patch[k + 1]
+    let h01 = s.patch[k + PATCH]
+    let h11 = s.patch[k + PATCH + 1]
+    let near = h00 + a * (h10 - h00)
+    let far = h01 + a * (h11 - h01)
+    let dx = ((1.0 - b) * (h10 - h00) + b * (h11 - h01)) / CELL
+    let dz = (far - near) / CELL
+    Ground { h: near + b * (far - near), up: Vec3.new(-dx, 1.0, -dz).unit() }
+}
+
+/// One axle: how far it is pushed up and tilted, and how fast.
+@derive(Copy)
+struct Axle { y: f64, vy: f64, tilt: f64, spin: f64 }
+
+/// What the ground does to an axle (force, moment about its centre, world axes), the torque it puts
+/// into turning the wheels forward, and how many of its tyres touch.
+@derive(Copy)
+struct Push { load: Load, turning: f64, tyres: f64 }
+
+/// Tyres of one axle on the ground, turned by `steer`. Rubber sticks where it touches and gives a
+/// little before it slips, which is what lets the truck stand still on a slope.
+priv fn Sim.tyres(mut s: Sim, front: bool, steer: f64, ax: Axle, world_spin: Vec3) -> Push {
+    let load = Load { force: Vec3.ZERO, moment: Vec3.ZERO }
+    let turning: f64 = 0.0
+    let tyres: f64 = 0.0
+    let up = s.quat.turn(Vec3.Y)
+    let back = s.quat.turn(Vec3.Z)
+    let arm = s.quat.turn(Vec3.new(0.0, s.v_axle_y + ax.y, if front { -s.v_base } else { s.v_base }))
+    let track = s.v_track
+    let width = s.v_row
+    let tyre = s.v_tyre
+    let grip = s.cfg_grip * s.ground_grip
+    let st = std.f64.sin(ax.tilt)
+    let ct = std.f64.cos(ax.tilt)
+    let across = s.quat.turn(Vec3.new(ct, st, 0.0))
+    let top = s.quat.turn(Vec3.new(-st, ct, 0.0))
+    let axis = across.scale(std.f64.cos(steer)).add(back.scale(std.f64.sin(steer)))
+    let rear = axis.cross(top)
+    for w in 0..2u64 {
+        let hub = across.scale(if w == 0 { track } else { -track })
+        let first = ((if front { 0u64 } else { 2u64 }) + w) * SPOKES * ROWS * 3
+        let touching = false
+        for row in 0..ROWS {
+            let side = (row.to_f64() - 1.0) * width
+            let r = if row == 1 { tyre } else { tyre - 0.0007 }
+            let cx: f64 = 1.0
+            let sx: f64 = 0.0
+            for i in 0..SPOKES {
+                let k = first + (row * SPOKES + i) * 3
+                let spoke = top.scale(-cx * r).add(rear.scale(sx * r))
+                let nc = cx * COS15 - sx * SIN15
+                sx = sx * COS15 + cx * SIN15
+                cx = nc
+                let from_axle = hub.add(axis.scale(side)).add(spoke)
+                let from_cg = arm.add(from_axle)
+                let p = s.pos.add(from_cg)
+                let g = s.ground_at(p.x, p.z)
+                if p.y >= g.h {
+                    s.hold[k] = 0.0
+                    s.hold[k + 1] = 0.0
+                    s.hold[k + 2] = 0.0
+                    continue
+                }
+                touching = true
+                let deep = (g.h - p.y) * g.up.y
+                let depth = std.f64.min(deep, 0.015)
+                let v = s.vel.add(world_spin.cross(from_cg)).add(up.scale(ax.vy)).add(back.scale(ax.spin).cross(from_axle)).sub(axis.cross(spoke).scale(s.wheel))
+                let vn = v.dot(g.up)
+                // Soft tyre: gives easily at first, then its foam and rim push back.
+                let n = std.f64.max(120.0 * depth * (1.0 + depth / 0.003) - 0.9 * vn, 0.0)
+                // Off a ledge into the side of a wall: ease it out, don't throw it.
+                if deep > 0.015 && vn > 0.3 { n = 0.0 }
+                let vt = v.sub(g.up.scale(vn))
+                let held = Vec3.new(s.hold[k], s.hold[k + 1], s.hold[k + 2])
+                held = held.sub(g.up.scale(held.dot(g.up))).add(vt.scale(H))
+                let drag = held.scale(-350.0).sub(vt.scale(1.2))
+                let most = grip * n
+                let size = drag.length()
+                if size > most {
+                    drag = drag.scale(most / size)
+                    held = drag.scale(-1.0 / 350.0)
+                }
+                s.hold[k] = held.x
+                s.hold[k + 1] = held.y
+                s.hold[k + 2] = held.z
+                let f = g.up.scale(n).add(drag)
+                load = load.push(from_axle, f)
+                turning -= spoke.cross(f).dot(axis)
+            }
+        }
+        if touching { tyres += 1.0 }
+    }
+    Push { load, turning, tyres }
+}
+
+/// Spring, damper and stops of an axle: force on the chassis along its up axis, and tilt moment.
+@derive(Copy)
+struct Hang { lift: f64, twist: f64 }
+
+priv fn Sim.hang(s: Sim, ax: Axle) -> Hang {
+    let over = ax.y - clip(ax.y, s.v_travel)
+    let lean = ax.tilt - clip(ax.tilt, s.v_tilt_max)
+    let spring = std.f64.max(0.5 * s.v_mass * G + s.v_spring * ax.y, 0.0)
+    Hang { lift: spring + s.v_spring_c * ax.vy + 6000.0 * over, twist: s.v_tilt_k * ax.tilt + s.v_tilt_c * ax.spin + 8.0 * lean }
+}
+
+priv fn Sim.moved(s: Sim, ax: Axle, push: Load, h: Hang, up: Vec3, back: Vec3, dt: f64) -> Axle {
+    let vy = clip(ax.vy + dt * (push.force.dot(up) - h.lift) / s.v_axle_m, 3.0)
+    let spin = clip(ax.spin + dt * (push.moment.dot(back) - h.twist) / s.v_axle_i, 40.0)
+    Axle { y: ax.y + vy * dt, vy, tilt: ax.tilt + spin * dt, spin }
+}
+
+/// Motor, gears, drag brake and battery. Returns the torque on the wheels.
+priv fn Sim.step_motor(mut s: Sim, turning: f64, dt: f64) -> f64 {
+    let asked = if s.in_hold > 0.5 || s.crash > 0.0 { 0.0 } else { clip(s.in_pitch, 1.0) }
+    // Fine control near the middle of the stick.
+    let shaped = asked * (1.0 - s.cfg_expo + s.cfg_expo * asked * asked)
+    let tuned = if s.cfg_speed > 0.0 { s.cfg_speed } else { 1.0 }
+    // With more cells or a stronger motor the controller eases a full stick in, or the truck would throw itself on its back.
+    let more = shaped * s.throttle >= 0.0 && std.f64.abs(shaped) > std.f64.abs(s.throttle)
+    let rate = if more { std.f64.min(s.v_punch / (s.v_free * s.gear * tuned * 0.5 * s.v_cells), 6.0) } else { 6.0 }
+    s.throttle += clip(shaped - s.throttle, rate * dt)
+    let want = if s.cfg_gear > 0.0 { s.cfg_gear } else { 1.0 }
+    if want != s.gear {
+        s.gear = want
+        s.shift_t = SHIFT_TIME
+    }
+    s.shift_t = std.f64.max(s.shift_t - dt, 0.0)
+    // A gear that turns the wheels slower pushes them that much harder.
+    let stall = s.v_stall / s.gear
+    let free = s.v_free * s.gear * tuned
+    let torque: f64 = 0.0
+    if s.shift_t > 0.0 {
+        s.brake = 0.0
+        torque = -clip(0.05 * s.wheel, 0.012)
+        s.amps = 0.15
+    } else if std.f64.abs(s.throttle) < 0.02 {
+        // Stick in the middle: the controller shorts the motor and the gears hold the truck.
+        s.brake = clip(s.brake + s.wheel * dt, 0.03)
+        torque = -clip(6.0 * s.brake + 0.03 * s.wheel, 0.16)
+        s.amps = 0.15
+    } else {
+        s.brake = 0.0
+        // Stall torque and free speed are for two cells. A third adds half to
+        // the speed, but the controller lets only a little more current through.
+        let push = s.throttle * s.volts / 8.0
+        let pull = clip(stall * (push - s.wheel / free), stall * (0.7 + 0.15 * s.v_cells))
+        torque = pull - clip(0.05 * s.wheel, 0.012)
+        s.amps = 0.15 + 11.0 * std.f64.abs(pull) / stall * std.f64.abs(s.throttle)
+    }
+    s.wheel = clip(s.wheel + dt * (torque + turning) / s.v_drive_i, 260.0)
+    s.wheel_angle = std.f64.rem_euclid(s.wheel_angle + s.wheel * dt, std.f64.TAU)
+    if s.cfg_endless < 0.5 { s.charge = std.f64.max(s.charge - s.amps * dt / s.v_capacity, 0.0) }
+    let c = s.charge
+    let cell = 3.62 + 0.5 * c + 0.08 * c * c * c - 0.75 * std.f64.exp(-c * 28.0)
+    s.volts += (s.v_cells * cell - 0.025 * s.v_cells * s.amps - s.volts) * std.f64.min(dt / 0.02, 1.0)
+    torque
+}
+
+/// One 2 kHz step of the crawler.
+pub fn Sim.tick_crawler(mut s: Sim, dt: f64) {
+    if s.v_mass <= 0.0 { s.pickup() }
+    if s.drop > 0.5 { s.set_down() }
+    if s.in_right > 0.5 { s.rescue() }
+    // Set back somewhere else, it waits there until the page has handed over the ground of that place.
+    let half = 0.5 * PATCH.to_f64() * CELL
+    if std.f64.max(std.f64.abs(s.pos.x - s.patch_x - half), std.f64.abs(s.pos.z - s.patch_z - half)) > 0.2 { return }
+    let want = clip(s.in_roll, 1.0) * s.cfg_steer
+    s.steer += clip(want - s.steer, STEER_RATE * dt)
+
+    let up = s.quat.turn(Vec3.Y)
+    let back = s.quat.turn(Vec3.Z)
+    let world_spin = s.quat.turn(s.omega)
+    let front = Axle { y: s.front_y, vy: s.front_vy, tilt: s.front_tilt, spin: s.front_spin }
+    let rear = Axle { y: s.rear_y, vy: s.rear_vy, tilt: s.rear_tilt, spin: s.rear_spin }
+    let pf = s.tyres(true, s.steer, front, world_spin)
+    let pr = s.tyres(false, s.steer * s.v_rear_steer, rear, world_spin)
+    let on_front = pf.load
+    let on_rear = pr.load
+    let arm_f = s.quat.turn(Vec3.new(0.0, s.v_axle_y + front.y, -s.v_base))
+    let arm_r = s.quat.turn(Vec3.new(0.0, s.v_axle_y + rear.y, s.v_base))
+    s.contacts = pf.tyres + pr.tyres
+
+    // Everything that scrapes.
+    let body = Load { force: Vec3.ZERO, moment: Vec3.ZERO }
+    s.scrape *= 1.0 - 8.0 * dt
+    let scrapes = std.num.min(s.v_scrape_n.to_u64(), MOST_SCRAPES)
+    for i in 0..scrapes {
+        let kind = s.v_scrape[4 * i + 3]
+        let b = Vec3.new(s.v_scrape[4 * i] * 0.001, s.v_scrape[4 * i + 1] * 0.001 - s.v_cg, s.v_scrape[4 * i + 2] * 0.001)
+        if kind > 0.5 {
+            let ax = if kind < 1.5 { front } else { rear }
+            b.y += ax.y + b.x * ax.tilt
+        }
+        let r = s.quat.turn(b)
+        let p = s.pos.add(r)
+        let g = s.ground_at(p.x, p.z)
+        if p.y >= g.h { continue }
+        let v = s.vel.add(world_spin.cross(r))
+        if kind > 0.5 {
+            let ax = if kind < 1.5 { front } else { rear }
+            v = v.add(up.scale(ax.vy))
+        }
+        let deep = (g.h - p.y) * g.up.y
+        if deep > 0.02 && v.dot(g.up) > 0.3 { continue }
+        let depth = std.f64.min(deep, 0.02)
+        let f = surface_push(depth, g.up, v, 1500.0, 4.0, 0.38)
+        s.scrape = std.f64.max(s.scrape, v.length())
+        if kind < 0.5 { body = body.push(r, f) }
+        else if kind < 1.5 { on_front = on_front.push(r.sub(arm_f), f) }
+        else { on_rear = on_rear.push(r.sub(arm_r), f) }
+    }
+
+    let torque = s.step_motor(pf.turning + pr.turning, dt)
+    let hf = s.hang(front)
+    let hr = s.hang(rear)
+    let force = body.force
+    let moment = body.moment
+    for i in 0..2u64 {
+        let l = if i == 0 { on_front } else { on_rear }
+        let h = if i == 0 { hf } else { hr }
+        let arm = if i == 0 { arm_f } else { arm_r }
+        // The links carry everything but the axle's own two movements, which go through the springs.
+        let f = l.force.add(up.scale(h.lift - l.force.dot(up)))
+        force = force.add(f)
+        moment = moment.add(arm.cross(f)).add(l.moment).add(back.scale(h.twist - l.moment.dot(back)))
+    }
+    // The ground's torque on the wheels turns the drivetrain, and the motor pushes back on the truck.
+    let side = s.quat.turn(Vec3.new(1.0, 0.0, 0.0))
+    moment = moment.add(side.scale(pf.turning + pr.turning + torque))
+    let nf = s.moved(front, on_front, hf, up, back, dt)
+    let nr = s.moved(rear, on_rear, hr, up, back, dt)
+    s.front_y = nf.y
+    s.front_vy = nf.vy
+    s.front_tilt = nf.tilt
+    s.front_spin = nf.spin
+    s.rear_y = nr.y
+    s.rear_vy = nr.vy
+    s.rear_tilt = nr.tilt
+    s.rear_spin = nr.spin
+
+    // Sand, mud and water hold the wheels back.
+    let sink = s.ground_drag * s.contacts * 0.25
+    force.x -= sink * s.vel.x
+    force.z -= sink * s.vel.z
+    force.y -= s.v_mass * G
+    let m = s.quat.inverse().turn(moment)
+    let w = s.omega
+    s.vel = s.vel.add(force.scale(dt / s.v_mass))
+    s.omega = Vec3.new(
+        clip(w.x + dt * (m.x - (s.v_i_roll - s.v_i_yaw) * w.y * w.z) / s.v_i_pitch, 30.0),
+        clip(w.y + dt * (m.y - (s.v_i_pitch - s.v_i_roll) * w.z * w.x) / s.v_i_yaw, 30.0),
+        clip(w.z + dt * (m.z - (s.v_i_yaw - s.v_i_pitch) * w.x * w.y) / s.v_i_roll, 30.0),
+    )
+    s.pos = s.pos.add(s.vel.scale(dt))
+    s.quat = s.quat.spin(s.omega, dt)
+
+    // Remember where it last stood safely, half a second or more ago, and notice when it lies down.
+    let upright = s.quat.turn(Vec3.Y).y
+    s.safe_t += dt
+    if s.safe_t > 1.0 && s.contacts > 3.5 && upright > 0.85 {
+        s.safe_t = 0.0
+        s.safe_pos = s.last_pos
+        s.safe_quat = s.last_quat
+        s.last_pos = s.pos
+        s.last_quat = s.quat
+    }
+    s.rolled = if upright < 0.3 && s.vel.length() < 0.08 { s.rolled + dt } else { 0.0 }
+}
+
+/// Stands the truck still, with its axles level.
+priv fn Sim.settle(mut s: Sim) {
+    s.vel = Vec3.ZERO
+    s.omega = Vec3.ZERO
+    s.front_y = 0.0
+    s.front_vy = 0.0
+    s.front_tilt = 0.0
+    s.front_spin = 0.0
+    s.rear_y = 0.0
+    s.rear_vy = 0.0
+    s.rear_tilt = 0.0
+    s.rear_spin = 0.0
+    s.wheel = 0.0
+    s.throttle = 0.0
+    s.gear = if s.cfg_gear > 0.0 { s.cfg_gear } else { 1.0 }
+    s.shift_t = 0.0
+    s.brake = 0.0
+    s.rolled = 0.0
+    s.hold = [0.0; 864]
+}
+
+/// Puts it on the ground below, on the highest thing under its four wheels.
+priv fn Sim.set_down(mut s: Sim) {
+    let top: f64 = -1.0
+    for i in 0..4u64 {
+        let b = Vec3.new(if i % 2 == 0 { s.v_track } else { -s.v_track }, 0.0, if i < 2 { s.v_base } else { -s.v_base })
+        let p = s.pos.add(s.quat.turn(b))
+        top = std.f64.max(top, s.ground_at(p.x, p.z).h)
+    }
+    s.pos.y = top + s.v_cg - 0.001
+    s.last_pos = s.pos
+    s.last_quat = s.quat
+    s.safe_pos = s.pos
+    s.safe_quat = s.quat
+    s.drop = 0.0
+}
+
+/// Picks it up and puts it back where it last stood well.
+priv fn Sim.rescue(mut s: Sim) {
+    s.in_right = 0.0
+    s.settle()
+    s.pos = s.safe_pos
+    s.pos.y += 0.004
+    s.quat = s.safe_quat
+    s.last_pos = s.safe_pos
+    s.last_quat = s.safe_quat
+    s.rescues += 1.0
+}
+
+/// Stands the truck at its start; the first step puts it on the ground there.
+pub fn Sim.start_crawler(mut s: Sim, x: f64, z: f64, hdg: f64) {
+    if s.v_mass <= 0.0 { s.pickup() }
+    s.settle()
+    s.pos = Vec3.new(x, 0.1, z)
+    s.quat = Rot.about_y(hdg)
+    s.steer = 0.0
+    s.scrape = 0.0
+    s.rescues = 0.0
+    s.safe_t = 0.0
+    s.in_right = 0.0
+    s.handover = 0.0
+    s.volts = 4.15 * s.v_cells
+    s.drop = 1.0
+}

@@ -1,0 +1,457 @@
+namespace heli
+
+// The Flite Test Mighty Mini Tiny Twig, built from Maker Foam and flown with Power Pack A on 2S.
+//
+// Published by Flite Test: 743 mm span, 584 mm long, 270 g without battery, balance point 1.5 to
+// 2 inches behind the leading edge, 12 degree throws with 30% expo, 2S 650-850 mAh, up to 10
+// minutes. Power Pack A: 1806 motor, 2280 kV, 6x3 propeller. The proportions (chord, tail, gear)
+// are measured from the product photo; coefficients and moments of inertia are estimates.
+pub const P_MASS: f64 = 0.318
+pub const P_CHORD: f64 = 0.16
+pub const P_SPAN: f64 = 0.743
+pub const P_AREA: f64 = 0.1189
+pub const P_ASPECT: f64 = 4.64
+pub const P_I_PITCH: f64 = 0.0055
+pub const P_I_YAW: f64 = 0.0098
+pub const P_I_ROLL: f64 = 0.0049
+/// Wing quarter-chord, tail quarter-chords and propeller, along the fuselage from the balance point.
+const WING_Z: f64 = -0.005
+const WING_Y: f64 = 0.017
+const STAB_Z: f64 = 0.256
+const STAB_Y: f64 = -0.005
+const STAB_AREA: f64 = 0.0166
+const FIN_Z: f64 = 0.262
+const FIN_Y: f64 = 0.055
+const FIN_AREA: f64 = 0.0088
+const PROP_Z: f64 = -0.25
+const PROP_Y: f64 = -0.018
+const PROP_D: f64 = 0.1524
+const PROP_DISC: f64 = 0.01824
+const PROP_I: f64 = 0.000007
+/// Advance ratio at which a 6x3 stops pulling.
+const PROP_J0: f64 = 0.62
+const P_KE: f64 = 0.004188
+const P_OHM: f64 = 0.15
+/// 850 mAh in coulombs.
+pub const P_BATTERY_C: f64 = 3060.0
+/// Centre of gravity above the ground when it sits on its wheels and tail, and that nose-up angle.
+pub const P_CG_H: f64 = 0.098
+pub const P_SIT: f64 = 0.262
+/// The take-off strip runs left to right in front of the pilot.
+pub const STRIP_Z: f64 = -9.0
+/// Speed the instructor flies at, and the throttle that roughly holds it.
+pub const P_CRUISE: f64 = 8.5
+
+/// An aerofoil: lift slope and zero-lift angle for the whole surface, stall angles pulling up and
+/// pushing down (a cambered wing gives up sooner upside down), drag at zero
+/// lift, and induced drag factor.
+@derive(Copy)
+struct Foil { slope: f64, zero: f64, stall: f64, stall_down: f64, cd0: f64, induced: f64 }
+
+const WING: Foil = Foil { slope: 4.1, zero: -0.07, stall: 0.315, stall_down: 0.25, cd0: 0.018, induced: 0.086 }
+const STAB: Foil = Foil { slope: 3.1, zero: 0.0, stall: 0.25, stall_down: 0.25, cd0: 0.018, induced: 0.12 }
+const FIN: Foil = Foil { slope: 2.7, zero: 0.0, stall: 0.24, stall_down: 0.24, cd0: 0.018, induced: 0.16 }
+
+/// Force of a surface along its normal and along the nose, its lift coefficient, and how stalled it is.
+@derive(Copy)
+struct Lift { n: f64, f: f64, cl: f64, stalled: f64 }
+
+/// Air loads on a surface that moves at `n` along its normal and `f` along the nose. `shift` is
+/// what the control surface adds to the angle of attack. Valid at every angle, so it can stall,
+/// spin and fly backwards.
+priv fn foil_lift(n: f64, f: f64, area: f64, foil: Foil, incidence: f64, shift: f64, ground: f64) -> Lift {
+    let v2 = n * n + f * f
+    if v2 < 0.0001 { return Lift { n: 0.0, f: 0.0, cl: 0.0, stalled: 0.0 } }
+    let v = sqrt(v2)
+    let geo = wrap_angle(std.f64.atan2(-n, f) + incidence)
+    let a = geo - foil.zero + shift
+    // Separation spreads over several degrees around the stall angle. A deflected surface
+    // brings the stall forward a little.
+    let load = geo - foil.zero + 0.35 * shift
+    let over = std.f64.max(load - foil.stall, -load - foil.stall_down)
+    let stalled = 1.0 / (1.0 + std.f64.exp(-std.f64.clamp(over / 0.04, -30.0, 30.0)))
+    let near = foil.slope * std.f64.clamp(a, -0.6, 0.6)
+    let sn = std.f64.sin(geo)
+    let cs = std.f64.cos(geo)
+    let cl = std.f64.lerp(near, 2.3 * sn * cs + 0.4 * foil.slope * shift * cs * std.f64.abs(cs), stalled)
+    let cd = foil.cd0 + std.f64.lerp(foil.induced * ground * near * near, 1.75 * sn * sn, stalled) + 0.12 * shift * shift
+    let q = 0.5 * RHO * area
+    Lift {
+        n: q * v * (cl * f - cd * n)
+        f: q * v * (-cl * n - cd * f)
+        cl: cl
+        stalled: stalled
+    }
+}
+
+/// Throttle 0..1 from the stick; the cut switch, a crash or an empty pack stops the motor.
+pub fn Sim.throttle_goal(s: Sim) -> f64 {
+    let cut = s.in_hold > 0.5 && s.handover < 0.5 || s.crash > 0.0
+    if cut { return 0.0 }
+    // Below 3 V a cell the speed controller backs off.
+    0.5 * (s.cmd_coll + 1.0) * std.f64.clamp((s.volts - 5.6) / 0.6, 0.0, 1.0)
+}
+
+/// Motor, propeller and battery. Returns the thrust.
+priv fn Sim.step_prop(mut s: Sim, ahead: f64, dt: f64) -> f64 {
+    let n = std.f64.max(s.rotor, 1.0) / std.f64.TAU
+    let j = std.f64.clamp(ahead / (n * PROP_D), -0.4, 1.3)
+    let x = j / PROP_J0
+    let d2 = PROP_D * PROP_D
+    let q = RHO * n * n * d2 * d2
+    s.thrust = q * std.f64.clamp(0.1 * (1.0 - x), -0.015, 0.115)
+    // Past zero thrust the air turns the propeller instead.
+    s.torque = q * PROP_D / std.f64.TAU * std.f64.clamp(0.045 * (1.0 - 0.75 * x * x), -0.02, 0.045)
+    let duty = s.throttle
+    // The controller switches the pack on and off, so amps through the motor are not pack amps.
+    let amps_m = std.f64.clamp((duty * s.volts - s.rotor * P_KE) / P_OHM, 0.0, 22.0)
+    let motor = P_KE * std.f64.max(amps_m - 0.5, 0.0)
+    let drag = if s.rotor > 0.5 { 0.0006 } else { 0.0 }
+    s.rotor = std.f64.max(s.rotor + dt * (motor - s.torque - drag) / PROP_I, 0.0)
+    s.rotor_angle = std.f64.rem_euclid(s.rotor_angle + s.rotor * dt, std.f64.TAU)
+    s.amps = amps_m * duty + 0.15
+    if s.cfg_endless < 0.5 { s.charge = std.f64.max(s.charge - s.amps * dt / P_BATTERY_C, 0.0) }
+    let c = s.charge
+    let cell = 3.62 + 0.5 * c + 0.08 * c * c * c - 0.75 * std.f64.exp(-c * 28.0)
+    s.volts += (2.0 * cell - 0.045 * s.amps - s.volts) * std.f64.min(dt / 0.02, 1.0)
+    s.thrust
+}
+
+/// Every air load on the airframe, in body axes. `u` is the velocity through the air.
+priv fn Sim.plane_air(mut s: Sim, u: Vec3, height: f64, dt: f64) -> Load {
+    let w = s.omega
+    let l = Load { force: Vec3.ZERO, moment: Vec3.ZERO }
+
+    // Propeller: a little down and right thrust, as built into the power pod.
+    let ahead = -u.z
+    let thrust = s.step_prop(ahead, dt)
+    l = l.push(Vec3.new(0.0, PROP_Y, PROP_Z), Vec3.new(0.026 * thrust, -0.052 * thrust, -thrust))
+    // Torque rolls it left, and the spinning mass answers a turn a quarter-turn later.
+    l.moment.z += s.torque
+    let spin = PROP_I * s.rotor
+    l.moment.x += spin * w.y
+    l.moment.y -= spin * w.x
+    // Sideways airflow through the disc drags the propeller along.
+    l = l.push(Vec3.new(0.0, PROP_Y, PROP_Z), Vec3.new(u.x, u.y, 0.0).scale(-0.0000045 * s.rotor))
+
+    // Slipstream over the middle of the wing and the tail.
+    let pull = std.f64.max(thrust, 0.0) / (2.0 * RHO * PROP_DISC)
+    let half = 0.5 * std.f64.max(ahead, 0.0)
+    let wash = sqrt(half * half + pull) - half
+
+    // Ground effect trims induced drag close to the ground.
+    let g = sq(16.0 * std.f64.max(height + 0.02, 0.02) / P_SPAN)
+    let ground = g / (1.0 + g)
+
+    // Wing in ten strips, so roll damping, adverse yaw, tip stall and spins come by themselves.
+    let cl: f64 = 0.0
+    let stalled: f64 = 0.0
+    for i in 0..10u64 {
+        let x = (i.to_f64() - 4.5) * 0.0743
+        let side: f64 = if x > 0.0 { 1.0 } else { -1.0 }
+        // The high wing and the fuselage together act like two degrees of dihedral.
+        let n = u.y + w.z * x - w.x * WING_Z - side * 0.035 * u.x
+        let f = -(u.z + w.x * WING_Y - w.y * x)
+        let inner = i == 4 || i == 5
+        if inner { f += 1.1 * wash }
+        // Ailerons run over the outer three strips of each side.
+        let shift: f64 = if i < 3 || i > 6 { -side * AIL_POWER * (s.ail + P_AIL_TRIM) } else { 0.0 }
+        let r = foil_lift(n, f, P_AREA / 10.0, WING, 0.03, shift, ground)
+        l = l.push(Vec3.new(x, WING_Y, WING_Z), Vec3.new(0.0, r.n, -r.f))
+        cl += 0.1 * r.cl * (1.0 - r.stalled)
+        stalled += 0.1 * r.stalled
+        // Camber holds the nose down a little; a stalled wing pitches down harder.
+        let q = 0.5 * RHO * (n * n + f * f) * P_AREA * 0.1 * P_CHORD
+        l.moment.x -= q * (0.012 + 0.06 * r.stalled * std.f64.clamp(r.cl, -1.0, 1.0))
+    }
+    s.stall = stalled
+    s.airspeed = u.length()
+
+    // Tailplane, in the wing's downwash and partly in the slipstream.
+    let down = 0.123 * cl * std.f64.max(ahead, 0.0)
+    for i in 0..2u64 {
+        let x: f64 = if i == 0 { -0.058 } else { 0.058 }
+        let n = u.y + w.z * x - w.x * STAB_Z + down
+        let f = -(u.z + w.x * STAB_Y - w.y * x) + 0.9 * wash
+        let r = foil_lift(n, f, 0.5 * STAB_AREA, STAB, P_TRIM, -ELE_POWER * s.ele, 1.0)
+        l = l.push(Vec3.new(x, STAB_Y, STAB_Z), Vec3.new(0.0, r.n, -r.f))
+    }
+
+    // Fin and rudder. The slipstream twists around the fuselage and pushes the fin to the right.
+    let n = u.x + w.y * FIN_Z - w.z * FIN_Y - 0.13 * wash
+    let f = -(u.z + w.x * FIN_Y) + 0.8 * wash
+    let r = foil_lift(n, f, FIN_AREA, FIN, 0.0, -RUD_POWER * s.rud, 1.0)
+    l = l.push(Vec3.new(0.0, FIN_Y, FIN_Z), Vec3.new(r.n, 0.0, -r.f))
+
+    // Fuselage, wheels and rubber bands.
+    let sp = u.length()
+    let d = 0.5 * RHO * sp
+    let side = -d * 0.026 * u.x
+    l = l.push(Vec3.new(0.0, -0.02, 0.01), Vec3.new(side, -d * 0.014 * u.y, 0.0))
+    l = l.push(Vec3.new(0.0, -0.035, 0.0), Vec3.new(0.0, 0.0, -d * 0.0022 * u.z))
+    l
+}
+
+/// How much of a control surface's angle works as angle of attack for the whole surface. Follows from
+/// the drawn hinge lines: ailerons are the last 24% of the chord, elevator 36%, rudder 45%.
+const AIL_POWER: f64 = 0.55
+const ELE_POWER: f64 = 0.68
+const RUD_POWER: f64 = 0.7
+/// The instructor's gains were set for softer controls; these keep its hand as gentle as it was.
+const AIL_EASE: f64 = 0.42 / AIL_POWER
+const ELE_EASE: f64 = 0.58 / ELE_POWER
+
+/// Stabiliser setting that trims it for level cruise with the elevator centred.
+const P_TRIM: f64 = 0.029
+/// Right aileron trim that holds the propeller's torque at cruise power.
+const P_AIL_TRIM: f64 = 0.0034
+
+/// Bank to the right, from the horizon.
+pub fn Sim.bank(s: Sim) -> f64 {
+    std.f64.atan2(-s.quat.turn(Vec3.new(1.0, 0.0, 0.0)).y, s.quat.turn(Vec3.Y).y)
+}
+/// The bank the instructor works with: from level, or from level upside down.
+pub fn Sim.lean(s: Sim) -> f64 { if s.target_up < 0.0 { wrap_angle(s.bank() + std.f64.PI) } else { s.bank() } }
+/// How far the nose points above the horizon.
+pub fn Sim.nose(s: Sim) -> f64 { std.f64.asin(std.f64.clamp(s.quat.turn(Vec3.NEG_Z).y, -1.0, 1.0)) }
+
+/// Where the instructor flies while it waits: a left-right racetrack in front of the pilot.
+priv fn racetrack(leg: f64, height: f64) -> Vec3 {
+    let x: f64 = if leg < 2.0 { 24.0 } else { -24.0 }
+    let z: f64 = if leg == 0.0 || leg == 3.0 { -18.0 } else { -42.0 }
+    Vec3.new(x, height, z)
+}
+
+/// Aileron throw for each unit of roll rate, measured in level flight at full throttle (15 m/s).
+/// There is no gyro: at half that speed the same throw rolls it about half as fast.
+const AIL_PER_RATE: f64 = 0.0313
+/// Elevator throw for a pitch rate reached at full throttle. The wing runs out of lift, so each
+/// further step of rate needs more throw than the last.
+priv fn ele_throw(rate: f64) -> f64 { rate * (0.0164 + 0.00686 * rate) }
+
+/// The pilot's four channels straight to the servos (a Tiny Twig has no gyro), with the
+/// instructor flying whichever ones the lesson keeps from the pupil.
+pub fn Sim.control_plane(mut s: Sim, dt: f64) {
+    let all = s.handover > 0.5
+    let goal = s.target
+    if all {
+        goal = racetrack(s.leg, s.hold_height)
+        let gap = goal.sub(s.pos)
+        if gap.x * gap.x + gap.z * gap.z < 81.0 {
+            s.leg = std.f64.rem_euclid(s.leg + 1.0, 4.0)
+            goal = racetrack(s.leg, s.hold_height)
+        }
+    }
+    let nose = s.nose()
+    let bank = s.lean()
+    let over = s.target_up < 0.0
+
+    if all || s.auto_coll > 0.5 {
+        // Faster in wind, and more power when it is below its height.
+        let sink = std.f64.clamp(goal.y - s.pos.y, 0.0, 3.0)
+        let e = P_CRUISE + (if over { 1.5 } else { 0.0 }) + 0.4 * s.cfg_wind + 0.6 * sink - s.airspeed
+        s.int_coll = std.f64.clamp(s.int_coll + 0.12 * e * dt, 0.1, 0.9)
+        s.cmd_coll = std.f64.clamp(2.0 * (s.int_coll + 0.1 * e) - 1.0, -1.0, 1.0)
+    } else {
+        s.cmd_coll = clip(s.in_coll, 1.0)
+    }
+
+    let ail = expo(s.in_roll, s.cfg_expo) * AIL_PER_RATE * s.cfg_roll_rate
+    let ele = -expo(s.in_pitch, s.cfg_expo) * ele_throw(s.cfg_pitch_rate)
+    let rud = expo(s.in_yaw, s.cfg_expo) * s.cfg_throw
+    if all || s.auto_cyc > 0.5 {
+        let to = goal.sub(s.pos)
+        let course = std.f64.atan2(-s.vel.x, -s.vel.z)
+        let left = wrap_angle(std.f64.atan2(-to.x, -to.z) - course)
+        let want = clip(-1.7 * left, 0.75)
+        // Too close to turn onto it: fly on, then come round again.
+        if std.f64.abs(left) > 1.1 && to.x * to.x + to.z * to.z < 400.0 { want = 0.0 }
+        if s.stall > 0.35 { want = 0.4 * want }
+        ail = AIL_EASE * clip(0.55 * (want - bank) + 0.07 * s.omega.z, 0.21)
+        if all { rud = clip(0.05 * ail, 0.1) }
+    }
+    if all || s.auto_pitch > 0.5 {
+        let climb = std.f64.clamp(0.7 * (goal.y - s.pos.y), -2.0, 2.0)
+        let e = climb - s.vel.y
+        s.int_x = clip(s.int_x + 0.035 * e * dt, 0.2)
+        // Upside down the nose rides high and the elevator holds it there by pushing.
+        let ride: f64 = if over { 0.2 } else { 0.03 }
+        let lean = 1.0 / std.f64.max(std.f64.cos(clip(bank, 1.2)), 0.35) - 1.0
+        let want = 0.06 * e + s.int_x + ride + 0.14 * lean
+        let way = clip(2.0 * s.quat.turn(Vec3.Y).y, 1.0)
+        let push: f64 = if over { 0.1 } else { 0.0 }
+        ele = ELE_EASE * clip(way * (0.8 * (want - nose) + push + 0.16 * lean) - 0.09 * s.omega.x, 0.21)
+        let stick = -ele / std.f64.max(ele_throw(s.cfg_pitch_rate) * (1.0 - s.cfg_expo), 0.01)
+        s.hover_pitch += (clip(stick, 0.6) - s.hover_pitch) * dt / 0.5
+    }
+    if s.crash > 0.0 { ail = 0.0
+        ele = 0.0
+        rud = 0.0 }
+    // Five-gram servos: about a tenth of a second for sixty degrees at the arm, which the long
+    // surface horns gear down to forty or so at the hinge.
+    s.ail = slew(s.ail, ail, 0.015, 7.0, dt)
+    s.ele = slew(s.ele, ele, 0.015, 7.0, dt)
+    s.rud = slew(s.rud, rud, 0.015, 7.0, dt)
+    s.throttle = slew(s.throttle, s.throttle_goal(), 0.05, 6.0, dt)
+}
+
+/// Things on the airframe that can touch the ground (mm from the balance point) and what breaks:
+/// 0 wheel, 1 tail skid, 7 nose, 8 wingtip, 10 tail or cabin roof.
+const P_TOUCHES: [Touch; 13] = [
+    Touch { x: 88.0, y: -115.0, z: -54.0, kind: 0 },
+    Touch { x: -88.0, y: -115.0, z: -54.0, kind: 0 },
+    Touch { x: 0.0, y: -36.0, z: 300.0, kind: 1 },
+    Touch { x: 0.0, y: -18.0, z: -276.0, kind: 7 },
+    Touch { x: 0.0, y: -80.0, z: -248.0, kind: 7 },
+    Touch { x: 0.0, y: 10.0, z: -225.0, kind: 7 },
+    Touch { x: 371.0, y: 17.0, z: -40.0, kind: 8 },
+    Touch { x: -371.0, y: 17.0, z: -40.0, kind: 8 },
+    Touch { x: 371.0, y: 17.0, z: 115.0, kind: 8 },
+    Touch { x: -371.0, y: 17.0, z: 115.0, kind: 8 },
+    Touch { x: 0.0, y: 32.0, z: 0.0, kind: 10 },
+    Touch { x: 0.0, y: 135.0, z: 300.0, kind: 10 },
+    Touch { x: 0.0, y: -45.0, z: 40.0, kind: 10 },
+]
+
+/// Fastest each part may meet the ground before something breaks. Foam forgives a lot.
+priv fn tolerance(kind: u64) -> f64 {
+    match kind { 0 => 3.2, 1 => 3.5, 7 => 2.2, 8 => 3.0, _ => 3.0 }
+}
+
+/// Wheel, skid and foam contact. Returns the force and world moment.
+priv fn Sim.plane_ground(mut s: Sim) -> Load {
+    let l = Load { force: Vec3.ZERO, moment: Vec3.ZERO }
+    let wheels: f64 = 0.0
+    if s.pos.y < 0.5 {
+        for i in 0..P_TOUCHES.len() {
+            let t = P_TOUCHES[i]
+            let b = Vec3.new(t.x, t.y, t.z).scale(0.001)
+            let r = s.quat.turn(b)
+            let y = s.pos.y + r.y
+            if y >= 0.0 { continue }
+            let v = s.vel.add(s.quat.turn(s.omega.cross(b)))
+            let hit = -v.y
+            if t.kind < 2 {
+                if wheels == 0.0 && s.contacts == 0.0 { s.touch_speed = std.f64.max(hit, 0.0) }
+                wheels += 1.0
+                if hit > tolerance(t.kind) { s.crash_with(9.0, hit) }
+            } else if hit > tolerance(t.kind) {
+                s.crash_with(t.kind.to_f64(), hit)
+            }
+            // The propeller stops against the ground, and a hard strike breaks it.
+            if t.kind == 7 && i == 4 {
+                if s.rotor > 700.0 { s.crash_with(7.0, v.length()) }
+                s.rotor *= 0.99
+            }
+            let k: f64 = if t.kind == 0 { 170.0 } else { 260.0 }
+            let c: f64 = if t.kind == 0 { 3.2 } else { 3.0 }
+            let p = ground_push(-y, v, k, c, if t.kind == 1 { 0.35 } else { 0.5 })
+            if t.kind == 0 {
+                // A wheel rolls along the nose and grips sideways; short grass drags on it.
+                let axle = s.quat.turn(Vec3.new(1.0, 0.0, 0.0))
+                axle.y = 0.0
+                axle = axle.unit()
+                let roll = Vec3.new(axle.z, 0.0, -axle.x)
+                let va = v.dot(axle)
+                let vr = v.dot(roll)
+                let fa = -std.f64.clamp(3.0 * va, -0.6 * p.y, 0.6 * p.y)
+                let fr = -std.f64.clamp(3.0 * vr, -0.09 * p.y, 0.09 * p.y)
+                p = Vec3.new(0.0, p.y, 0.0).add(axle.scale(fa)).add(roll.scale(fr))
+            }
+            l = l.push(r, p)
+        }
+    }
+    if s.near_n > 0.0 {
+        s.perch = 0.0
+        for i in 0..P_TOUCHES.len() {
+            let t = P_TOUCHES[i]
+            let limit: f64 = if t.kind == 7 { 1.2 } else { 2.0 }
+            let h = s.hit_solids(Vec3.new(t.x, t.y, t.z).scale(0.001), t.kind < 2, limit)
+            l = Load { force: l.force.add(h.force), moment: l.moment.add(h.moment) }
+        }
+        // Eight points shuffle along the leading edge and one runs round the propeller, so nothing
+        // thin slips between the others.
+        let sweep = std.f64.rem_euclid(s.time / H * 0.6180339887, 1.0)
+        for i in 0..8u64 {
+            let h = s.hit_solids(Vec3.new(((i.to_f64() + sweep) / 8.0 - 0.5) * P_SPAN, 0.017, -0.052), false, 2.0)
+            l = Load { force: l.force.add(h.force), moment: l.moment.add(h.moment) }
+        }
+        if s.rotor > 200.0 {
+            let a = sweep * std.f64.TAU
+            let tip = Vec3.new(0.07 * std.f64.cos(a), PROP_Y + 0.07 * std.f64.sin(a), PROP_Z)
+            let d = s.inside_solid(s.pos.add(s.quat.turn(tip)))
+            if d.depth > 0.0 {
+                if !d.leaves && s.rotor > 700.0 { s.crash_with(5.0, s.vel.length()) }
+                s.rotor *= 0.99
+            }
+        }
+        wheels += s.perch
+    }
+    s.contacts = wheels
+    l
+}
+
+/// One 2 kHz step of the airplane.
+pub fn Sim.tick_plane(mut s: Sim, dt: f64) {
+    s.control_plane(dt)
+    let inv = s.quat.inverse()
+    let u = inv.turn(s.vel.sub(s.wind))
+    let air = s.plane_air(u, s.pos.y, dt)
+    let ground = s.plane_ground()
+    let f = s.quat.turn(air.force).add(ground.force)
+    f.y -= P_MASS * G
+    let moment = air.moment.add(inv.turn(ground.moment))
+    if s.contacts == 0.0 && s.crash == 0.0 && s.pos.y > 0.3 { s.air_time += dt }
+
+    s.vel = s.vel.add(f.scale(dt / P_MASS))
+    let w = s.omega
+    s.omega = Vec3.new(
+        clip(w.x + dt * (moment.x - (P_I_ROLL - P_I_YAW) * w.y * w.z) / P_I_PITCH, 30.0),
+        clip(w.y + dt * (moment.y - (P_I_PITCH - P_I_ROLL) * w.z * w.x) / P_I_YAW, 30.0),
+        clip(w.z + dt * (moment.z - (P_I_YAW - P_I_PITCH) * w.x * w.y) / P_I_ROLL, 30.0),
+    )
+    s.pos = s.pos.add(s.vel.scale(dt))
+    s.quat = s.quat.spin(s.omega, dt)
+}
+
+/// The way along the strip that heads into the wind: -1 to the pilot's left, 1 to the right.
+pub fn Sim.into_wind(s: Sim) -> f64 {
+    if s.cfg_wind * std.f64.sin(s.cfg_wind_dir) < -0.01 { -1.0 } else { 1.0 }
+}
+
+/// Puts the airplane on the strip, or in the instructor's hands in level flight.
+pub fn Sim.start_plane(mut s: Sim, fly: bool, height: f64, inverted: bool) {
+    let way = s.into_wind()
+    s.hold_height = height
+    s.ail = 0.0
+    s.ele = 0.0
+    s.rud = 0.0
+    s.stall = 0.0
+    s.int_coll = 0.475
+    s.hover_stick = -0.05
+    s.cmd_coll = -1.0
+    s.rotor = 0.0
+    s.throttle = 0.0
+    s.airspeed = 0.0
+    s.thrust = 0.0
+    s.torque = 0.0
+    let yaw = Rot.about_y(-way * 1.5707963267948966)
+    if fly {
+        s.leg = if way > 0.0 { 0.0 } else { 3.0 }
+        s.pos = Vec3.new(-30.0 * way, height, -18.0)
+        s.quat = if inverted { yaw.mul(Rot.about_x(0.2)).mul(Rot.about_z(std.f64.PI)) } else { yaw.mul(Rot.about_x(0.05)) }
+        s.vel = Vec3.new(P_CRUISE * way, 0.0, 0.0)
+        s.rotor = 1000.0
+        s.throttle = 0.475
+        s.cmd_coll = -0.05
+        s.airspeed = P_CRUISE
+        // Upside down it needs more speed for the same lift.
+        if inverted {
+            s.hover_stick = 0.16
+            s.int_coll = 0.58
+        }
+    } else {
+        s.pos = Vec3.new(-14.0 * way, P_CG_H, STRIP_Z)
+        s.quat = yaw.mul(Rot.about_x(P_SIT))
+    }
+}

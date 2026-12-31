@@ -1,0 +1,76 @@
+namespace heli
+
+/// Double-precision vector. (`math` 0.0.25 only has `f32` vectors.)
+@repr(C) @derive(Copy)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub const Vec3.ZERO: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+pub const Vec3.Y: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+pub const Vec3.Z: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+pub const Vec3.NEG_Z: Vec3 = Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+
+@inline
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+@inline
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline
+pub fn Vec3.scale(a: Vec3, k: f64) -> Vec3 { Vec3 { x: a.x * k, y: a.y * k, z: a.z * k } }
+@inline
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+@inline
+pub fn Vec3.length(a: Vec3) -> f64 { std.f64.sqrt(a.dot(a)) }
+/// Unit vector, or zero when `a` is too short to have a direction.
+pub fn Vec3.unit(a: Vec3) -> Vec3 {
+    let n = a.length()
+    if n > 0.000000001 { a.scale(1.0 / n) } else { Vec3.ZERO }
+}
+
+/// Unit quaternion that turns body axes into world axes.
+@repr(C) @derive(Copy)
+pub struct Rot {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub w: f64
+}
+
+pub fn Rot.about_x(a: f64) -> Rot { Rot { x: std.f64.sin(0.5 * a), y: 0.0, z: 0.0, w: std.f64.cos(0.5 * a) } }
+pub fn Rot.about_y(a: f64) -> Rot { Rot { x: 0.0, y: std.f64.sin(0.5 * a), z: 0.0, w: std.f64.cos(0.5 * a) } }
+pub fn Rot.about_z(a: f64) -> Rot { Rot { x: 0.0, y: 0.0, z: std.f64.sin(0.5 * a), w: std.f64.cos(0.5 * a) } }
+@inline
+pub fn Rot.inverse(q: Rot) -> Rot { Rot { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+/// Applies `b` first, then `a`.
+@inline
+pub fn Rot.mul(a: Rot, b: Rot) -> Rot {
+    Rot {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+@inline
+pub fn Rot.turn(q: Rot, v: Vec3) -> Vec3 {
+    let u = Vec3 { x: q.x, y: q.y, z: q.z }
+    let t = u.cross(v).scale(2.0)
+    v.add(t.scale(q.w)).add(u.cross(t))
+}
+/// Advances the attitude by body rates `w` over `dt`.
+@inline
+pub fn Rot.spin(q: Rot, w: Vec3, dt: f64) -> Rot {
+    let d = q.mul(Rot { x: w.x, y: w.y, z: w.z, w: 0.0 })
+    let h = 0.5 * dt
+    let r = Rot { x: q.x + h * d.x, y: q.y + h * d.y, z: q.z + h * d.z, w: q.w + h * d.w }
+    let k = 1.0 / std.f64.sqrt(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w)
+    Rot { x: r.x * k, y: r.y * k, z: r.z * k, w: r.w * k }
+}
