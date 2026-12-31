@@ -43,6 +43,11 @@ pub const FREE_SPIN: f64 = 52.0
 /// While it changes gear nothing drives or holds the wheels.
 const SHIFT_TIME: f64 = 0.12
 const STEER_RATE: f64 = 5.0
+/// A tyre that slides this fast (m/s) has lost half of what it can lose.
+const SLIP_HALF: f64 = 0.1
+/// Metres a tyre has to spin to dig itself all the way in, and to roll to be out of its hole again.
+const DIG_WAY: f64 = 0.45
+const CLIMB_WAY: f64 = 0.05
 pub const C_BATTERY_C: f64 = 1980.0
 /// Most parts that can scrape: `v_scrape` has room for this many.
 const MOST_SCRAPES: u64 = 48
@@ -166,7 +171,8 @@ struct Axle { y: f64, vy: f64, tilt: f64, spin: f64 }
 struct Push { load: Load, turning: f64, tyres: f64 }
 
 /// Tyres of one axle on the ground, turned by `steer`. Rubber sticks where it touches and gives a
-/// little before it slips, which is what lets the truck stand still on a slope.
+/// little before it slips, which is what lets the truck stand still on a slope. Once it slips it grips less,
+/// and on loose ground a spinning tyre digs itself in.
 priv fn Sim.tyres(mut s: Sim, front: bool, steer: f64, ax: Axle, world_spin: Vec3) -> Push {
     let load = Load { force: Vec3.ZERO, moment: Vec3.ZERO }
     let turning: f64 = 0.0
@@ -177,7 +183,6 @@ priv fn Sim.tyres(mut s: Sim, front: bool, steer: f64, ax: Axle, world_spin: Vec
     let track = s.v_track
     let width = s.v_row
     let tyre = s.v_tyre
-    let grip = s.cfg_grip * s.ground_grip
     let st = std.f64.sin(ax.tilt)
     let ct = std.f64.cos(ax.tilt)
     let across = s.quat.turn(Vec3.new(ct, st, 0.0))
@@ -186,7 +191,16 @@ priv fn Sim.tyres(mut s: Sim, front: bool, steer: f64, ax: Axle, world_spin: Vec
     let rear = axis.cross(top)
     for w in 0..2u64 {
         let hub = across.scale(if w == 0 { track } else { -track })
-        let first = ((if front { 0u64 } else { 2u64 }) + w) * SPOKES * ROWS * 3
+        let tyre_no = (if front { 0u64 } else { 2u64 }) + w
+        let first = tyre_no * SPOKES * ROWS * 3
+        let own = if s.tyre_grip[tyre_no] > 0.0 { s.tyre_grip[tyre_no] } else { 1.0 }
+        let slid = s.tyre_slip[tyre_no] / SLIP_HALF
+        let slipping = slid * slid / (1.0 + slid * slid)
+        let grip = s.cfg_grip * s.ground_grip * own * (1.0 - s.tyre_lose[tyre_no] * slipping)
+        // The hole it dug: the ground is that much lower under this tyre.
+        let hole = s.tyre_dig[tyre_no] * s.tyre_dug[tyre_no]
+        let pressed: f64 = 0.0
+        let sliding: f64 = 0.0
         let touching = false
         for row in 0..ROWS {
             let side = (row.to_f64() - 1.0) * width
@@ -203,14 +217,15 @@ priv fn Sim.tyres(mut s: Sim, front: bool, steer: f64, ax: Axle, world_spin: Vec
                 let from_cg = arm.add(from_axle)
                 let p = s.pos.add(from_cg)
                 let g = s.ground_at(p.x, p.z)
-                if p.y >= g.h {
+                let floor = g.h - hole
+                if p.y >= floor {
                     s.hold[k] = 0.0
                     s.hold[k + 1] = 0.0
                     s.hold[k + 2] = 0.0
                     continue
                 }
                 touching = true
-                let deep = (g.h - p.y) * g.up.y
+                let deep = (floor - p.y) * g.up.y
                 let depth = std.f64.min(deep, 0.015)
                 let v = s.vel.add(world_spin.cross(from_cg)).add(up.scale(ax.vy)).add(back.scale(ax.spin).cross(from_axle)).sub(axis.cross(spoke).scale(s.wheel))
                 let vn = v.dot(g.up)
@@ -227,7 +242,9 @@ priv fn Sim.tyres(mut s: Sim, front: bool, steer: f64, ax: Axle, world_spin: Vec
                 if size > most {
                     drag = drag.scale(most / size)
                     held = drag.scale(-1.0 / 350.0)
+                    sliding += n * vt.length()
                 }
+                pressed += n
                 s.hold[k] = held.x
                 s.hold[k + 1] = held.y
                 s.hold[k + 2] = held.z
@@ -237,6 +254,12 @@ priv fn Sim.tyres(mut s: Sim, front: bool, steer: f64, ax: Axle, world_spin: Vec
             }
         }
         if touching { tyres += 1.0 }
+        // Smoothed over 15 ms, so that single bits of tread that let go do not count.
+        let now = if pressed > 0.0 { sliding / pressed } else { 0.0 }
+        s.tyre_slip[tyre_no] += (now - s.tyre_slip[tyre_no]) * H / 0.015
+        let rolled = std.f64.sqrt(sq(s.vel.x) + sq(s.vel.z)) * H
+        let dug = s.tyre_dug[tyre_no]
+        s.tyre_dug[tyre_no] = std.f64.clamp(dug + (if touching { s.tyre_slip[tyre_no] * H / DIG_WAY } else { 0.0 }) - dug * rolled / CLIMB_WAY, 0.0, 1.0)
     }
     Push { load, turning, tyres }
 }
@@ -435,6 +458,8 @@ priv fn Sim.settle(mut s: Sim) {
     s.brake = 0.0
     s.rolled = 0.0
     s.hold = [0.0; 864]
+    s.tyre_slip = [0.0; 4]
+    s.tyre_dug = [0.0; 4]
 }
 
 /// Puts it on the ground below, on the highest thing under its four wheels.

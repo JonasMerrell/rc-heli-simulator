@@ -50,6 +50,7 @@ blood test       # flies and drives the models through their tests
 | `sim/sim.blood` | Rigid body, ground contact, wind, exports |
 | `sim/solids.blood` | What can be hit: boxes, rods and leaves |
 | `web/drive.js` | Rock Crawler's page: driving, camera, garage, menu |
+| `web/ground.js` | Grip of dirt, grass, sand, mud, snow and the rest |
 | `web/vehicles.js`, `web/looks.js` | The trucks, their parts and what those do to the physics; the colours |
 | `web/trucks*.js` | The trucks in 3D |
 | `web/pad.js` | Controller layouts and their picture |
@@ -107,8 +108,9 @@ real one. They are the pickup in `web/vehicles.js`; steering angle and grip are 
 
 Both axles are solid and all four wheels are locked together. Each tyre has 72 points that press into the ground
 and hold until they slip. `tools/scenery/park/build.py` measures a 1 cm height map from the rocks that are drawn, so
-the tyres stand on what you see. It has up to four levels, so you can drive over a bridge or cave and under it. Sand, mud,
-gravel and wet ground each have their own grip and drag; those values are estimates.
+the tyres stand on what you see. It has up to four levels, so you can drive over a bridge or cave and under it. Every tyre has
+its own grip from the ground right under it (`web/ground.js`), with looser and firmer spots. A tyre that slips grips less, and on loose
+ground a spinning one digs itself in. Those values are estimates.
 
 The park is an invented indoor world of 18 x 14 m, in the spirit of Reactive Terrain RC's course
 ([their video](https://www.youtube.com/watch?v=WUclyWht9b4)). A lake with a village on stilts lies in the middle; around it are a

@@ -4,15 +4,15 @@
 import * as THREE from 'three';
 import { buildLife, NOISE, PRINTS } from './life.js';
 import { buildWater } from './water.js';
+import { KINDS, natureOf, putTyre } from './ground.js';
 
 const CHUNK = 50, RATES = [1, 2, 5, 10], ROADS = /^(road|curb|plain)$|pad|oval|track/;
 // What the wheels can stand on, by number: grip against rock, and how hard it holds the truck back (N per m/s).
-export const KINDS = ['rock', 'sand', 'mud', 'gravel', 'water', 'road', 'snow', 'ice'];
-const GROUND = [[1, 0], [0.72, 0.9], [0.66, 1.5], [0.8, 0.35], [0.68, 1.3], [1, 0], [0.5, 1.1], [0.26, 0]];
+export { KINDS };
 
 export async function buildPark({ data, tex, getAsset, site, renderer, scene, shared }) {
   const group = new THREE.Group(), time = { value: 0 }, bakedPeak = { value: data.peak * Math.PI }, W = data.world, open = W.outdoor, pre = W.pre, box = W.box, baked = { bakedPeak, bakedFill: { value: new THREE.Color(...(open ? [0.1, 0.115, 0.14] : [0.46, 0.425, 0.385])) } }, take = data.numbers, L = data.land, U = L.unit;
-  let fit = { grips: {}, depth: 0.075, tyre: 0.032, half: 0.0125 };
+  let fit = { grips: {}, depth: 0.075, tyre: 0.032, half: 0.0125, base: 0.07, track: 0.0485 }; const wheel = new THREE.Vector3(), turned = new THREE.Quaternion();
   const pause = () => new Promise((r) => setTimeout(r));
   /** Undoes the steps of pack.py: `k` columns of `n` numbers each. */
   const columns = (at, T, k, pad = k) => { const a = take(at, T), n = a.length / k, o = new T(n * pad); for (let c = 0; c < k; c++) { let v = 0; for (let i = 0, q = c * n; i < n; i++, q++) o[i * pad + c] = v += a[q]; } return o; };
@@ -26,7 +26,7 @@ export async function buildPark({ data, tex, getAsset, site, renderer, scene, sh
   // Cubes of the air that buildings, rocks and leaves fill.
   const V = data.veil, bits = take(V.bits, Uint8Array), veiled = (x, y, z) => { const i = Math.floor((x - V.at[0]) / V.cell), j = Math.floor((y - V.at[1]) / V.cell), k = Math.floor((z - V.at[2]) / V.cell); if (i < 0 || j < 0 || k < 0 || i >= V.n[0] || j >= V.n[1] || k >= V.n[2]) return false; const q = (j * V.n[2] + k) * V.n[0] + i; return (bits[q >> 3] >> (q & 7)) & 1; };
   const levelAt = (k, y) => { let l = 0; while (l < rooms.length && rooms[l][k] && y > rooms[l][k] * U - 0.02) l++; return l; };
-  const floorAt = (k, l) => (l ? decks[l - 1][k] : top[k]) * U, nature = [0, 1, 2, 3, 3, 5].map((k) => (W.kinds?.[k] ? KINDS.indexOf(W.kinds[k]) : k)), small = (k) => nature[kind[(Math.floor(k / w) >> 2) * L.kw + ((k % w) >> 2)]] ?? 0;
+  const floorAt = (k, l) => (l ? decks[l - 1][k] : top[k]) * U, nature = natureOf(W.kinds).map((n, k) => (k === 4 ? 3 : KINDS.indexOf(n))), small = (k) => nature[kind[(Math.floor(k / w) >> 2) * L.kw + ((k % w) >> 2)]] ?? 0;
   const water2 = take(L.level, Int16Array), waterAt = (x, z) => { const a = Math.round((x - L.x) / 0.02), b = Math.round((z - L.z) / 0.02); if (a < 0 || b < 0 || a >= w2 || b >= h2) return -9; const v = water2[b * w2 + a]; return v === -32768 ? -9 : v * U; };
 
   // ---- Light near the ground, for the truck, plants and water ---------------------------------------------------------
@@ -276,7 +276,10 @@ export async function buildPark({ data, tex, getAsset, site, renderer, scene, sh
       const beyond = (a, b, y) => { if (!open) return -0.8; const u = Math.max(0, Math.min(w - 1, a)), v = Math.max(0, Math.min(h - 1, b)), k = v * w + u; return floorAt(k, levelAt(k, y)) + Math.hypot(a - u, b - v) * L.cell * 2.5; };
       const P = 64, i0 = Math.floor((sim.pos[0] - L.x) / L.cell) - P / 2, j0 = Math.floor((sim.pos[2] - L.z) / L.cell) - P / 2, patch = sim.patch, y = sim.pos[1]; sim.patch_x = L.x + i0 * L.cell; sim.patch_z = L.z + j0 * L.cell; truck.fromArray(sim.pos);
       for (let j = 0; j < P; j++) for (let i = 0; i < P; i++) { const a = i0 + i, b = j0 + j, k = b * w + a; patch[j * P + i] = a < 0 || b < 0 || a >= w || b >= h ? beyond(a, b, y) : floorAt(k, levelAt(k, y)); }
-      const k = cell(sim.pos[0], sim.pos[2]), l = k < 0 ? 0 : levelAt(k, y), deep = k < 0 || l ? 0 : Math.max(0, waterAt(sim.pos[0], sim.pos[2]) - top[k] * U), on = k < 0 || l ? 0 : deep > 0.004 ? 4 : small(k); place.deck = l > 0; [sim.ground_grip, sim.ground_drag] = GROUND[on] ?? GROUND[0]; sim.ground_grip *= fit.grips[KINDS[on]] ?? 1; sim.ground_drag += 20 * deep; sim.ground_kind = on; place.deep = deep; sunk = deep > fit.depth && y < waterAt(sim.pos[0], sim.pos[2]) + 0.01 ? sunk + 1 : 0;
+      const k = cell(sim.pos[0], sim.pos[2]), l = k < 0 ? 0 : levelAt(k, y), deep = k < 0 || l ? 0 : Math.max(0, waterAt(sim.pos[0], sim.pos[2]) - top[k] * U), on = k < 0 || l ? 0 : deep > 0.004 ? 4 : small(k); place.deck = l > 0; sim.ground_grip = 1; sim.ground_drag = 20 * deep; sim.ground_kind = on;
+      // Every tyre stands on its own ground.
+      for (let i = 0; i < 4; i++) { const x = wheel.set(i % 2 ? -fit.track : fit.track, 0, i < 2 ? -fit.base : fit.base).applyQuaternion(turned.fromArray(sim.quat)).add(truck).x, z = wheel.z, q = cell(x, z), up = q >= 0 && levelAt(q, y) > 0, at = q < 0 || up ? 0 : waterAt(x, z) - top[q] * U > 0.004 ? 4 : small(q), name = KINDS[at], w = life.wheels[i]; sim.ground_drag += putTyre(sim, i, name, x, z, { fits: fit.grips[name] ?? 1, wet: at === 4 ? 0 : w.wet, mud: w.mud }); }
+      place.deep = deep; sunk = deep > fit.depth && y < waterAt(sim.pos[0], sim.pos[2]) + 0.01 ? sunk + 1 : 0;
     },
     /** True once when the water has got into the electronics. */
     get drowned() { if (sunk < 18) return false; sunk = 0; return true; },

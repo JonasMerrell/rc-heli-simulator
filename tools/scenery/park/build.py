@@ -96,6 +96,9 @@ def measure():
     return surf, ceil
 if not LOOK:
     surf, ceil = measure(); wet = np.nan_to_num(w.level, nan=-9); depth = np.clip(wet - surf[0], 0, 9); kind = np.zeros((C.D, C.W), np.uint8)
+    # What lies on top of nothing else: grass, and earth where it is not too steep to stay. A map says in DIRT where: 'flat', 'all' or 'none'.
+    gy, gx = np.gradient(C.blur(w.h, 3), C.CELL); own = surf[0] - w.h <= .008; dirt = getattr(C, 'DIRT', 'flat'); kind[own & ((dirt == 'all') | (dirt == 'flat') & (np.hypot(gx, gy) < .4))] = 7
+    if dirt != 'none': kind[own & (w.moss > .45)] = 6
     for v, m in ((1, w.sand > .45), (2, w.mud > .45), (3, w.grav > .45), (5, w.road < 0), (4, depth > .003)): kind[m] = v
     surf.tofile(f'{DIR}/{TAG}_surf.f32'); ceil.tofile(f'{DIR}/{TAG}_ceil.f32'); kind.tofile(f'{DIR}/{TAG}_kind.u8'); depth.astype(np.float32).tofile(f'{DIR}/{TAG}_depth.f32')
     json.dump({'kinds': C.KINDS, 'w': C.W, 'h': C.D, 'x0': C.X0, 'y0': C.Y0, 'cell': C.CELL, 'trunk': C.TRUNK, 'trails': {f'{m.NAME}/{n}': t for m in w.mods for n, t in getattr(m, 'TRAILS', {}).items()}}, open(f'{DIR}/{TAG}.json', 'w')); say('LEVELS', [int((ceil[i] < 9).sum()) for i in range(3)], 'highest', surf.max().round(2))

@@ -77,7 +77,7 @@ export function buildLife(renderer, scene, land, motes = true) {
   const dirt = { mud: { value: 0 }, dust: { value: 0.12 }, wet: { value: 0 }, place: { value: new THREE.Vector3(1, 1, 1) }, truckInverse: { value: new THREE.Matrix4() } };
   const at = Array.from({ length: 4 }, () => ({ p: new THREE.Vector3(), c: new THREE.Vector3(), l: new THREE.Vector3(), r: new THREE.Vector3(), run: 0, on: false, wet: 0, mud: 0, spill: 0 })), a = new THREE.Vector3(), axis = new THREE.Vector3(), ahead = new THREE.Vector3();
   let wait = 0, beat = 0, sweep = 0, clock = 0;
-  const TONES = [[0.3, 0.28, 0.25], [0.62, 0.45, 0.25], [0.09, 0.06, 0.04], [0.34, 0.29, 0.23], [0.5, 0.46, 0.4], [0.12, 0.12, 0.12], [0.85, 0.9, 1], [0.7, 0.8, 0.9]];
+  const TONES = [[0.3, 0.28, 0.25], [0.62, 0.45, 0.25], [0.09, 0.06, 0.04], [0.34, 0.29, 0.23], [0.5, 0.46, 0.4], [0.12, 0.12, 0.12], [0.85, 0.9, 1], [0.7, 0.8, 0.9], [0.42, 0.31, 0.19], [0.24, 0.22, 0.12]];
   let tyre = 0.032, half = 0.0125;
 
   /** `wheels`: the hubs of the truck, front right first; `running` is false while paused. */
@@ -90,7 +90,7 @@ export function buildLife(renderer, scene, land, motes = true) {
       let stamps = 0; const onDeck = land.deck, kind = onDeck ? 0 : sim.ground_kind;
       wheels.forEach((hub, n) => {
         const w = at[n]; hub.getWorldPosition(w.c); axis.set(1, 0, 0).transformDirection(hub.parent.matrixWorld).setY(0).normalize(); const h = height(w.c.x, w.c.z, sim.pos[1]), touch = w.c.y - tyre < h + 0.006 && w.c.y > h;
-        const level = land.waterAt(w.c.x, w.c.z), under = onDeck ? 0 : level > h + 0.003 ? 4 : land.kind(w.c.x, w.c.z), soft = [0.12, 1, 1, 0.55, 0, 0.1, 1, 0.06][under]; a.copy(w.c); a.y = h;
+        const level = land.waterAt(w.c.x, w.c.z), under = onDeck ? 0 : level > h + 0.003 ? 4 : land.kind(w.c.x, w.c.z), soft = [0.12, 1, 1, 0.55, 0, 0.1, 1, 0.06, 0.4, 0.2][under]; a.copy(w.c); a.y = h;
         if (under === 4) { w.wet = 1; w.mud = Math.max(0, w.mud - dt * 0.8); } else if (under === 2) { w.mud = Math.min(1, w.mud + dt * fast * 2); w.wet = Math.max(w.wet, 0.5); } else { const go = fast * dt; w.wet = Math.max(0, w.wet - go * 0.7); w.mud = Math.max(0, w.mud - go * 0.45); }
         const l = a.clone().addScaledVector(axis, -half), r = a.clone().addScaledVector(axis, half);
         if (touch && w.on && !onDeck && under !== 4) {
@@ -106,11 +106,11 @@ export function buildLife(renderer, scene, land, motes = true) {
         const c = TONES[under].map((x) => x * (0.25 + light * 1.5)), s = Math.sign(slip) || 1, throwAt = (k) => [-ahead.x * s * rough * k + rnd(-0.06, 0.06), rnd(0.15, 0.75) * Math.min(rough + fast * 0.3, 1.6), -ahead.z * s * rough * k + rnd(-0.06, 0.06)];
         const base = [a.x - ahead.x * s * 0.018, h + 0.004, a.z - ahead.z * s * 0.018], many = (rate) => { w.spill += rate * dt; const k = Math.floor(w.spill); w.spill -= k; return Math.min(k, 12); };
         if (under === 4) for (let i = many(fast * 160 + rough * 140); i > 0; i--) throwOne(2, a.x + rnd(-0.015, 0.015), level + 0.003, a.z + rnd(-0.015, 0.015), sim.vel[0] * 0.5 + rnd(-0.25, 0.25), rnd(0.2, 0.7) * (0.3 + fast + rough * 0.6), sim.vel[2] * 0.5 + rnd(-0.25, 0.25), rnd(0.0012, 0.0032), 0.8, 0.7, [0.5 * light + 0.1, 0.46 * light + 0.1, 0.38 * light + 0.1]);
-        else if ((under > 0 && under < 4) || under >= 6) for (let i = many((fast * 6 + rough * 60) * (under === 2 ? 0.9 : under === 7 ? 0.25 : 1.2)); i > 0; i--) { const t = throwAt(0.55), dusty = under !== 2 && Math.random() < (under === 1 || under === 6 ? 0.45 : 0.3); if (dusty) throwOne(0, ...base, t[0] * 0.35, 0.05 + t[1] * 0.15, t[2] * 0.35, rnd(0.012, 0.03), rnd(0.07, 0.2) * Math.min(1, 0.3 + rough + fast * 0.4), rnd(0.7, 1.7), c); else throwOne(1, ...base, ...t, rnd(0.0007, under === 2 ? 0.0034 : 0.0019), 1, 0.9, c); }
+        else if ((under > 0 && under < 4) || under >= 6) for (let i = many((fast * 6 + rough * 60) * (under === 2 ? 0.9 : under === 7 ? 0.25 : 1.2)); i > 0; i--) { const t = throwAt(0.55), dusty = under !== 2 && Math.random() < (under === 1 || under === 6 || under === 8 ? 0.45 : 0.3); if (dusty) throwOne(0, ...base, t[0] * 0.35, 0.05 + t[1] * 0.15, t[2] * 0.35, rnd(0.012, 0.03), rnd(0.07, 0.2) * Math.min(1, 0.3 + rough + fast * 0.4), rnd(0.7, 1.7), c); else throwOne(1, ...base, ...t, rnd(0.0007, under === 2 ? 0.0034 : 0.0019), 1, 0.9, c); }
       });
       if (stamps) { for (const x of Object.values(strip.attributes)) x.needsUpdate = true; strip.setDrawRange(0, stamps * 6); run(stamp, prints); }
       sweep += dt; if (sweep > 1.5) { sweep = 0; run(dry, prints); }
-      const m = dirt.mud, d = dirt.dust, t = dirt.wet; if (kind === 2) { m.value = Math.min(1, m.value + dt * (fast * 0.12 + rough * 0.1)); t.value = Math.max(t.value, 0.35); } else if (kind === 4) { t.value = Math.min(1, t.value + dt * 1.5); m.value = Math.max(0.12 * m.value, m.value - dt * 0.12); d.value = Math.max(0, d.value - dt * 0.2); } else { t.value = Math.max(0, t.value - dt / 40); if (kind === 1 || kind === 3) d.value = Math.min(0.85, d.value + dt * (fast + rough) * (1 - t.value) * 0.05); }
+      const m = dirt.mud, d = dirt.dust, t = dirt.wet; if (kind === 2) { m.value = Math.min(1, m.value + dt * (fast * 0.12 + rough * 0.1)); t.value = Math.max(t.value, 0.35); } else if (kind === 4) { t.value = Math.min(1, t.value + dt * 1.5); m.value = Math.max(0.12 * m.value, m.value - dt * 0.12); d.value = Math.max(0, d.value - dt * 0.2); } else { t.value = Math.max(0, t.value - dt / 40); if (kind === 1 || kind === 3 || kind === 8) d.value = Math.min(0.85, d.value + dt * (fast + rough) * (1 - t.value) * 0.05); }
       // What flies falls, slows down and fades.
       for (let i = 0; i < N - 160; i++) { const k = i * 3, puff = info[i * 4 + 2] < 0.5; if (life[k] <= 0) { info[i * 4 + 1] = 0; continue; } life[k] -= dt; if (puff) { const f = Math.exp(-dt * 2.4); move[k] *= f; move[k + 1] = move[k + 1] * f + 0.012 * dt; move[k + 2] *= f; info[i * 4] += dt * 0.045; info[i * 4 + 1] = life[k + 2] * Math.max(0, life[k] / life[k + 1]) ** 1.3; } else move[k + 1] -= 9.81 * dt; for (let q = 0; q < 3; q++) pos[k + q] += move[k + q] * dt; if (!puff && move[k + 1] < 0 && pos[k + 1] < Math.max(height(pos[k], pos[k + 2], pos[k + 1] + 0.05), info[i * 4 + 2] > 1.5 ? land.waterAt(pos[k], pos[k + 2]) : -9)) life[k] = 0; }
     }

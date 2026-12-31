@@ -90,7 +90,8 @@ LINKS = {
 #   SKY, SKY_GAIN, SUN        the name of a sky of Poly Haven (its own sun gives the direction), how bright it is, and the strength of the sun as red, green, blue
 #   APRON = (height, relief)  the land beyond the edge
 #   SOILS, GAINS              pictures for sand, mud, grav and moss, and what their colours are multiplied by
-#   KINDS                     {1: 'snow', ...}: what sand (1), mud (2) and gravel (3) are to the tyres: a name in GROUNDS of web/worlds.js
+#   KINDS                     {1: 'snow', ...}: what sand (1), mud (2) and gravel (3) are to the tyres: a name in GROUND of web/ground.js
+#   DIRT                      where bare ground is earth to the tyres, not rock: 'flat' (the usual), 'all' or 'none'
 #   SOUNDS                    {'green': [(x0, x1, y0, y1, 0..1)], 'open': [...], 'bog': (x, y) or None, 'sea': 0..1}: birds and leaves, wind, frogs
 #   SCANS, TEXTURES, SKY      each on a line of its own (fetch.py reads them): what fetch.py has to download on top
 WORLD, OUTDOOR = os.environ.get('WORLD', 'park'), False

@@ -86,11 +86,11 @@ const extra = (label, about) => ({ label, options: { no: { label: 'No', about: '
 export const PARTS = {
   tyres: { label: 'Tyres', options: {
     mud: { label: 'Mud', about: 'Deep lugs: best in mud, fine everywhere else.' },
-    trail: { label: 'All-terrain', about: 'Even on every ground, a bit better on gravel and road.' },
-    sticky: { label: 'Soft rock', about: 'Soft rubber: best on rock and road, poor in mud, sand and snow.' },
+    trail: { label: 'All-terrain', about: 'Even on every ground, a bit better on dirt, gravel and road.' },
+    sticky: { label: 'Soft rock', about: 'Soft rubber: best on rock and road, poor in mud, sand and snow, so-so on dirt.' },
     paddle: { label: 'Sand', about: 'Paddles that dig into sand and loose snow, but slip on rock.' },
     studs: { label: 'Studs', about: 'Metal studs for ice and snow, a bit slippery on rock and road.' },
-    slick: { label: 'Road', about: 'Smooth: best on road and wood, good on dry rock, bad in sand, mud and snow.' },
+    slick: { label: 'Road', about: 'Smooth: best on road and wood, good on dry rock, bad on dirt, grass, sand, mud and snow.' },
   } },
   size: { label: 'Tyre size', options: {
     small: { label: 'Small', about: 'Lower and harder to tip, slower, but pulls harder.' },
@@ -151,20 +151,20 @@ for (const [vehicle, v] of Object.entries(VEHICLES)) v.defaults.build = DEFAULT_
 
 // Grip against the usual tyre. Road counts for wooden decks too.
 const GRIPS = {
-  mud: { rock: 1, sand: 1, mud: 1, gravel: 1, water: 1, road: 1, snow: 1, ice: 1 },
-  trail: { rock: 1, sand: 0.95, mud: 0.88, gravel: 1.08, water: 1, road: 1.06, snow: 0.96, ice: 1 },
-  sticky: { rock: 1.15, sand: 0.85, mud: 0.75, gravel: 0.95, water: 1.1, road: 1.12, snow: 0.85, ice: 1.1 },
-  paddle: { rock: 0.8, sand: 1.35, mud: 1.15, gravel: 1, water: 0.85, road: 0.8, snow: 1.2, ice: 0.8 },
-  studs: { rock: 0.88, sand: 0.95, mud: 0.95, gravel: 0.95, water: 0.9, road: 0.8, snow: 1.3, ice: 2.2 },
-  slick: { rock: 1.07, sand: 0.7, mud: 0.6, gravel: 0.85, water: 0.85, road: 1.2, snow: 0.6, ice: 0.85 },
+  mud: { rock: 1, sand: 1, mud: 1, gravel: 1, water: 1, road: 1, snow: 1, ice: 1, dirt: 1, grass: 1 },
+  trail: { rock: 1, sand: 0.95, mud: 0.88, gravel: 1.08, water: 1, road: 1.06, snow: 0.96, ice: 1, dirt: 1.06, grass: 1.03 },
+  sticky: { rock: 1.15, sand: 0.85, mud: 0.75, gravel: 0.95, water: 1.1, road: 1.12, snow: 0.85, ice: 1.1, dirt: 0.95, grass: 0.92 },
+  paddle: { rock: 0.8, sand: 1.35, mud: 1.15, gravel: 1, water: 0.85, road: 0.8, snow: 1.2, ice: 0.8, dirt: 1, grass: 1.02 },
+  studs: { rock: 0.88, sand: 0.95, mud: 0.95, gravel: 0.95, water: 0.9, road: 0.8, snow: 1.3, ice: 2.2, dirt: 0.97, grass: 1.05 },
+  slick: { rock: 1.07, sand: 0.7, mud: 0.6, gravel: 0.85, water: 0.85, road: 1.2, snow: 0.6, ice: 0.85, dirt: 0.76, grass: 0.66 },
 };
 // Tyre sizes: millimetres on the radius, and how far the body has to go up to clear them.
 const SIZES = { small: { r: -3, lift: 0 }, standard: { r: 0, lift: 0 }, large: { r: 3, lift: 2 }, huge: { r: 6, lift: 5 } };
 // Tyre widths, and what they do to the grip.
 const WIDTHS = {
-  narrow: { by: 0.8, grip: { sand: 0.92, mud: 0.95, snow: 0.94, water: 1.03 } },
+  narrow: { by: 0.8, grip: { dirt: 0.97, grass: 0.97, sand: 0.92, mud: 0.95, snow: 0.94, water: 1.03 } },
   standard: { by: 1, grip: {} },
-  wide: { by: 1.25, grip: { sand: 1.1, mud: 1.07, snow: 1.1, gravel: 1.03 } },
+  wide: { by: 1.25, grip: { dirt: 1.04, grass: 1.04, sand: 1.1, mud: 1.07, snow: 1.1, gravel: 1.03 } },
 };
 const MOTORS = { stock: { stall: 1, free: 1 }, torque: { stall: 1.35, free: 0.8 }, speed: { stall: 0.8, free: 1.3 } };
 // Coulombs: 550 mAh and 450 mAh.

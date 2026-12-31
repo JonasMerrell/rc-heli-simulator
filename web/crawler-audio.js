@@ -4,16 +4,17 @@ import * as THREE from 'three';
 import { makeSounds, SR } from './sounds.js';
 
 const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v)), smooth = (a, b, v) => { const t = clamp((v - a) / (b - a)); return t * t * (3 - 2 * t); };
-const WOOD = 8;
-// By number, as KINDS in park.js, and 8 for wooden decks: the loop, short sounds, how many per metre rolled and per metre slipped, and their loudness.
+const WOOD = 10;
+// By number, as KINDS in park.js, and 10 for wooden decks: the loop, short sounds, how many per metre rolled and per metre slipped, and their loudness.
 const SURFACES = [
   { bed: 'rock', bits: 'pat', roll: 5, slip: 7, loud: 0.12, bedGain: 0.3 }, { bed: 'sand', bits: 'grain', roll: 14, slip: 40, loud: 0.13, bedGain: 0.42 },
   { bed: 'mud', bits: 'squelch', roll: 11, slip: 16, loud: 0.26, bedGain: 0.5 }, { bed: 'gravel', bits: 'crunch', roll: 22, slip: 28, loud: 0.15, bedGain: 0.36 },
   { bed: 'water', bits: 'slosh', roll: 8, slip: 14, loud: 0.24, bedGain: 0.6 }, { bed: 'road', bits: null, roll: 0, slip: 0, loud: 0, bedGain: 0.13 },
   { bed: 'snow', bits: 'scrunch', roll: 15, slip: 18, loud: 0.17, bedGain: 0.5 }, { bed: 'ice', bits: null, roll: 0, slip: 0, loud: 0, bedGain: 0.26 },
+  { bed: 'gravel', bits: 'grain', roll: 10, slip: 34, loud: 0.11, bedGain: 0.2 }, { bed: 'sand', bits: 'grain', roll: 6, slip: 18, loud: 0.07, bedGain: 0.3 },
   { bed: 'wood', bits: 'plank', roll: 13, slip: 6, loud: 0.2, bedGain: 0.55 },
 ];
-const BEDS = SURFACES.map((s) => s.bed);
+const BEDS = [...new Set(SURFACES.map((s) => s.bed))];
 export function createCrawlerAudio() {
   let ctx = null, n = null, bank = null, volume = 0.6, around = 0.6, engine = 0.4, beeped = false; const ready = makeSounds().then((b) => { bank = b; if (ctx) wire(); });
   const lastOf = {}, right = new THREE.Vector3(), tmp = new THREE.Vector3(), was = { on: [], y: [], fall: [0, 0, 0, 0], spill: [0, 0, 0, 0], turn: 0, gear: 0, throttle: 0, steer: 0, scrape: 0, front: 0, rear: 0, rescues: 0, lamps: null, low: false, hitAt: 0, lashAt: 0, bumpAt: 0 };

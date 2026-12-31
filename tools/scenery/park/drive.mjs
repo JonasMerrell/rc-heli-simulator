@@ -1,19 +1,21 @@
 // Drives the crawler along the TRAILS of the regions, in the real simulation, over the levels that
 // `build.py -- shapes` measured.   OUT=<work folder> node drive.mjs canyon [trail] [back] [gear=high]
 // The first word is the tag: the regions given to `only`, joined with _, or `all`. Trails may be named by a part of their name.
-import { readFileSync } from 'node:fs'; import { layout } from '../../layout.mjs'; import { loadCore } from '../../../web/core.js';
+import { readFileSync } from 'node:fs'; import { layout } from '../../layout.mjs'; import { loadCore } from '../../../web/core.js'; import { putTyre, natureOf } from '../../../web/ground.js';
 const [tag, ...more] = process.argv.slice(2), want = more.filter((a) => a !== 'back' && !a.includes('=')), back = more.includes('back'), here = import.meta.dirname, D = `${process.env.OUT}/park/${tag}`, M = JSON.parse(readFileSync(`${D}.json`)), N = M.w * M.h;
 const f32 = (n) => { const b = readFileSync(`${D}_${n}`); return new Float32Array(b.buffer, b.byteOffset, b.length / 4); }, surf = f32('surf.f32'), ceil = f32('ceil.f32'), depth = f32('depth.f32'), kind = readFileSync(`${D}_kind.u8`);
 // SIM=<folder> takes heli.wasm and state.blood from there, for when sim/ is being worked on.
 const S = process.env.SIM, sim = await loadCore(readFileSync(S ? `${S}/heli.wasm` : `${here}/../../../dist/heli.wasm`), layout(S ? `${S}/state.blood` : `${here}/../../../sim/state.blood`));
 Object.assign(sim, { cfg_plane: 2, cfg_steer: 0.6, cfg_grip: 1.05, cfg_expo: 0.3, cfg_limit: 60, cfg_ceiling: 60, cfg_gear: more.includes('gear=high') ? 1.5 : 0.6 });
-const NAMES = { rock: [1, 0], sand: [0.72, 0.9], mud: [0.66, 1.5], gravel: [0.8, 0.35], water: [0.68, 1.3], road: [1, 0], snow: [0.5, 1.1], ice: [0.26, 0] }, GROUND = ['rock', 'sand', 'mud', 'gravel', 'water', 'road'].map((n, i) => NAMES[M.kinds?.[i] ?? n]), wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+const nature = natureOf(M.kinds), wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 const level = (k, y) => { let l = 0; while (l < 3 && ceil[l * N + k] < 9 && y > ceil[l * N + k] - 0.02) l++; return l; };
 const cell = (x, y) => { const a = Math.round((x - M.x0) / M.cell), b = Math.round((y - M.y0) / M.cell); return a < 0 || b < 0 || a >= M.w || b >= M.h ? -1 : b * M.w + a; };
 function ground() {
   const i0 = Math.floor((sim.pos[0] - M.x0) / M.cell) - 32, j0 = Math.floor((sim.pos[2] + M.y0 + (M.h - 1) * M.cell) / M.cell) - 32, p = sim.patch, y = sim.pos[1]; sim.patch_x = M.x0 + i0 * M.cell; sim.patch_z = -(M.y0 + (M.h - 1) * M.cell) + j0 * M.cell;
   for (let j = 0; j < 64; j++) for (let i = 0; i < 64; i++) { const a = i0 + i, b = M.h - 1 - (j0 + j), k = b * M.w + a; p[j * 64 + i] = a < 0 || b < 0 || a >= M.w || b >= M.h ? -0.8 : surf[level(k, y) * N + k]; }
-  const k = cell(sim.pos[0], -sim.pos[2]); if (k < 0) return 0; const l = level(k, y); [sim.ground_grip, sim.ground_drag] = GROUND[l ? 0 : kind[k]]; if (!l && kind[k] === 4) sim.ground_drag += 20 * depth[k]; return l ? 0 : depth[k];
+  const q = sim.quat, turn = (x, z) => [(1 - 2 * (q[1] ** 2 + q[2] ** 2)) * x + 2 * (q[0] * q[2] + q[3] * q[1]) * z, 2 * (q[0] * q[2] - q[3] * q[1]) * x + (1 - 2 * (q[0] ** 2 + q[1] ** 2)) * z]; sim.ground_grip = 1; sim.ground_drag = 0;
+  for (let i = 0; i < 4; i++) { const [a, b] = turn(i % 2 ? -0.0485 : 0.0485, i < 2 ? -0.07 : 0.07), x = sim.pos[0] + a, z = sim.pos[2] + b, k = cell(x, -z), l = k < 0 ? 0 : level(k, y); sim.ground_drag += putTyre(sim, i, k < 0 || l ? 'rock' : nature[kind[k]], x, z); if (k >= 0 && !l && kind[k] === 4) sim.ground_drag += 5 * depth[k]; }
+  const k = cell(sim.pos[0], -sim.pos[2]); return k < 0 || level(k, y) ? 0 : depth[k];
 }
 M.trails = { ...Object.fromEntries(Object.entries(M.trunk).map(([n, p]) => [`trunk/${n}`, { p }])), ...M.trails };
 let bad = 0;

@@ -235,5 +235,33 @@ test "mud slows it down and slips sooner than rock" {
     assert climb.pos.y < 0.3
 }
 
+test "a tyre that spins grips less, and digs itself in where the ground is loose" {
+    let easy = truck()
+    easy.tyre_grip = [0.62; 4]
+    easy.tyre_lose = [0.3; 4]
+    easy.tyre_dig = [0.006; 4]
+    easy.stand(0.0, 0.0, 0.0)
+    easy.in_pitch = 0.35
+    easy.drive(4.0, hill)
+    let floored = truck()
+    floored.tyre_grip = [0.62; 4]
+    floored.tyre_lose = [0.3; 4]
+    floored.tyre_dig = [0.006; 4]
+    floored.stand(0.0, 0.0, 0.0)
+    floored.in_pitch = 1.0
+    floored.drive(4.0, hill)
+    assert floored.tyre_slip[2] > 0.3 && floored.tyre_dug[2] > 0.3
+    assert easy.tyre_slip[2] < floored.tyre_slip[2]
+}
+
+test "with one side on slippery ground it still pulls" {
+    let s = truck()
+    s.tyre_grip = [0.2, 1.0, 0.2, 1.0]
+    s.stand(0.0, 0.0, 0.0)
+    s.in_pitch = 0.6
+    s.drive(2.0, level)
+    assert s.vel.z < -0.4 && s.up_y() > 0.98
+}
+
 priv fn near_to(a: f64, b: f64, tol: f64) -> bool { std.f64.abs(a - b) <= tol }
 priv fn Sim.up_y(s: Sim) -> f64 { s.quat.turn(Vec3.Y).y }

@@ -266,6 +266,14 @@ pub struct Sim {
     pub ground_grip: f64 = 1.0
     pub ground_drag: f64 = 0.0
     pub ground_kind: f64 = 0.0
+    /// The same for each tyre (0 front right, 1 front left, 2 and 3 behind), on top of `ground_grip`: its grip, where 0
+    /// counts as 1; the part of it that is lost once it slips; and how far it digs in when it spins, in metres.
+    pub tyre_grip: [f64; 4] = [0.0; 4]
+    pub tyre_lose: [f64; 4] = [0.0; 4]
+    pub tyre_dig: [f64; 4] = [0.0; 4]
+    /// How fast each tyre slides over the ground (m/s), and how far it has dug itself in, 0 to 1.
+    pub tyre_slip: [f64; 4] = [0.0; 4]
+    pub tyre_dug: [f64; 4] = [0.0; 4]
     /// How far the rubber is stretched at every contact point of the tyres.
     pub hold: [f64; 864] = [0.0; 864]
 }

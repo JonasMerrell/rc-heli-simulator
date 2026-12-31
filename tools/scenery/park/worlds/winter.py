@@ -9,6 +9,7 @@ SKY_GAIN, SUN, APRON = 1., (9.5, 7.7, 5.9), (.16, .4)
 # The rock with pale veins becomes clear black ice with white cracks when it is turned blue.
 SOILS, MEANS = {'sand': 'snow_02', 'mud': 'dark_rock'}, {'sand': (.74, .77, .82), 'mud': (.05, .085, .10), 'grav': (.10, .105, .115), 'moss': (.2, .17, .09)}
 GAINS = {'rock': (.88, 1., 1.2), 'sand': (1.62, 1.66, 1.74), 'mud': (3.2, 7.5, 13.), 'grav': (.55, .62, .74)}
+DIRT = 'none'  # bare rock, no earth
 KINDS = {1: 'snow', 2: 'ice'}
 SCANS = []
 TEXTURES = ['snow_02', 'dark_rock']

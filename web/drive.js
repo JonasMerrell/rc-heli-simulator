@@ -50,7 +50,7 @@ function assemble() {
   lights.position.fromArray(truck.lamp); lights.target.position.set(0, truck.lamp[1] - 0.104, truck.lamp[2] - 0.5); truck.root.add(lights, lights.target);
   // The model hangs from the balance point of the bare truck; extra parts move the real one.
   sunk = (spec.rise - spec.cg) / 1000;
-  if (scenery.site) lightUp(); Object.assign(sim, spec.sim); land()?.fit({ grips: spec.grips, depth: spec.depth, tyre: spec.tyre, half: spec.sim.v_row });
+  if (scenery.site) lightUp(); Object.assign(sim, spec.sim); land()?.fit({ grips: spec.grips, depth: spec.depth, tyre: spec.tyre, half: spec.sim.v_row, base: spec.base, track: spec.track });
 }
 function lightUp() { const c = new THREE.Color(...scenery.up); c.multiplyScalar(1 / Math.max(c.r, c.g, c.b)); truck.setLight(c); }
 
@@ -265,7 +265,7 @@ const DETAIL = { high: 1, medium: 0.6, low: 0 };
 function setDetail() { fx.setLevel(cfg.detail); scenery.back.hdr.value = cfg.detail === 'low' ? 0 : 1; scenery.setDetail(DETAIL[cfg.detail] ?? 1, cfg.detail); }
 async function loadMap() {
   const key = cfg.map; $('#load').hidden = false; $('#load').textContent = `Loading ${SITES[key].name}…`; $('#go').disabled = true;
-  try { if (!(await scenery.load(key)) || key !== cfg.map) return; setDetail(); lightUp(); land().fit({ grips: spec.grips, depth: spec.depth, tyre: spec.tyre, half: spec.sim.v_row }); dirt.wet.value = dirt.mud.value = 0; dirt.dust.value = 0.12; toStart(); $('#load').hidden = true; $('#go').disabled = false; }
+  try { if (!(await scenery.load(key)) || key !== cfg.map) return; setDetail(); lightUp(); land().fit({ grips: spec.grips, depth: spec.depth, tyre: spec.tyre, half: spec.sim.v_row, base: spec.base, track: spec.track }); dirt.wet.value = dirt.mud.value = 0; dirt.dust.value = 0.12; toStart(); $('#load').hidden = true; $('#go').disabled = false; }
   catch (e) { if (key === cfg.map) $('#load').textContent = `The map did not load: ${e.message}`; console.error(e); }
 }
 

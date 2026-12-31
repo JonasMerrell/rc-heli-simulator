@@ -9,6 +9,7 @@ TRUNK = {
 }
 SKY = 'studio_garden'
 SKY_GAIN, SUN, APRON = 1., (4.9, 4.2, 3.1), (.03, .05)
+DIRT = 'all'
 SOILS, GAINS = {'rock': 'brown_mud_dry', 'sand': 'dry_decay_leaves'}, {'rock': (1.5, 1.5, 1.5)}
 MEANS = {'sand': (.16, .1, .05), 'mud': (.085, .062, .045), 'grav': (.22, .2, .17), 'moss': (.062, .1, .022)}
 if 'look' in sys.argv: MEANS = {n: tuple(v / t for v, t in zip(c, (.55, .33, .15))) for n, c in MEANS.items()}  # those pictures lay them over the brown of the soil

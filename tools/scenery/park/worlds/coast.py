@@ -7,6 +7,7 @@ SKY_GAIN, SUN, APRON = 1., (4.3, 3.95, 3.35), (.1, .22)
 SOILS = {'sand': 'aerial_beach_01', 'mud': 'damp_beach_sand_02', 'grav': 'floor_pebbles_01', 'moss': 'aerial_rocks_04'}
 GAINS = {'sand': (1.02, .92, .74), 'mud': (.9, .88, .82), 'grav': (.95, .9, .8), 'moss': (.8, .75, .6)}
 MEANS = {'sand': (.315, .25, .16), 'mud': (.16, .125, .085), 'grav': (.23, .2, .15), 'moss': (.07, .065, .02)}
+DIRT = 'none'  # bare rock, no earth
 KINDS = {}
 SCANS = ['ocean_buoy', 'wicker_basket_01', 'wine_barrel_01', 'dead_tree_trunk', 'wooden_crate_02']
 TEXTURES = ['aerial_beach_01', 'damp_beach_sand_02', 'floor_pebbles_01', 'aerial_rocks_04', 'white_rough_plaster', 'blue_painted_planks']
