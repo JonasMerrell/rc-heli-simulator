@@ -1,0 +1,13 @@
+TITLE, ABOUT = 'Rocky coast', 'Tide pools, a sea cave and the lighthouse at low tide'
+X0, X1, Y0, Y1 = -5., 5., 0., 8.
+REGIONS, LINKS, START = ['coast'], {}, (.05, .95, 0.)
+TRUNK = {'way': curve([(0., .85, .13), (1.2, .78, .13), (2.4, .74, .16), (3.5, .76, .2), (4.2, 1.1, .22), (4.36, 2., .24), (4.3, 3., .22), (3.8, 3.75, .19), (3.1, 4.0, .16), (2.5, 3.75, .115), (2., 3.42, .066), (1.5, 3.36, .068), (1.05, 3.52, .115), (.8, 3.62, .1), (.45, 3.68, .064), (.1, 3.66, .085), (-.4, 3.5, .13), (-.9, 3.05, .15), (-1.25, 2.45, .17), (-1.9, 2.05, .2), (-2.8, 1.98, .24), (-3.6, 1.95, .26), (-4.12, 1.5, .24), (-3.8, .92, .2), (-2.7, .8, .17), (-1.3, .86, .14), (0., .85, .13)], 6)}
+SKY = 'fransmanshoek_hill'
+SKY_GAIN, SUN, APRON = 1., (4.3, 3.95, 3.35), (.1, .22)
+SOILS = {'sand': 'aerial_beach_01', 'mud': 'damp_beach_sand_02', 'grav': 'floor_pebbles_01', 'moss': 'aerial_rocks_04'}
+GAINS = {'sand': (1.02, .92, .74), 'mud': (.9, .88, .82), 'grav': (.95, .9, .8), 'moss': (.8, .75, .6)}
+MEANS = {'sand': (.315, .25, .16), 'mud': (.16, .125, .085), 'grav': (.23, .2, .15), 'moss': (.07, .065, .02)}
+KINDS = {}
+SCANS = ['ocean_buoy', 'wicker_basket_01', 'wine_barrel_01', 'dead_tree_trunk', 'wooden_crate_02']
+TEXTURES = ['aerial_beach_01', 'damp_beach_sand_02', 'floor_pebbles_01', 'aerial_rocks_04', 'white_rough_plaster', 'blue_painted_planks']
+SOUNDS = {'green': [(2., 4.6, .6, 3.6, .25)], 'open': [(-5, 5, 0, 8, .8), (-4.4, -1, 3.4, 7, 1)], 'bog': None, 'sea': .8}

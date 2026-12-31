@@ -115,6 +115,8 @@ The park is an invented indoor world of 18 x 14 m, in the spirit of Reactive Ter
 town with the skid pad, a quarry, a mountain with a mine, a gorge with a waterfall, a jungle temple, a sandstone canyon, dunes with
 an oval, and a forest with a swamp. A road leads once around through all of them, and more than eighty side trails go over, under and
 between them. `tools/scenery/park/README.md` tells how it is made. Water deeper than 7.5 cm drowns the truck and puts it back.
+Three outdoor maps of 10 x 8 m join the park: a back garden at its real size, a winter pass with snow and ice, and a rocky coast. Each is a
+file in `tools/scenery/park/worlds` with its shapes in `regions`; `WORLD=<name>` picks it when building.
 The other six trucks, all parts and tyres, and what they do are estimates too, not measurements. `node tools/vehicles.test.mjs` drives them all.
 The headlights and the two gears are additions: low
 turns the wheels at 0.6 times the speed of the single gear it was tuned with, high at 1.5 times.
