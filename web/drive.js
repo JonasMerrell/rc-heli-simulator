@@ -3,9 +3,15 @@ import * as THREE from 'three';
 import { loadCore } from './core.js';
 import { $, el, getAsset, hasAsset, load, store, fullScreen, radioTab } from './page.js';
 import { buildTruck } from './trucks.js';
-import { VEHICLES, PARTS, DEFAULT_BUILD, specOf } from './vehicles.js';
-import { LAYOUTS, padPicture } from './pad.js';
-import { LOOKS, usualLooks } from './looks.js';
+import { VEHICLES, PARTS, DEFAULT_BUILD, specOf, partText } from './vehicles.js';
+import { CHOICES, LAYOUTS, padPicture } from './pad.js';
+import { createMapper } from './mapping.js';
+import { icon, keyIcon, pair } from './icons.js';
+import { createMenuPad } from './menu-pad.js';
+import { looksFor, usualLooks } from './looks.js';
+import { createNet, serverFor } from './net.js';
+import { createOthers, LAMPS, AWAY } from './others.js';
+import { playersTab } from './together.js';
 import { buildFx } from './fx.js';
 import { buildScenery, SITES, CREDIT } from './scenery.js';
 import { KINDS } from './park.js';
@@ -18,12 +24,13 @@ const DEG = Math.PI / 180, clamp = (v, a, b) => Math.max(a, Math.min(b, v)), isT
 const GEARS = { low: 0.6, high: 1.5 }; // wheel speed against the single gear it was first tuned with
 const DEFAULTS = {
   map: 'rocks', truck: 'pickup', builds: {}, steerMax: 35, cexpo: 40, grip: '1.05', gear: 'low', speed: 100, drive: 'right', endless: 'no',
-  cam: 'pilot', pad: 'sticks', flipX: 'no', flipY: 'no', fpvCrawler: -5, fpvWide: 80, zoom: 'auto', lamps: 'auto', data: 'yes', detail: 'high', volume: 60, engine: 30, around: 60,
+  name: '', room: '', server: '', online: 'no', cam: 'pilot', pad: 'sticks', flipX: 'no', flipY: 'no', fpvCrawler: -5, fpvWide: 80, zoom: 'auto', lamps: 'auto', data: 'yes', buttons: 'icons', detail: 'high', volume: 60, engine: 30, around: 60,
 };
 const SAVED = 'crawler.settings', cfg = load(SAVED, DEFAULTS), save = () => store(SAVED, cfg);
-if (!LAYOUTS[cfg.pad]) cfg.pad = 'sticks';
+if (!CHOICES[cfg.pad]) cfg.pad = 'sticks';
 if (!SITES[cfg.map]) cfg.map = Object.keys(SITES)[0];
 if (!VEHICLES[cfg.truck]) cfg.truck = 'pickup';
+if (!cfg.name) cfg.name = `Driver ${10 + Math.floor(Math.random() * 90)}`;
 const buildOf = (id = cfg.truck) => ({ ...DEFAULT_BUILD(id), ...usualLooks(id), ...cfg.builds[id] });
 /** The same for the model, which only wants to know what is there. */
 const shapeOf = (build) => ({ ...Object.fromEntries(Object.entries(build).map(([k, v]) => [k, v === 'yes' ? true : v === 'no' ? false : v])), lift: build.lift === '5mm' ? '5' : 'none' });
@@ -39,6 +46,8 @@ const fx = buildFx(renderer), scenery = await buildScenery(scene, renderer, getA
 const dirt = { mud: { value: 0 }, dust: { value: 0.12 }, wet: { value: 0 }, place: { value: new THREE.Vector3(1, 1, 1) }, truckInverse: { value: new THREE.Matrix4() } };
 const lights = new THREE.SpotLight('#ffe2b8', 0, 3.2, 0.72, 0.9, 1.6); Object.assign(lights.shadow, { bias: -0.002, normalBias: 0.002, radius: 2.5 }); lights.castShadow = true; lights.shadow.mapSize.set(1024, 1024); lights.shadow.camera.near = 0.012;
 const audio = createCrawlerAudio(), input = createInput(); if (isTouch) input.source = 'touch';
+const mapper = createMapper(() => cfg.pad === 'own', () => drawHelp(), () => menuPad.on); input.setMapper(mapper);
+const menuPad = createMenuPad({ read: () => { const p = input.active(); return p && mapper.menu(p); }, busy: () => mapper.busy, steps: () => radio.busy, back: () => { if (!driving) return false; begin(); return true; }, click: () => audio.click() });
 const land = () => scenery.site?.park;
 
 // ---- The truck -------------------------------------------------------------------------------
@@ -50,9 +59,31 @@ function assemble() {
   lights.position.fromArray(truck.lamp); lights.target.position.set(0, truck.lamp[1] - 0.104, truck.lamp[2] - 0.5); truck.root.add(lights, lights.target);
   // The model hangs from the balance point of the bare truck; extra parts move the real one.
   sunk = (spec.rise - spec.cg) / 1000;
-  if (scenery.site) lightUp(); Object.assign(sim, spec.sim); land()?.fit({ grips: spec.grips, depth: spec.depth, tyre: spec.tyre, half: spec.sim.v_row, base: spec.base, track: spec.track });
+  if (scenery.site) lightUp(); Object.assign(sim, spec.sim); tellAll(); land()?.fit({ grips: spec.grips, depth: spec.depth, tyre: spec.tyre, half: spec.sim.v_row, base: spec.base, track: spec.track, tracked: !!spec.tracked, roll: spec.sim.v_belt });
 }
-function lightUp() { const c = new THREE.Color(...scenery.up); c.multiplyScalar(1 / Math.max(c.r, c.g, c.b)); truck.setLight(c); }
+function lightUp() { const c = new THREE.Color(...scenery.up); c.multiplyScalar(1 / Math.max(c.r, c.g, c.b)); truck.setLight(c); others.light(c); }
+
+// ---- Together --------------------------------------------------------------------------------
+const net = createNet({ url: () => serverFor(location, cfg.server), onChange: () => {}, onEvent: () => {} }), others = createOthers({ net, scene, scenery, shapeOf }); let met = null;
+function join() { cfg.online = 'yes'; save(); tellAll(); others.ready(); net.join(cfg.name, cfg.room); }
+function leave() { cfg.online = 'no'; save(); net.leave(); others.clear(); }
+/** What the others have to know to draw your truck. */
+function tellAll() { net.setInfo({ truck: cfg.truck, build: cfg.builds[cfg.truck] ?? {}, map: cfg.map }); }
+/** Says who came and who left. */
+function greet() {
+  const now = new Map([...net.players.values()].map((p) => [p.id, p.name])); if (net.status !== 'on') { if (net.status === 'off') met = null; return; }
+  if (met) { for (const [id, name] of now) if (!met.has(id)) { note(`${name} is here`); audio.greet(true); } for (const [id, name] of met) if (!now.has(id)) { note(`${name} left`); audio.greet(false); } } met = now;
+}
+const players = playersTab({ net, cfg, save, map: () => cfg.map, page: !/^http/.test(location.protocol), join, leave, follow: (map) => pickMap(map), async goTo(id) { const o = others.all.get(id); if (!o?.seen) return; const [x, y, z] = o.car.sim.pos, q = o.car.sim.quat; standNear(x, z, Math.atan2(2 * (q[0] * q[2] + q[3] * q[1]), 1 - 2 * (q[0] ** 2 + q[1] ** 2)), y); driving = true; begin(); } });
+/** Beside a spot, on ground as level as there, where nobody is in the way. */
+function standNear(x, z, h, y = 9) {
+  const h0 = scenery.height(x, z, y); if (others.room(x, z)) return standAt(x, z, h, y);
+  for (const d of [0.34, 0.5, 0.7, 0.95]) for (const a of [Math.PI / 2, -Math.PI / 2, Math.PI, 0, 2.4, -2.4, 0.8, -0.8]) {
+    const u = x + Math.sin(h + a) * d, v = z + Math.cos(h + a) * d, [x0, x1, z0, z1] = land().box; if (u < x0 + 0.2 || u > x1 - 0.2 || v < z0 + 0.2 || v > z1 - 0.2 || !others.room(u, v) || land().depth?.(u, v) > 0.01) continue;
+    let flat = true; for (const [i, j] of [[0, 0], [0.09, 0.06], [-0.09, 0.06], [0.09, -0.06], [-0.09, -0.06]]) if (Math.abs(scenery.height(u + i, v + j, y) - h0) > 0.05) flat = false; if (flat) return standAt(u, v, h, y);
+  }
+  standAt(x, z, h, y);
+}
 
 // ---- Driving ---------------------------------------------------------------------------------
 let driving = false, paused = true, hint = '', hintUntil = 0, loading = null;
@@ -63,10 +94,12 @@ function applySettings() {
 }
 /** Sets the truck down on its wheels at a spot, facing `h`. */
 function standAt(x, z, h, y = 9) {
+  waiting = 0;
   sim.start(0, false); Object.assign(sim, spec.sim); sim.pos = [x, scenery.height(x, z, y) + 0.1, z]; sim.quat = [0, Math.sin(h / 2), 0, Math.cos(h / 2)]; sim.drop = 1; sim.in_hold = 0;
   for (let i = 0; i < 6; i++) { scenery.reach(sim); sim.advance(0.05); } sim.time = 0; truckPos.fromArray(sim.pos); camSet = false;
 }
-function toStart() { if (land()) standAt(...land().world.start); }
+let waiting = 0; // seconds you still make room at the start, counted from when you see the others
+function toStart() { if (land()) standNear(...land().world.start); waiting = 0.7; }
 /** The same truck, or another one, where it stands now. */
 function refit() {
   const [x, y, z] = sim.pos, q = sim.quat, h = Math.atan2(2 * (q[0] * q[2] + q[3] * q[1]), 1 - 2 * (q[0] * q[0] + q[1] * q[1])); assemble(); if (!land()) return; standAt(x, z, h, y);
@@ -78,7 +111,7 @@ async function begin() {
   if (!driving) toStart(); driving = true; paused = false; applySettings(); input.resetCollective(0); camSet = false;
   $('#menu').hidden = true; $('#hud').hidden = false; $('#data').hidden = cfg.data !== 'yes'; showTouch(); showSpeed(); audio.start(); audio.arm();
 }
-function openMenu() { paused = true; $('#menu').hidden = false; $('#hud').hidden = true; showTouch(); drawDrive(); drawSetup(); }
+function openMenu() { paused = true; players.draw(); $('#menu').hidden = false; $('#hud').hidden = true; showTouch(); drawDrive(); drawSetup(); }
 function restart() { toStart(); sim.rescues = 0; input.resetCollective(0); }
 function lift() { sim.in_right = 1; note('Picked up and set back'); }
 function shift(to = cfg.gear === 'low' ? 'high' : 'low') { if (to === cfg.gear) return; cfg.gear = to; save(); applySettings(); note(to === 'low' ? 'Low gear: slow and strong' : 'High gear: fast'); }
@@ -87,7 +120,7 @@ function switchLamps(to = lamps > 0.5 ? 'off' : 'on') { cfg.lamps = to; save(); 
 function setSpeed(v) { cfg.speed = clamp(Math.round(v / 5) * 5, 20, 200); save(); sim.cfg_speed = cfg.speed / 100; showSpeed(); }
 function showSpeed() { $('#speed input').value = cfg.speed; $('#speed output').textContent = `${cfg.speed}%`; }
 const VIEWS = { pilot: 'Walking beside it', chase: 'Low behind it', fpv: 'On the bonnet' };
-function nextView() { const all = Object.keys(VIEWS); cfg.cam = all[(all.indexOf(cfg.cam) + 1) % 3]; save(); camSet = false; turned = gazeX = gazeY = 0; note(VIEWS[cfg.cam]); }
+function nextView() { const all = Object.keys(VIEWS); cfg.cam = all[(all.indexOf(cfg.cam) + 1) % 3]; save(); camSet = false; turned = gazeX = gazeY = 0; note(cfg.cam === 'fpv' && spec.tracked ? 'On the tank' : VIEWS[cfg.cam]); }
 
 $('#speed input').oninput = (e) => setSpeed(+e.target.value); $('#speed input').onchange = (e) => e.target.blur();
 for (const [id, run] of [['gear', () => shift()], ['lamps', () => switchLamps()], ['view', nextView], ['lift', lift], ['reset', restart], ['menu', openMenu]]) $(`#b-${id}`).onclick = (e) => { run(); e.currentTarget.blur(); };
@@ -105,6 +138,8 @@ addEventListener('click', (e) => { if (e.target.closest?.('button')) audio.click
 document.addEventListener('visibilitychange', () => { audio.sleep(document.hidden); if (document.hidden && !paused) openMenu(); });
 /** What the buttons of a gamepad do, by number; web/pad.js draws them. In the radio layout the bumpers set the speed. */
 const PAD = { 0: nextView, 1: lift, 2: () => switchLamps(), 3: () => shift(), 5: () => { if (cfg.pad !== 'radio') lift(); }, 8: restart, 9: openMenu };
+/** The same for buttons you mapped yourself. */
+const OWN = { view: nextView, lift, lights: () => switchLamps(), gear: () => shift(), restart, menu: openMenu };
 
 // ---- Touch sticks --------------------------------------------------------------------------
 function showTouch() { const touch = input.source === 'touch'; document.body.classList.toggle('touch', touch); $('#g-left').hidden = $('#g-right').hidden = !touch || paused; }
@@ -122,15 +157,23 @@ function drawSticks(ch) {
     g.strokeStyle = 'rgba(255,255,255,.22)'; g.lineWidth = 2; g.beginPath(); g.moveTo(X(-1), Y(0)); g.lineTo(X(1), Y(0)); g.moveTo(X(0), Y(-1)); g.lineTo(X(0), Y(1)); g.stroke(); g.fillStyle = '#f1f4ec'; g.beginPath(); g.arc(X(x), Y(y), 13, 0, 7); g.fill();
   }
 }
+const KEYS = { gear: 'G', lights: 'L', view: 'C', lift: 'Space', restart: 'R', menu: 'Esc' }, SPOTS = { gear: 'gear', lights: 'lamps', view: 'view', lift: 'lift', restart: 'reset', menu: 'menu' }; let bound = '';
+/** Next to every button on screen: what does the same on the controller, or on the keyboard. */
+function showBound() {
+  const p = input.source === 'radio' ? input.active() : null, map = p && mapper.bound(p, cfg.pad, input.calibrated), sign = p ? p.id + p.mapping + JSON.stringify(map) : input.source; document.body.classList.toggle('no-buttons', cfg.buttons === 'no' && input.source !== 'touch'); document.body.classList.toggle('no-icons', cfg.buttons === 'plain'); if (sign === bound) return; bound = sign;
+  const std = p?.mapping === 'standard', keys = input.source === 'keyboard';
+  for (const [n, id] of Object.entries(SPOTS)) $(`#b-${id} .bound`).innerHTML = keys ? keyIcon(KEYS[n]) : map?.[n]?.length ? icon(map[n][0], std, p.id) : '';
+  $('#speed .bound').innerHTML = keys ? keyIcon('[') + keyIcon(']') : map ? pair(map.slower?.[0], map.faster?.[0], std, p.id) : '';
+}
 function drawHud(now, ch) {
   if (!isTouch) drawSticks(ch); if (now - hudAt < 80) return; hudAt = now;
   const [x, y, z, w] = sim.quat, upright = 1 - 2 * (x * x + z * z), side = 2 * (x * y + w * z), nose = 2 * (w * x - y * z), v = Math.hypot(...sim.vel), cell = sim.volts / spec.cells; let say = '';
-  spinning = Math.abs(sim.wheel) * spec.tyre > 0.18 && v < 0.04 ? spinning + 0.08 : 0;
+  spinning = Math.abs(sim.wheel) * (spec.sim.v_belt || spec.tyre) > (spec.tracked ? 0.05 : 0.18) && v < 0.04 ? spinning + 0.08 : 0;
   if (sim.pos[1] < -0.6 && !sim.in_right) { sim.in_right = 1; note('Off the edge: set back'); }
   if (sim.rolled > 0.6) say = isTouch ? 'It is on its side. Tap Pick up.' : 'It is on its side. Press Space to pick it up.';
-  else if (Math.abs(side) > 0.85 * Math.sin(Math.atan(spec.track * 1000 / spec.cg)) && upright > 0.2) say = 'About to tip: steer downhill'; else if (spinning > 1) say = 'The wheels are just spinning. Back up and try another line.';
+  else if (Math.abs(side) > 0.85 * Math.sin(Math.atan(spec.track * 1000 / spec.cg)) && upright > 0.2) say = 'About to tip: steer downhill'; else if (spinning > 1) say = (spec.tracked ? 'The tracks are' : 'The wheels are') + ' just spinning. Back up and try another line.';
   if (cell < 3.45) say = 'Battery low'; if (now < hintUntil) say = hint; text($('#hint'), say);
-  text($('#b-gear'), cfg.gear === 'low' ? 'Low gear' : 'High gear'); $('#b-gear').classList.toggle('high', cfg.gear === 'high'); $('#b-lamps').setAttribute('aria-pressed', String(lamps > 0.5));
+  showBound(); text($('#b-gear span'), cfg.gear === 'low' ? 'Low gear' : 'High gear'); $('#b-gear').classList.toggle('high', cfg.gear === 'high'); $('#b-lamps').setAttribute('aria-pressed', String(lamps > 0.5));
   if (cfg.data === 'yes') { const deg = (s) => Math.round(Math.abs(Math.asin(clamp(s, -1, 1))) / DEG), ground = KINDS[sim.ground_kind] ?? 'rock'; $('#data').innerHTML = `<dt>Speed</dt><dd>${(Math.hypot(sim.vel[0], sim.vel[2]) * 3.6).toFixed(1)} km/h</dd><dt>Battery</dt><dd class="${cell < 3.45 ? 'bad' : cell < 3.6 ? 'low' : ''}">${sim.volts.toFixed(1)} V</dd><dt>${nose < 0 ? 'Nose down' : 'Nose up'}</dt><dd>${deg(nose)}°</dd><dt>Side lean</dt><dd>${deg(side)}°</dd><dt>Ground</dt><dd>${ground[0].toUpperCase()}${ground.slice(1)}</dd>`; }
 }
 
@@ -230,26 +273,39 @@ function moveCamera(dt) {
 function resize() { renderer.setPixelRatio(Math.min(devicePixelRatio, { high: 2, medium: 1.5 }[cfg.detail] ?? 1)); renderer.setSize(innerWidth, innerHeight, false); camera.aspect = innerWidth / innerHeight; }
 addEventListener('resize', resize); resize();
 
+/** The turret of the tank looks where you look, as fast as its servo turns, and no further than it can. */
+function aimTurret(dt) {
+  if (!truck || !('turret' in truck)) return; const want = clamp(showing() || cfg.cam === 'pilot' ? 0 : turned, -Math.PI / 2, Math.PI / 2), step = 4.5 * dt; truck.turret = (truck.turret || 0) + clamp(want - (truck.turret || 0), -step, step);
+}
+
 // ---- Main loop -----------------------------------------------------------------------------
 let last = performance.now();
 function frame(now) {
-  requestAnimationFrame(frame); const dt = Math.min((now - last) / 1000, 0.1); last = now; const ch = input.read(dt), park = land(); radio.watch();
-  if (!paused) { if (input.gear) shift(input.gear === 'toggle' ? undefined : input.gear); if (input.lamps) switchLamps(input.lamps); if (input.look.step) setSpeed(cfg.speed + input.look.step * 10); for (const b of input.look.pressed) if (!(b === 3 && input.gear) && !paused) PAD[b]?.(); }
-  else if (driving && input.look.pressed.includes(9)) begin();
+  requestAnimationFrame(frame); const dt = Math.min((now - last) / 1000, 0.1); last = now; const ch = input.read(dt), park = land(); radio.watch(); mapper.watch(!$('#menu').hidden && !$('#help').hidden && cfg.pad === 'own', now); menuPad.update(now, dt);
+  if (!paused) { if (input.gear) shift(input.gear === 'toggle' ? undefined : input.gear); if (input.lamps) switchLamps(input.lamps); if (input.look.step) setSpeed(cfg.speed + input.look.step * 10); for (const b of input.look.pressed) if (!(b === 3 && input.gear) && !paused) PAD[b]?.(); for (const a of input.look.actions) if (!paused) OWN[a]?.(); }
+  else if (!mapper.busy && !$('#go').disabled && (input.look.pressed.includes(9) || input.look.actions.includes('menu'))) begin();
+  greet(); if (paused) players.watch();
   if (!park || !truck) return; // the map is still loading
+  others.update(dt, cfg.map, truckPos);
+  // Where the others are is only known a moment after you set off: whoever came last makes room at the start.
+  if (ch.drive && !paused) waiting = 0; else if (waiting > 0 && driving && net.status === 'on' && others.seen) { waiting -= dt; if (others.under(sim.pos[0], sim.pos[2], net.me.id)) { const w = waiting; toStart(); waiting = w; } }
+  // With others around, the world goes on while you are in the menu: they can still push you.
+  if (paused && driving && net.status === 'on') { Object.assign(sim, { in_coll: 0, in_yaw: 0, in_roll: 0, in_pitch: 0 }); scenery.reach(sim); others.meet(sim); sim.advance(dt); }
   if (!paused) {
-    Object.assign(sim, { in_coll: ch.coll, in_yaw: ch.yaw, in_roll: ch.roll, in_pitch: ch.pitch }); scenery.reach(sim); sim.advance(dt); drawHud(now, ch); if (input.source === 'touch' && $('#g-left').hidden) showTouch();
+    others.meet(sim); Object.assign(sim, { in_coll: ch.coll, in_yaw: ch.yaw, in_roll: ch.roll, in_pitch: ch.pitch }); scenery.reach(sim); sim.advance(dt); drawHud(now, ch); if (input.source === 'touch' && $('#g-left').hidden) showTouch();
     if (input.source === 'touch') { $('#g-left i').style.top = `${50 - ch.drive * 40}%`; $('#g-right i').style.left = `${50 + ch.steer * 40}%`; }
   }
-  truckPos.fromArray(sim.pos); truck.root.quaternion.fromArray(sim.quat); truck.root.position.copy(truckPos).add(V_DOWN.set(0, sunk, 0).applyQuaternion(truck.root.quaternion)); truck.update(sim, paused ? 0 : dt); truck.root.updateMatrixWorld();
-  moveCamera(dt); scenery.update(camera, truckPos, 0, sim, dt);
-  audio.update(sim, dt, { camera, onBoard: driving && !showing() && cfg.cam === 'fpv', paused, park, ceiling: scenery.ceiling, lamps: lights.intensity > 9, tyre: spec.tyre, free: spec.sim.v_free, travel: spec.sim.v_travel, cells: spec.cells });
+  truckPos.fromArray(sim.pos); truck.root.quaternion.fromArray(sim.quat); truck.root.position.copy(truckPos).add(V_DOWN.set(0, sunk, 0).applyQuaternion(truck.root.quaternion)); aimTurret(dt); truck.update(sim, paused ? 0 : dt); truck.root.updateMatrixWorld();
+  moveCamera(dt); others.names(camera, !showing()); others.leave(park.life.guests); scenery.update(camera, truckPos, 0, sim, dt);
+  audio.update(sim, dt, { camera, onBoard: driving && !showing() && cfg.cam === 'fpv', paused, park, ceiling: scenery.ceiling, lamps: lights.intensity > 9, tyre: spec.sim.v_belt || spec.tyre, free: spec.sim.v_free, travel: spec.sim.v_travel, cells: spec.cells, tracks: !!spec.tracked }); audio.others(others.sounds(park.life), camera, paused);
   // The lights come on by themselves in the dark, until you switch them yourself.
   const dark = park.lightAt(truckPos.x, truckPos.z), under = scenery.ceiling(truckPos.x, truckPos.z, truckPos.y) < 9, on = cfg.lamps === 'on' || (cfg.lamps !== 'off' && dark < (under ? 0.5 : 0.22) * (lamps > 0.5 ? 1.35 : 1));
   lamps += ((on ? 1 : 0) - lamps) * (1 - Math.exp(-dt * 14)); if (lamps < 0.004) lamps = 0; lights.intensity = lamps * (park.outdoor ? 8 : 18) * (truck.bright ?? 1); lights.shadow.autoUpdate = lamps > 0; truck.lens.emissiveIntensity = lamps * 9; park.headlights(on);
+  if (driving && net.status === 'on') net.send({ pos: sim.pos, quat: sim.quat, vel: sim.vel, omega: sim.omega, front_y: sim.front_y, rear_y: sim.rear_y, front_tilt: sim.front_tilt, rear_tilt: sim.rear_tilt, steer: sim.steer, wheel: sim.wheel, wheel_angle: sim.wheel_angle, wheel_l: sim.wheel_l ?? 0, wheel_r: sim.wheel_r ?? 0, angle_l: sim.angle_l ?? 0, angle_r: sim.angle_r ?? 0, throttle: sim.throttle, turret: truck.turret ?? 0, flags: (on ? LAMPS : 0) | (paused ? AWAY : 0) }, now);
   if (park.life.dirt.mud !== dirt.mud) Object.assign(park.life.dirt, dirt);
   park.nudge(truckPos); park.water.update(sim, truck.wheels, dt, !paused, spec.tyre); if (park.drowned && !paused) { sim.in_right = 1; audio.drown(); note('Too deep: the electronics got wet. Set back.'); }
-  park.life.update(sim, truck.root, truck.wheels, dt, !paused, scenery.height);
+  park.life.update(sim, truck.root, truck.wheels, dt, !paused, scenery.height); park.splash.update(sim, truck.root, dt, !paused, park.height, dirt.wet.value);
+  if (park.splash.rained) { const wash = Math.exp(-dt / 0.7); dirt.wet.value = 1; dirt.mud.value *= wash; dirt.dust.value *= wash; }
   fx.render(scene, camera, { sun: scenery.sun, film: true, haze: park.outdoor ? 0.006 : 0.05, reach: 0.075, focus: camera.position.distanceTo(truckPos), room: 0.13, lens: 0 }, dt);
 }
 
@@ -260,12 +316,12 @@ function drawDrive() {
   $('#drive').replaceChildren(...Object.entries(SITES).map(([key, s]) => { const b = el('button', { className: 'map', onclick: () => pickMap(key) }, el('span', {}, el('b', { textContent: s.name }), el('small', { textContent: s.note }))); b.setAttribute('aria-pressed', String(key === cfg.map)); card(s.pre).then((u) => { b.style.backgroundImage = u; }); return b; }));
   $('#go').textContent = driving ? 'Continue' : 'Drive';
 }
-function pickMap(key) { if (key === cfg.map && land()) return; cfg.map = key; save(); driving = false; drawDrive(); loading = loadMap(); }
+function pickMap(key) { if (key === cfg.map && land()) return; cfg.map = key; save(); tellAll(); driving = false; drawDrive(); loading = loadMap(); }
 const DETAIL = { high: 1, medium: 0.6, low: 0 };
 function setDetail() { fx.setLevel(cfg.detail); scenery.back.hdr.value = cfg.detail === 'low' ? 0 : 1; scenery.setDetail(DETAIL[cfg.detail] ?? 1, cfg.detail); }
 async function loadMap() {
   const key = cfg.map; $('#load').hidden = false; $('#load').textContent = `Loading ${SITES[key].name}…`; $('#go').disabled = true;
-  try { if (!(await scenery.load(key)) || key !== cfg.map) return; setDetail(); lightUp(); land().fit({ grips: spec.grips, depth: spec.depth, tyre: spec.tyre, half: spec.sim.v_row, base: spec.base, track: spec.track }); dirt.wet.value = dirt.mud.value = 0; dirt.dust.value = 0.12; toStart(); $('#load').hidden = true; $('#go').disabled = false; }
+  try { if (!(await scenery.load(key)) || key !== cfg.map) return; setDetail(); lightUp(); land().fit({ grips: spec.grips, depth: spec.depth, tyre: spec.tyre, half: spec.sim.v_row, base: spec.base, track: spec.track, tracked: !!spec.tracked, roll: spec.sim.v_belt }); dirt.wet.value = dirt.mud.value = 0; dirt.dust.value = 0.12; toStart(); $('#load').hidden = true; $('#go').disabled = false; }
   catch (e) { if (key === cfg.map) $('#load').textContent = `The map did not load: ${e.message}`; console.error(e); }
 }
 
@@ -275,15 +331,15 @@ function drawGarage() {
   const g = $('#garage'), at = g.scrollTop, build = buildOf(), usual = DEFAULT_BUILD(cfg.truck), v = VEHICLES[cfg.truck], full = specOf(cfg.truck, build);
   const put = (key, value) => { cfg.builds[cfg.truck] = { ...cfg.builds[cfg.truck], [key]: value }; save(); refit(); drawGarage(); };
   const looks = [], parts = [], extras = [];
-  for (const [key, p] of Object.entries(LOOKS)) looks.push(p.list ? chooser(`g-${key}`, p.label, Object.fromEntries(Object.entries(p.options).map(([id, o]) => [id, o.label])), build[key], null, (x) => put(key, x)) : el('div', { className: 'row' }, el('span', { textContent: p.label }), el('div', { className: 'swatches', role: 'group', ariaLabel: p.label }, ...Object.entries(p.options).map(([id, o]) => { const b = el('button', { title: o.label, ariaLabel: o.label, onclick: () => put(key, id) }); b.style.background = o.color; b.setAttribute('aria-pressed', String(build[key] === id)); return b; }))));
+  for (const [key, p] of Object.entries(looksFor(cfg.truck))) looks.push(p.list ? chooser(`g-${key}`, p.label, Object.fromEntries(Object.entries(p.options).map(([id, o]) => [id, o.label])), build[key], null, (x) => put(key, x)) : el('div', { className: 'row' }, el('span', { textContent: p.label }), el('div', { className: 'swatches', role: 'group', ariaLabel: p.label }, ...Object.entries(p.options).map(([id, o]) => { const b = el('button', { title: o.label, ariaLabel: o.label, onclick: () => put(key, id) }); b.style.background = o.color; b.setAttribute('aria-pressed', String(build[key] === id)); return b; }))));
   for (const [key, p] of Object.entries(PARTS)) {
-    if (!(key in usual)) continue;
-    if ('yes' in p.options) { const c = el('input', { type: 'checkbox', id: `g-${key}`, checked: build[key] === 'yes' || build[key] === true, onchange: () => put(key, c.checked ? 'yes' : 'no') }); extras.push(row(p.label, c, p.options.yes.about, 'check')); }
-    else parts.push(chooser(`g-${key}`, p.label, Object.fromEntries(Object.entries(p.options).map(([id, o]) => [id, o.label])), build[key], p.options[build[key]]?.about, (x) => put(key, x)));
+    if (!(key in usual)) continue; const words = (id) => partText(key, id, cfg.truck);
+    if ('yes' in p.options) { const c = el('input', { type: 'checkbox', id: `g-${key}`, checked: build[key] === 'yes' || build[key] === true, onchange: () => put(key, c.checked ? 'yes' : 'no') }); extras.push(row(p.label, c, words('yes').about, 'check')); }
+    else parts.push(chooser(`g-${key}`, p.label, Object.fromEntries(Object.keys(p.options).map((id) => [id, words(id).label])), build[key], words(build[key])?.about, (x) => put(key, x)));
   }
   g.replaceChildren(...Object.entries(VEHICLES).map(([id, q]) => { const b = el('button', { className: 'truck', onclick: () => { if (id === cfg.truck) return; cfg.truck = id; save(); refit(); drawGarage(); } }, el('b', { textContent: q.name }), el('small', { textContent: q.about })); b.setAttribute('aria-pressed', String(id === cfg.truck)); return b; }),
     el('dl', { id: 'facts' }, ...[['Top speed', `${(full.topSpeed * 3.6 * GEARS.high).toFixed(1)} km/h`], ['Weight', `${Math.round(full.mass)} g`], ['Tips over at', `${Math.round(Math.atan(full.track * 1000 / full.cg) / DEG)}°`]].flatMap(([k, x]) => [el('dt', { textContent: k }), el('dd', { textContent: x })])),
-    el('h2', { textContent: 'Colours' }), ...looks, el('h2', { textContent: 'Parts' }), ...parts, el('h2', { textContent: 'Extras' }), ...extras,
+    el('h2', { textContent: 'Colours' }), ...looks, el('h2', { textContent: 'Parts' }), ...parts, ...(extras.length ? [el('h2', { textContent: 'Extras' }), ...extras] : []),
     el('button', { textContent: `Back to the standard ${v.name.toLowerCase()}`, style: 'width:100%;margin-top:18px', onclick: () => { delete cfg.builds[cfg.truck]; save(); refit(); drawGarage(); } }));
   g.scrollTop = at;
 }
@@ -301,30 +357,32 @@ function drawSetup() {
   pick('endless', 'Battery', { no: 'Runs down', yes: 'Never empty' });
   pick('drive', 'Throttle on your radio', { right: 'Right stick, up and down', left: 'Left stick, up and down', look: 'Left stick drives, right looks' }, 'For a radio you set up under Radio. A gamepad has its own layouts, below.');
   head('Controller');
-  pick('pad', 'Layout', Object.fromEntries(Object.entries(LAYOUTS).map(([k, v]) => [k, v.name])), 'Controls shows what every button does.', drawHelp);
+  { const was = cfg.pad; pick('pad', 'Layout', CHOICES, 'Controls shows what every button does, and lets you map them yourself.', () => { if (cfg.pad === 'own') mapper.begin(was); drawHelp(); drawSetup(); }); }
   tick('flipX', 'Invert camera left and right'); tick('flipY', 'Invert camera up and down');
   head('View');
   pick('cam', 'Camera', VIEWS, null, () => { camSet = false; });
   pick('lamps', 'Lights', { auto: 'On by themselves in the dark', on: 'On', off: 'Off' });
   slide('fpvCrawler', 'Bonnet camera tilt', -20, 40, 1, '°'); slide('fpvWide', 'Bonnet field of view', 50, 110, 5, '°');
   pick('zoom', 'Zoom beside it', { auto: 'Automatic', wide: 'Wide', close: 'Close' }); pick('data', 'Truck data', { yes: 'Shown', no: 'Hidden' });
+  pick('buttons', 'Buttons on screen', { icons: 'With icons', plain: 'Without icons', no: 'Hidden' }, 'The icons show which button or key does the same. Hidden also hides the speed slider; on a touch screen the buttons always stay.');
   pick('detail', 'Detail', { high: 'High', medium: 'Medium', low: 'Low' }, 'Lower this if the picture stutters.', () => { resize(); setDetail(); });
   head('Sound'); slide('volume', 'Volume', 0, 100, 5, '%'); slide('engine', 'Motor and steering', 0, 100, 5, '%'); slide('around', 'Surroundings', 0, 100, 5, '%');
   head('Credits'); all.push(el('p', { textContent: CREDIT }), el('p', { textContent: 'The cage and panels of the rock buggy are “SCX24 Buggy” by 1_24Buddy on Printables (printables.com/model/1156782), CC BY 4.0, simplified and scaled.', style: 'margin-top:8px' })); s.replaceChildren(...all); s.scrollTop = at;
 }
 function drawHelp() {
   const table = (rows) => el('table', {}, el('tbody', {}, ...rows.map(([k, v]) => el('tr', {}, el('td', { textContent: k }), el('td', { textContent: v })))));
-  $('#help').replaceChildren(
-    el('h2', { textContent: 'Controller' }), el('div', { className: 'tabs', role: 'group', ariaLabel: 'Controller layout' }, ...Object.entries(LAYOUTS).map(([k, v]) => { const b = el('button', { textContent: v.name, onclick: () => { cfg.pad = k; save(); applySettings(); drawHelp(); drawSetup(); } }); b.setAttribute('aria-pressed', String(cfg.pad === k)); return b; })),
-    el('p', { textContent: LAYOUTS[cfg.pad].about }), el('div', { className: 'pad', innerHTML: padPicture(cfg.pad) }),
+  const help = $('#help'), at = help.scrollTop; help.replaceChildren(
+    el('h2', { textContent: 'Controller' }), el('div', { className: 'tabs', role: 'group', ariaLabel: 'Controller layout' }, ...Object.entries(CHOICES).map(([k, v]) => { const b = el('button', { textContent: v, onclick: () => { if (k === 'own' && cfg.pad !== 'own') mapper.begin(cfg.pad); cfg.pad = k; save(); applySettings(); drawHelp(); drawSetup(); } }); b.setAttribute('aria-pressed', String(cfg.pad === k)); return b; })),
+    ...(cfg.pad === 'own' ? [mapper.draw()] : [el('p', { textContent: LAYOUTS[cfg.pad].about }), el('div', { className: 'pad', innerHTML: padPicture(cfg.pad) }), el('p', { textContent: 'Is a button in the wrong place, or does the controller do nothing? Choose Your own and map it yourself.' })]),
     el('h2', { textContent: 'Keyboard and mouse' }), table([['W, S or up, down', 'Forward, back'], ['A, D or left, right', 'Steering'], ['Shift', 'Slower'], ['G', 'Low or high gear'], ['L', 'Lights'], ['C', 'Change view'], ['Space', 'Pick it up'], ['[ and ]', 'Slower or faster motor'], ['Drag the picture', 'Camera: around, up and down'], ['Q, E', 'Camera around'], ['Z, X', 'Camera down, up'], ['Mouse wheel', 'Zoom'], ['R', 'Restart'], ['Esc', 'Menu']]),
-    el('h2', { textContent: 'Touch' }), el('p', { textContent: 'Left pad drives, right pad steers. Drag the picture to move the camera around, up and down; pinch to zoom.' }));
+    el('h2', { textContent: 'Touch' }), el('p', { textContent: 'Left pad drives, right pad steers. Drag the picture to move the camera around, up and down; pinch to zoom.' })); help.scrollTop = at;
 }
 const radio = radioTab(input, {
   sticks: [['coll', 'Push the left stick all the way up'], ['yaw', 'Push the left stick all the way right'], ['pitch', 'Push the right stick all the way up'], ['roll', 'Push the right stick all the way right']], middle: 'Put both sticks in the middle. Then press Next.',
+  ready: (p, name) => (mapper.map(p) ? `${name}: your own buttons` : p.mapping === 'standard' ? null : `${name}: map it under Controls, Your own`),
   switches: [['Flip the switch you want for high gear. Skip this to use the G key.', (w) => w.detectSwitch('gear')], ['Flip the switch you want for the lights. Skip this to use the L key.', (w) => w.detectSwitch('lamps')]],
 });
 
-applySettings(); fullScreen((t) => { if (!paused) note(t); }); assemble(); showSpeed(); drawDrive(); drawGarage(); drawSetup(); drawHelp(); radio.draw(); showTouch();
+applySettings(); fullScreen((t) => { if (!paused) note(t); }); assemble(); showSpeed(); drawDrive(); drawGarage(); drawSetup(); drawHelp(); radio.draw(); players.draw(); showTouch(); if (cfg.online === 'yes') join();
 loading = loadMap(); requestAnimationFrame(frame);
-window.s1 = { sim, scenery, renderer, scene, cfg, camera, audio, input, begin, standAt, refit, pickMap, applySettings, setHigh(v) { high = v; }, look(a, t, z = 0) { spin = a; tiltUp = t; zoomBy = z || 1; }, drawGarage, get truck() { return truck; }, get spec() { return spec; }, get loading() { return loading; } };
+window.s1 = { sim, scenery, renderer, scene, cfg, camera, audio, input, begin, standAt, refit, pickMap, applySettings, setHigh(v) { high = v; }, look(a, t, z = 0) { spin = a; tiltUp = t; zoomBy = z || 1; }, drawGarage, net, others, join, leave, standNear, get truck() { return truck; }, get spec() { return spec; }, get loading() { return loading; } };

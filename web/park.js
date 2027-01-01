@@ -4,6 +4,7 @@
 import * as THREE from 'three';
 import { buildLife, NOISE, PRINTS } from './life.js';
 import { buildWater } from './water.js';
+import { buildSplash } from './splash.js';
 import { KINDS, natureOf, putTyre } from './ground.js';
 
 const CHUNK = 50, RATES = [1, 2, 5, 10], ROADS = /^(road|curb|plain)$|pad|oval|track/;
@@ -33,7 +34,7 @@ export async function buildPark({ data, tex, getAsset, site, renderer, scene, sh
   const lightMap = await tex(`${pre}_light`, false, THREE.ClampToEdgeWrapping), glow = await (async () => { const b = await createImageBitmap(await getAsset(`${pre}_light.webp`), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' }), c = document.createElement('canvas'); c.width = b.width; c.height = b.height; const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(b, 0, 0); return g.getImageData(0, 0, b.width, b.height).data; })();
   const usual = (() => { const s = []; for (let i = 0; i < glow.length; i += 4 * 97) s.push((glow[i + 1] / 255) ** 2); return s.sort((a, b) => a - b)[s.length >> 1]; })();
   const lightAt = (x, z) => { const a = Math.round((x - L.x) / 0.02), b = Math.round((z - L.z) / 0.02); let s = 0, m = 0; for (let j = -6; j <= 6; j += 3) for (let i = -6; i <= 6; i += 3) { if (a + i < 0 || b + j < 0 || a + i >= w2 || b + j >= h2) continue; s += (glow[((b + j) * w2 + a + i) * 4 + 1] / 255) ** 2; m++; } return m ? s / m / usual : 1; };
-  const place = { deck: false, waterAt, kind: (x, z) => { const k = cell(x, z); return k < 0 ? 0 : small(k); }, light: (x, z) => Math.min(1.3, Math.max(0.5, lightAt(x, z))) };
+  const place = { deck: false, waterAt, kind: (x, z) => { const k = cell(x, z); return k < 0 ? 0 : small(k); }, high: (x, z, y) => { const k = cell(x, z); return k >= 0 && levelAt(k, y) > 0; }, light: (x, z) => Math.min(1.3, Math.max(0.5, lightAt(x, z))) };
   const life = buildLife(renderer, scene, place, !open), mirrors = { ...shared, prints: { value: life.prints }, printsAt: life.at }, push = { value: new THREE.Vector4(0, -9, 0, 0) };
 
   // ---- Water ------------------------------------------------------------------------------------------------------------
@@ -42,7 +43,7 @@ export async function buildPark({ data, tex, getAsset, site, renderer, scene, sh
   const heard = (() => { const run = new Map(), still = new Map(), put = (m, a, b, y, v) => { const k = Math.floor(b / 15) * 1000 + Math.floor(a / 15), c = m.get(k) ?? { x: 0, y: 0, z: 0, w: 0, n: 0 }; c.x += L.x + a * 0.02; c.z += L.z + b * 0.02; c.y += y; c.w += v; c.n++; m.set(k, c); }, list = (m, f) => [...m.values()].map((c) => ({ x: c.x / c.n, y: c.y / c.n, z: c.z / c.n, w: f(c) })).filter((c) => c.w > 0.03);
     for (let b = 0; b < h2; b += 3) for (let a = 0; a < w2; a += 3) { const i = b * w2 + a, y = wet.level[i]; if (!(y > wet.bed[i])) continue; const v = Math.hypot(wet.flow[i * 2], wet.flow[i * 2 + 1]); put(v > 0.08 ? run : still, a, b, y, v > 0.08 ? v : 1); }
     return { streams: list(run, (c) => Math.min(1, c.w / 6)), pools: list(still, (c) => c.n / 25), falls: data.falls.map((f) => ({ x: (f.a[0] + f.b[0]) / 2, y: f.bottom + 0.05, z: (f.a[1] + f.b[1]) / 2, w: Math.min(1, 0.35 + f.amount * (f.top - f.bottom)) })), fires: data.shapes.filter((s) => s.k === 'fire').flatMap((s) => s.tiles.map((t) => ({ x: t.ball[0], y: t.ball[1], z: t.ball[2], w: t.ball[3] < 0.2 ? 1 : 0.3 }))) }; })();
-  const water = buildWater({ renderer, scene, shared, baked, time, layer: site, grid: wet, falls: data.falls, NOISE }); group.add(water.group); await pause();
+  const water = buildWater({ renderer, scene, shared, baked, time, layer: site, grid: wet, falls: data.falls, NOISE, tide: { sea: W.sounds?.sea ?? 0 } }); group.add(water.group); const splash = buildSplash({ renderer, scene: group, land: place, water, wheels: life.wheels, falls: data.falls, open, spot: life.spot, guests: life.guests }); await pause();
 
   // ---- The ground's own shader ---------------------------------------------------------------------------------------------
   // Rock and earth blend five surfaces by how high each one's grain stands. The ground reads what covers it from
@@ -155,6 +156,7 @@ export async function buildPark({ data, tex, getAsset, site, renderer, scene, sh
   // The hall's own roof, beams and walls must not shade the floor: the spots hang below them.
   const inside = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, side: THREE.DoubleSide }); inside.onBeforeCompile = (s) => { s.vertexShader = s.vertexShader.replace('void main() {', 'varying vec3 vAt;\nvoid main() { vAt = (modelMatrix * vec4(position, 1.)).xyz;'); s.fragmentShader = s.fragmentShader.replace('void main() {', 'varying vec3 vAt;\nvoid main() { if (vAt.y > 2.85 || vAt.z > .1 || abs(vAt.x) > 9.02 || vAt.z < -14.02) discard;'); };
   for (const s of data.shapes) {
+    if (s.k === 'paint:coast_foam') continue; // painted foam: the waves make their own now
     const mat = await material(s);
     for (const t of s.tiles) {
       const g = new THREE.BufferGeometry(), u8 = (at, k) => new THREE.BufferAttribute(columns(at, Uint8Array, k, 4), 4, true), I = take(t.i, t.wide ? Int32Array : Int16Array), J = new (t.n > 65535 ? Uint32Array : Uint16Array)(I.length); for (let i = 0, v = 0; i < I.length; i++) J[i] = v += I[i];
@@ -249,8 +251,8 @@ export async function buildPark({ data, tex, getAsset, site, renderer, scene, sh
   // Beyond the edge of a place outdoors the land goes on, but only to look at: there the ground rises like a wall.
   const inX = (x) => Math.max(L.x, Math.min(L.x + (w - 1) * L.cell, x)), inZ = (z) => Math.max(L.z, Math.min(L.z + (h - 1) * L.cell, z));
   return {
-    group, time, life, water, kindAt: place.kind, lightAt, falls: data.falls,
-    choose, setLevel(l) { level = l; water.setLevel(l); last.identity(); }, headlights(on) { lit = on; },
+    group, time, life, water, splash, kindAt: place.kind, lightAt, falls: data.falls,
+    choose, setLevel(l) { level = l; water.setLevel(l); splash.setLevel(l); last.identity(); }, headlights(on) { lit = on; },
     /** Height at a spot for something at height `y`: the highest floor that is under it. */
     height(x, z, y = 9) { const k = open ? cell(inX(x), inZ(z)) : cell(x, z); return k < 0 ? -0.8 : floorAt(k, levelAt(k, y)); },
     /** Underside of what hangs over that spot, for something below it. */
@@ -265,11 +267,13 @@ export async function buildPark({ data, tex, getAsset, site, renderer, scene, sh
     /** Where you can stand to look at the truck: x from, to and z from, to. */
     walk: open ? [box[0] - 1, box[1] + 1, box[2] - 1, box[3] + 1] : [box[0], box[1], box[2], 1.6],
     /** Takes over what the tyres and the truck can do: grips by name of the ground, depth of water, radius and half width. */
-    fit(f) { fit = { ...fit, ...f }; life.fit(fit); },
+    fit(f) { fit = { ...fit, ...f }; life.fit(fit); splash.fit(fit); },
     dispose() {
-      group.removeFromParent(); life.dispose(); water.dispose(); const seen = new Set(), drop = (x) => { if (x?.dispose && !seen.has(x)) { seen.add(x); x.dispose(); } };
+      group.removeFromParent(); life.dispose(); splash.dispose(); water.dispose(); const seen = new Set(), drop = (x) => { if (x?.dispose && !seen.has(x)) { seen.add(x); x.dispose(); } };
       group.traverse((o) => { if (o.isInstancedMesh) o.dispose(); drop(o.geometry); for (const m of [o.material].flat()) drop(m); }); for (const m of [maps.hallMaps, maps.normals, maps.soils]) drop(m.value); for (const q of herds) drop(q.light); drop(inside);
     },
+    /** How deep the water is over the ground. */
+    depth(x, z) { const k = cell(x, z); return k < 0 ? 0 : Math.max(0, waterAt(x, z) - top[k] * U); },
     /** Is the floor there a plank or a plate with air under it? */
     thin(x, z, y) { const k = cell(x, z), l = k < 0 ? 0 : levelAt(k, y); return l > 0 && (decks[l - 1][k] - rooms[l - 1][k]) * U < 0.045; },
     footing(sim) {

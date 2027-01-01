@@ -263,5 +263,158 @@ test "with one side on slippery ground it still pulls" {
     assert s.vel.z < -0.4 && s.up_y() > 0.98
 }
 
+/// The mini tank, with the numbers web/vehicles.js gives it.
+priv fn tank() -> Sim {
+    let s = truck()
+    s.cfg_grip = 0.88
+    s.v_kind = 1.0
+    s.v_mass = 0.356
+    s.v_i_pitch = 0.00045
+    s.v_i_yaw = 0.00056
+    s.v_i_roll = 0.00033
+    s.v_cg = 0.0369
+    s.v_tyre = 0.02143
+    s.v_row = 0.0043
+    s.v_base = 0.04136
+    s.v_track = 0.0441
+    s.v_belt = 0.01843
+    s.v_axle_y = -0.01547
+    s.v_drive_i = 0.000205
+    s.v_stall = 0.15
+    s.v_free = 11.38
+    s.v_cells = 2.0
+    s.v_capacity = 3060.0
+    s.v_box = [0.0514, 0.03065, 0.0628, -0.0062]
+    s
+}
+
+/// A ledge 2 cm high.
+priv fn kerb(_x: f64, z: f64) -> f64 { if z < -0.12 { 0.02 } else { 0.0 } }
+
+test "the tank stands still, drives at the speed of its gear motors and stops" {
+    let s = tank()
+    s.stand(0.0, 0.0, 0.0)
+    s.drive(1.5, level)
+    assert s.contacts == 4.0 && s.vel.length() < 0.0001 && near_to(s.pos.y, 0.0369, 0.0012)
+    s.in_pitch = 1.0
+    s.drive(1.0, level)
+    let z = s.pos.z
+    s.drive(2.0, level)
+    assert near_to((z - s.pos.z) / 2.0, 0.193, 0.01)
+    assert std.f64.abs(s.pos.x) < 0.01 && s.wheel > 8.0 && s.throttle == 1.0
+    s.in_pitch = 0.0
+    s.drive(0.5, level)
+    assert s.vel.length() < 0.001
+}
+
+test "the tank turns on the spot, right stick to the right" {
+    let s = tank()
+    s.stand(0.0, 0.0, 0.0)
+    s.in_roll = 1.0
+    s.drive(1.0, level)
+    assert s.omega.y < -1.0 && s.omega.y > -3.0
+    assert s.wheel_l > 3.0 && s.wheel_r < -3.0 && s.steer == 1.0
+    assert std.f64.abs(s.pos.x) < 0.004 && std.f64.abs(s.pos.z) < 0.004
+}
+
+test "the tank climbs a 2 cm ledge and a hill, and holds there" {
+    let s = tank()
+    s.stand(0.0, 0.0, 0.0)
+    s.in_pitch = 1.0
+    s.drive(3.0, kerb)
+    assert s.pos.z < -0.25 && s.up_y() > 0.95
+    let t = tank()
+    t.stand(0.0, 0.1, 0.0)
+    t.in_pitch = 1.0
+    t.drive(3.0, hill)
+    assert t.pos.y > 0.12
+    t.in_pitch = 0.0
+    t.drive(0.5, hill)
+    let z = t.pos.z
+    t.drive(2.0, hill)
+    assert near_to(t.pos.z, z, 0.0005)
+}
+
+/// Another pickup that stands at `z`, facing the same way.
+priv fn Sim.other(mut s: Sim, z: f64) {
+    s.foe_n = 1.0
+    s.foe = [0.0; 119]
+    s.foe[1] = C_CG_H
+    s.foe[2] = z
+    s.foe[6] = 1.0
+    s.foe[13] = 0.06075
+    s.foe[14] = 0.0525
+    s.foe[15] = 0.102
+    s.foe[16] = 0.0115
+}
+
+test "it stops at another vehicle, and says how hard it hit" {
+    let s = truck()
+    s.stand(0.0, 0.0, 0.0)
+    s.other(-0.6)
+    s.in_pitch = 1.0
+    s.drive(2.5, level)
+    assert near_to(s.pos.z, -0.396, 0.012) && s.vel.length() < 0.05 && s.up_y() > 0.95
+    assert s.bump > 1.0 && s.bump < 1.8
+}
+
+test "between two frames the other one moves on by itself" {
+    let s = truck()
+    s.stand(0.0, 0.0, 0.0)
+    s.other(5.0)
+    s.foe[7] = 1.0
+    s.foe[11] = 1.0
+    s.drive(1.0, level)
+    assert near_to(s.foe[0], 1.0, 0.001) && near_to(s.foe[4], 0.479, 0.001) && near_to(s.foe[6], 0.878, 0.001)
+    assert near_to(s.pos.x, 0.0, 0.001)
+}
+
+test "set down inside another one, it slides out slowly and stays on its wheels" {
+    let s = truck()
+    s.stand(0.0, 0.0, 0.0)
+    s.drive(0.5, level)
+    s.other(0.02)
+    let fastest: f64 = 0.0
+    for _i in 0..100u64 {
+        s.drive(0.02, level)
+        fastest = std.f64.max(fastest, s.vel.length())
+    }
+    assert fastest < 0.6 && s.vel.length() < 0.01 && s.up_y() > 0.98
+    assert std.f64.abs(s.pos.x) > 0.1
+}
+
 priv fn near_to(a: f64, b: f64, tol: f64) -> bool { std.f64.abs(a - b) <= tol }
 priv fn Sim.up_y(s: Sim) -> f64 { s.quat.turn(Vec3.Y).y }
+
+/// A wall 30 cm high: up there on the left, down here on the right.
+priv fn cliff(x: f64, _z: f64) -> f64 { if x < 0.0 { 0.3 } else { 0.0 } }
+
+test "falling off the side of a wall never throws it" {
+    for n in 0..24u64 {
+        let s = truck()
+        s.stand(-0.03 - 0.02 * (n % 3).to_f64(), 0.0, -0.3 - 0.35 * (n % 8).to_f64())
+        s.in_pitch = if n % 2 == 0 { 0.7 } else { 1.0 }
+        s.in_roll = (n % 5).to_f64() * 0.5 - 1.0
+        s.drive(0.02, cliff)
+        let low = s.pos.y
+        for _i in 0..150u64 {
+            s.drive(0.02, cliff)
+            low = std.f64.min(low, s.pos.y)
+            // Once it has dropped, nothing brings it back up again.
+            if low < 0.2 { assert s.pos.y < low + 0.1 && s.vel.y < 1.1 }
+        }
+    }
+}
+
+test "inside the side of a wall the way out is sideways" {
+    let s = truck()
+    s.stand(0.3, 0.0, 0.0)
+    s.drive(0.02, cliff)
+    let p = Vec3.new(-0.017, 0.1, 0.0)
+    let g = s.ground_at(p.x, p.z)
+    let out = s.sunk(p, g, g.h)
+    assert out.up.x > 0.9 && out.deep > 0.005 && out.deep < 0.03
+    // Just under the top it is up.
+    let q = Vec3.new(-0.1, 0.297, 0.0)
+    assert s.sunk(q, s.ground_at(q.x, q.z), 0.3).up.y > 0.99
+}

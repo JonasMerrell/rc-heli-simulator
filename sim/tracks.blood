@@ -1,0 +1,245 @@
+namespace heli
+
+// The owner's "Mini Tank" v9: 3D printed, two N20 gear motors on the rear wheels, one for each side, and tracks of printed
+// rubber (TPU). Nothing is sprung: hull and wheels are one stiff piece.
+//
+// Known from its drawings: the axles are 82.7 mm apart, the tracks have 34 bars and are 88.2 mm apart from middle
+// to middle, 14.6 mm wide, 21.4 mm from an axle to the tip of a bar and 18.4 mm to the line in the band that keeps its
+// length, which sets how far it drives per turn. How hard the rubber gives, how tight the track is and what the motors
+// pull are estimates. Sizes and weights come in through the v_ fields (web/vehicles.js, v_kind 1).
+//
+// The bars themselves touch the ground, and they travel round with the track. A bar grips what it lies on; between the wheels
+// nothing but the pull of the track holds the bars down, so there they give way a lot more.
+const BARS: u64 = 34
+const BAR_ROWS: u64 = 3
+/// Per bar: stiffness and damping of rubber and wheel, and the same along the ground.
+const BAR_K: f64 = 2700.0
+const BAR_C: f64 = 6.0
+const BAR_SHEAR: f64 = 1200.0
+const BAR_SHEAR_C: f64 = 3.0
+/// Pull in the track, in newtons: it is put on just straight, not tight. That it gives way is what lets the tank over a 20 mm
+/// step: a stiff one would rear up and fall over at 13 mm.
+const TENSION: f64 = 1.0
+/// Within about this distance of a wheel (m) the band is too stiff to bend.
+const BEND: f64 = 0.012
+/// The motors get at most this many volts, whatever the battery holds.
+pub const MOTOR_V: f64 = 6.0
+/// Friction in gears and track, as a part of the stall torque; what the stopped gears hold; and what a stalled motor draws (A).
+pub const GEAR_LOSS: f64 = 0.08
+const GEAR_HOLD: f64 = 0.12
+const STALL_AMPS: f64 = 0.9
+/// The controller, a radio and two idling motors.
+const IDLE_AMPS: f64 = 0.15
+/// As in the tank's own firmware: how much of full speed a full turn asks for, and full stick in a quarter of a second.
+const TURN: f64 = 0.7
+const RAMP: f64 = 4.0
+/// Less than this part of the voltage does not turn the motors, so the firmware starts from here.
+const LEAST: f64 = 0.15
+
+/// A place on the belt seen from the side: above the axles, to the rear of the middle, where it goes per radian of its wheel
+/// (forward drive), and how stiff it is there.
+@derive(Copy)
+struct Bar { y: f64, z: f64, dy: f64, dz: f64, k: f64 }
+
+/// How far (m/N) the track gives way at `at` on its straight run: like a string between the wheels, but close to a wheel
+/// the band itself holds.
+priv fn slack(at: f64, run: f64) -> f64 {
+    let d = std.f64.min(at, run - at)
+    at * (run - at) / (TENSION * run) * d / (d + BEND)
+}
+
+priv fn Sim.bar(s: Sim, way: f64) -> Bar {
+    let b = s.v_base
+    let r = s.v_tyre
+    let line = s.v_belt
+    let run = 2.0 * b
+    let bend = std.f64.PI * line
+    // Along the bottom to the rear, up around the drive wheel, forward along the top, down around the front one.
+    if way < run {
+        let give = slack(way, run)
+        return Bar { y: -r, z: way - b, dy: 0.0, dz: line, k: 1.0 / (1.0 / BAR_K + give) }
+    }
+    if way < run + bend {
+        let a = (way - run) / line
+        let c = std.f64.cos(a)
+        let n = std.f64.sin(a)
+        return Bar { y: -r * c, z: b + r * n, dy: r * n, dz: r * c, k: BAR_K }
+    }
+    if way < 2.0 * run + bend {
+        let on = way - run - bend
+        let give = slack(on, run)
+        return Bar { y: r, z: b - on, dy: 0.0, dz: -line, k: 1.0 / (1.0 / BAR_K + give) }
+    }
+    let a = (way - 2.0 * run - bend) / line
+    let c = std.f64.cos(a)
+    let n = std.f64.sin(a)
+    Bar { y: r * c, z: -b - r * n, dy: -r * n, dz: -r * c, k: BAR_K }
+}
+
+/// One track on the ground: force and moment about the balance point, and torque that turns its wheel forward.
+@derive(Copy)
+struct Belt { load: Load, turning: f64 }
+
+priv fn Sim.belt(mut s: Sim, right: bool, world_spin: Vec3) -> Belt {
+    let load = Load { force: Vec3.ZERO, moment: Vec3.ZERO }
+    let turning: f64 = 0.0
+    let side = s.quat.turn(Vec3.new(1.0, 0.0, 0.0))
+    let up = s.quat.turn(Vec3.Y)
+    let back = s.quat.turn(Vec3.Z)
+    let x0 = if right { s.v_track } else { -s.v_track }
+    let speed = if right { s.wheel_r } else { s.wheel_l }
+    let gone = if right { s.belt_r } else { s.belt_l }
+    let first = if right { 0u64 } else { BARS * BAR_ROWS * 3 }
+    let whole = 4.0 * s.v_base + std.f64.TAU * s.v_belt
+    // Front and rear half of the track: grip as for the tyre there.
+    let grip : [f64; 2] = [0.0; 2]
+    let hole : [f64; 2] = [0.0; 2]
+    let pressed : [f64; 2] = [0.0; 2]
+    let sliding : [f64; 2] = [0.0; 2]
+    for e in 0..2u64 {
+        let t = 2 * e + if right { 0u64 } else { 1u64 }
+        let own = if s.tyre_grip[t] > 0.0 { s.tyre_grip[t] } else { 1.0 }
+        let slid = s.tyre_slip[t] / SLIP_HALF
+        grip[e] = s.cfg_grip * s.ground_grip * own * (1.0 - s.tyre_lose[t] * slid * slid / (1.0 + slid * slid))
+        hole[e] = s.tyre_dig[t] * s.tyre_dug[t]
+    }
+    for i in 0..BARS {
+        let way = gone + i.to_f64() * whole / BARS.to_f64()
+        if way >= whole { way -= whole }
+        let bar = s.bar(way)
+        let e = if bar.z < 0.0 { 0u64 } else { 1u64 }
+        let middle = side.scale(x0).add(up.scale(s.v_axle_y + bar.y)).add(back.scale(bar.z))
+        let along = up.scale(bar.dy).add(back.scale(bar.dz))
+        for row in 0..BAR_ROWS {
+            let k = first + (i * BAR_ROWS + row) * 3
+            let r = middle.add(side.scale((row.to_f64() - 1.0) * s.v_row))
+            let p = s.pos.add(r)
+            let g = s.ground_at(p.x, p.z)
+            let floor = g.h - hole[e]
+            if p.y >= floor {
+                s.hold[k] = 0.0
+                s.hold[k + 1] = 0.0
+                s.hold[k + 2] = 0.0
+                continue
+            }
+            let out = s.sunk(p, g, floor)
+            let (deep, face) = (out.deep, out.up)
+            let depth = std.f64.min(deep, 0.015)
+            let v = s.vel.add(world_spin.cross(r)).add(along.scale(speed))
+            let vn = v.dot(face)
+            let part = 1.0 / BAR_ROWS.to_f64()
+            let n = std.f64.max(part * (bar.k * depth * (1.0 + depth / 0.006) - (0.3 + 0.7 * bar.k / BAR_K) * BAR_C * vn), 0.0) * let_go(deep, vn)
+            let vt = v.sub(face.scale(vn))
+            let held = Vec3.new(s.hold[k], s.hold[k + 1], s.hold[k + 2])
+            held = held.sub(face.scale(held.dot(face))).add(vt.scale(H))
+            let drag = held.scale(-part * BAR_SHEAR).sub(vt.scale(part * BAR_SHEAR_C))
+            let most = grip[e] * n
+            let size = drag.length()
+            if size > most {
+                drag = drag.scale(most / size)
+                held = drag.scale(-1.0 / (part * BAR_SHEAR))
+                sliding[e] += n * vt.length()
+            }
+            pressed[e] += n
+            s.hold[k] = held.x
+            s.hold[k + 1] = held.y
+            s.hold[k + 2] = held.z
+            let f = face.scale(n).add(drag)
+            load = load.push(r, f)
+            turning += f.dot(along)
+        }
+    }
+    let rolled = std.f64.sqrt(sq(s.vel.x) + sq(s.vel.z)) * H
+    for e in 0..2u64 {
+        let t = 2 * e + if right { 0u64 } else { 1u64 }
+        let now = if pressed[e] > 0.0 { sliding[e] / pressed[e] } else { 0.0 }
+        s.tyre_slip[t] += (now - s.tyre_slip[t]) * H / 0.015
+        let dug = s.tyre_dug[t]
+        s.tyre_dug[t] = std.f64.clamp(dug + (if pressed[e] > 0.0 { s.tyre_slip[t] * H / DIG_WAY } else { 0.0 }) - dug * rolled / CLIMB_WAY, 0.0, 1.0)
+        if pressed[e] > 0.0 { s.contacts += 1.0 }
+    }
+    Belt { load, turning }
+}
+
+/// The firmware: turning speeds one side up and the other down, and if a side would need more than all, both get less.
+priv fn Sim.mix(mut s: Sim, dt: f64) {
+    let still = s.in_hold > 0.5 || s.crash > 0.0
+    let y = if still { 0.0 } else { clip(s.in_pitch, 1.0) }
+    let x = if still { 0.0 } else { clip(s.in_roll, 1.0) }
+    y = y * (1.0 - s.cfg_expo + s.cfg_expo * y * y)
+    x = x * (1.0 - s.cfg_expo + s.cfg_expo * x * x)
+    s.throttle = y
+    s.steer = x
+    let l = y + TURN * x
+    let r = y - TURN * x
+    let most = std.f64.max(1.0, std.f64.max(std.f64.abs(l), std.f64.abs(r)))
+    s.drive_l = ramped(s.drive_l, l / most, dt)
+    s.drive_r = ramped(s.drive_r, r / most, dt)
+}
+
+/// Speeding up takes a moment, slowing down does not, and to go the other way it stops first.
+priv fn ramped(now: f64, want: f64, dt: f64) -> f64 {
+    let from = if want * now < 0.0 { 0.0 } else { now }
+    if std.f64.abs(want) <= std.f64.abs(from) { want } else { from + clip(want - from, RAMP * dt) }
+}
+
+/// Both tracks: ground, gears, motors and battery. Returns force and moment on the tank.
+pub fn Sim.step_tracks(mut s: Sim, world_spin: Vec3, met: Meet, dt: f64) -> Load {
+    s.contacts = 0.0
+    let br = s.belt(true, world_spin)
+    let bl = s.belt(false, world_spin)
+    s.mix(dt)
+    let tuned = if s.cfg_speed > 0.0 { s.cfg_speed } else { 1.0 }
+    let want = if s.cfg_gear > 0.0 { s.cfg_gear } else { 1.0 }
+    if want != s.gear {
+        s.gear = want
+        s.shift_t = SHIFT_TIME
+    }
+    s.shift_t = std.f64.max(s.shift_t - dt, 0.0)
+    let stall = s.v_stall / s.gear
+    let free = s.v_free * s.gear * tuned
+    let loss = GEAR_LOSS * stall
+    s.amps = IDLE_AMPS
+    let twist: f64 = 0.0
+    let whole = 4.0 * s.v_base + std.f64.TAU * s.v_belt
+    for i in 0..2u64 {
+        let right = i == 0
+        let speed = if right { s.wheel_r } else { s.wheel_l }
+        let wound = if right { s.held_r } else { s.held_l }
+        let order = if right { s.drive_r } else { s.drive_l }
+        let turning = if right { br.turning + met.right } else { bl.turning + met.left }
+        let torque: f64 = 0.0
+        if s.shift_t > 0.0 {
+            wound = 0.0
+            torque = -clip(0.01 * speed, loss)
+        } else if std.f64.abs(order) < 0.01 {
+            // Shorted motor behind a tall gear: next to nothing turns it from outside.
+            wound = clip(wound + speed * dt, GEAR_HOLD / 6.0)
+            torque = -clip(6.0 * wound + std.f64.sqrt(6.0 * s.v_drive_i) * speed, GEAR_HOLD)
+        } else {
+            wound = 0.0
+            let given = if order < 0.0 { order * (1.0 - LEAST) - LEAST } else { order * (1.0 - LEAST) + LEAST }
+            let pull = clip(stall * (given * std.f64.min(s.volts, MOTOR_V) / MOTOR_V - speed / free), stall)
+            torque = pull - clip(0.01 * speed, loss)
+            s.amps += STALL_AMPS * std.f64.abs(pull) / stall * std.f64.abs(given)
+        }
+        twist += torque + turning
+        speed = clip(speed + dt * (torque + turning) / s.v_drive_i, 260.0)
+        if right {
+            s.wheel_r = speed
+            s.held_r = wound
+            s.angle_r = std.f64.rem_euclid(s.angle_r + speed * dt, std.f64.TAU)
+            s.belt_r = std.f64.rem_euclid(s.belt_r + speed * s.v_belt * dt, whole)
+        } else {
+            s.wheel_l = speed
+            s.held_l = wound
+            s.angle_l = std.f64.rem_euclid(s.angle_l + speed * dt, std.f64.TAU)
+            s.belt_l = std.f64.rem_euclid(s.belt_l + speed * s.v_belt * dt, whole)
+        }
+    }
+    s.wheel = 0.5 * (s.wheel_l + s.wheel_r)
+    s.wheel_angle = std.f64.rem_euclid(s.wheel_angle + s.wheel * dt, std.f64.TAU)
+    s.step_battery(dt)
+    // As for the trucks: the ground turns wheels and gears, and the motors push back on the hull.
+    Load { force: br.load.force.add(bl.load.force), moment: br.load.moment.add(bl.load.moment).add(s.quat.turn(Vec3.new(twist, 0.0, 0.0))) }
+}

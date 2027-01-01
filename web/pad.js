@@ -6,6 +6,8 @@ export const LAYOUTS = {
   triggers: { name: 'Triggers only', about: 'The left stick only steers, so you cannot touch the throttle by accident.', does: { ...ALL, lt: 'Reverse', rt: 'Forward', lb: '', rb: 'Pick it up', left: ['Steer only', 'side'], right: ['Camera', 'all'], pad: 'Motor speed', padMore: 'Up and down' } },
   radio: { name: 'Like a radio', about: 'Throttle on the left stick, steering on the right one. The camera is on the D-pad.', does: { ...ALL, lt: 'Reverse', rt: 'Forward', lb: 'Slower motor', rb: 'Faster motor', left: ['Drive', 'up'], right: ['Steer', 'side'], pad: 'Camera' } },
 };
+/** The ready-made ones and the one you map yourself. */
+export const CHOICES = { ...Object.fromEntries(Object.entries(LAYOUTS).map(([k, v]) => [k, v.name])), own: 'Your own' };
 const ARROWS = { up: [0, 180], side: [90, 270], all: [0, 90, 180, 270] };
 
 export function padPicture(layout) {

@@ -18,6 +18,11 @@ const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x)), smooth = (a, b, 
 const READ = `
   uniform highp sampler2D wGrid, wRaw; uniform vec4 wBox, wPool; uniform float wBase, wTime;
   vec2 wAt(vec2 p){ return (p - wBox.xy) * wBox.zw; }
+  // Waves of the open sea. The map holds where in its rise and fall the water is (r), worked out from how deep it is, so that
+  // the crests turn towards the beach and run up it, and how much of the sea gets there (g).
+  uniform highp sampler2D wTide; uniform float wSea;
+  float wPhase(vec2 p, float r){ return wTime * 1.45 + r + .9 * sin(p.x * .9 + .11 * wTime) + .5 * sin(p.x * 2.3 - p.y * 1.1 + .17 * wTime); }
+  float wSwell(vec2 p){ if (wSea <= 0.) return 0.; vec2 m = textureLod(wTide, wAt(p), 0.).rg; if (m.g <= 0.) return 0.; float s = .5 + .5 * sin(wPhase(p, m.r)), set = .75 + .25 * sin(wTime * .23 + p.x * .4); return wSea * m.g * set * (.0125 * s * s * (.35 + .65 * s) - .0035 + .0011 * sin(p.x * 13. + p.y * 7. - wTime * 3.1) + .0009 * sin(p.x * -6. + p.y * 15. - wTime * 3.7)); }
   float wIn(vec2 u){ vec2 e = smoothstep(vec2(0.), vec2(.07), u) * smoothstep(vec2(0.), vec2(.07), 1. - u); return e.x * e.y * wPool.w; }`;
 // Waves that stand still in fast water, with their crests across the flow and as long as the speed asks for
 // (a wave that runs upstream as fast as the water runs down: 2 pi v^2 / g). Four overlapping squares, each with
@@ -33,9 +38,10 @@ const STAND = `
 const SURFACE_VERT = `
   attribute vec3 shade; attribute vec2 lean; attribute float cut; varying vec3 vBaked; varying vec3 vAt; varying vec2 vLean; varying float vCut;
   ${READ} ${STAND}
-  float wLift(vec2 p){ float h = 0.;
+  float wLift(vec2 p){ float h = wSwell(p);
     #ifdef TANK
-      vec2 u = (p - wPool.xy) * wPool.z; h += textureLod(wRaw, u, 0.).r * wIn(u);
+      // The mesh is coarser than the tank: only what it can follow lifts it, the slopes below show the rest.
+      vec2 u = (p - wPool.xy) * wPool.z; float in1 = wIn(u); if (in1 > 0.) { float s = 0.; for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) s += textureLod(wRaw, u + vec2(i, j) * .0036, 0.).r * (3. - abs(float(i))) * (3. - abs(float(j))); h += s / 81. * in1; }
     #endif
     #ifdef FINE
       vec4 g = textureLod(wGrid, wAt(p), 0.); if (dot(g.zw, g.zw) > .05) for (int i = 0; i < 4; i++) { vec2 d, c; float v, k; wCell(p, vec2(i & 1, i >> 1), d, v, k, c); float L = wLong(v) * 4.; vec2 q = vec2(dot(p, d), dot(p, vec2(-d.y, d.x))) / L; q.x += .06 * sin(wTime * 1.7 + 6.28 * wHash(c)); h += textureLod(wRidge, q, 1.).b * L * wSteep(v) * k * smoothstep(.2, .6, L); }
@@ -45,8 +51,8 @@ const SURFACE_VERT = `
 
 const SURFACE = `
   varying vec3 vAt; varying vec2 vLean; varying float vCut; ${READ} ${STAND}
-  uniform sampler2D wTint, wMark, wRipple, wFoam, wWave; uniform vec2 wPx; uniform highp sampler2D wColor, wDepth; uniform mat4 wProj, wUnproj; uniform vec3 wDeepTone, wMudTone;
-  float wFoamy, wSoft, wBlur; vec3 wT, wUnder, wUp, wScatter, wFoamTone; vec2 wLean2; float wFade;
+  uniform sampler2D wTint, wMark, wRipple, wFoam, wWave, wSilt; uniform vec2 wPx; uniform highp sampler2D wColor, wDepth; uniform mat4 wProj, wUnproj; uniform vec3 wDeepTone, wMudTone;
+  float wFoamy, wSoft, wBlur, wBusy = 0.; vec3 wT, wUnder, wUp, wScatter, wFoamTone; vec2 wLean2; float wFade;
   vec3 wWorld(vec2 u, float d){ vec4 q = wUnproj * vec4(vec3(u, d) * 2. - 1., 1.); return q.xyz / q.w; }
   // Metres from the camera, along its axis.
   float wFar(float d){ return wProj[3][2] / (d * 2. - 1. + wProj[2][2]); }
@@ -96,15 +102,24 @@ const SURFACE_MAIN = `
     ws += sum * smoothstep(0., .02, wd); wRest += var; wBrim = high; wMuch *= .75 + .9 * clamp(high * 14., -.5, 1.); wMuch += .8 * wQuick * smoothstep(.035, .09, high) * smoothstep(.4, .75, wSpeed + .4 * wild); }
   #endif
   #ifdef TANK
-    vec2 wu = (wp - wPool.xy) * wPool.z; vec4 tank = texture2D(wWave, wu) * wIn(wu); ws += tank.xy; wMuch += tank.a; wRest += .02 * tank.a;
+    vec2 wu = (wp - wPool.xy) * wPool.z; vec4 tank = texture2D(wWave, wu) * wIn(wu); tank.xy /= 1. + 1.3 * length(tank.xy);
+    // A wave that a wheel makes is never as smooth as glass: small ripples ride on it and break up what it mirrors.
+    float wRough = min(length(tank.xy), .6) + .3 * min(tank.a, 1.); if (wRough > .01) { wAdd(texture2D(wRipple, wp * 8.7 + vec2(.05, -.07) * wTime), .3 * wRough, ws, wRest); wAdd(texture2D(wRipple, wp.yx * 23.1 - vec2(.09, .06) * wTime).yxzw, .42 * wRough, ws, wRest); }
+    ws += tank.xy; wMuch += tank.a; wRest += .02 * tank.a; wBusy = smoothstep(0., .3, wRough);
+    float wCloud = texture2D(wSilt, wu).r * wIn(wu);
+  #else
+    float wCloud = 0.;
   #endif
+  if (wSea > 0.) { vec2 m = texture2D(wTide, wg).rg; if (m.g > 0.) { const float e = .012; float h0 = wSwell(wp); ws += vec2(wSwell(wp + vec2(e, 0.)) - h0, wSwell(wp + vec2(0., e)) - h0) / e;
+    // The crest breaks where it gets shallow and leaves a net of foam behind it.
+    float since = fract(wPhase(wp, m.r) / 6.2831853 - .25), thin = smoothstep(.034, .004, wd) * m.g; wMuch += thin * (1.05 * smoothstep(.91, 1., since) + .62 * exp(-since * 3.8)); } }
   // How deep it is here: from the picture of the ground where there is one, else from the map.
   float wDeepHere = wd; vec2 wSuv = gl_FragCoord.xy * wPx; wSoft = 1.;
   #ifdef COPY
     vec3 wb0 = wWorld(wSuv, texture2D(wDepth, wSuv).r); wDeepHere = max(vAt.y - wb0.y, 0.); float wPixel = wAway * wPx.y * .6;
     wSoft = smoothstep(0., .0012 + wPixel * .8, wDeepHere);
   #else
-    wSoft = smoothstep(-.0005, .004, wq.y);
+    wSoft = smoothstep(-.0005, .004, wq.y + wSwell(wp));
   #endif
   // The skin of the water climbs a millimetre or two where it touches something.
   float wSkin = exp(-wDeepHere / .0011); if (wSkin > .02) { vec2 wShore = vec2(textureLod(wGrid, wg + vec2(wBox.z * .02, 0.), 0.).y - textureLod(wGrid, wg - vec2(wBox.z * .02, 0.), 0.).y, textureLod(wGrid, wg + vec2(0., wBox.w * .02), 0.).y - textureLod(wGrid, wg - vec2(0., wBox.w * .02), 0.).y); wShore /= length(wShore) + .002;
@@ -127,7 +142,7 @@ const SURFACE_MAIN = `
   wLean2 = vLean + ws; vec2 wdx = dFdx(ws), wdy = dFdy(ws); wRest += min(.18 * (dot(wdx, wdx) + dot(wdy, wdy)), .08);
   wUp = normalize(vec3(-wLean2.x, 1., -wLean2.y)); { float c = dot(wUp, wV); if (c < .03) wUp = normalize(wUp + wV * (.04 - c)); }
   // Light that goes in, and what is left of it when it comes back out.
-  float wMurk = wm.r; vec3 wSigma = mix(vec3(12.5, 6.6, 8.), vec3(12., 14.5, 25.), wMurk); vec3 wBend = refract(-wV, normalize(vec3(-wLean2.x * .7, 1., -wLean2.y * .7)), .7502);
+  float wMurk = clamp(wm.r + wCloud * 1.6, 0., 1.); vec3 wSigma = mix(vec3(12.5, 6.6, 8.), vec3(12., 14.5, 25.), wMurk) + wCloud * vec3(48., 58., 76.); vec3 wBend = refract(-wV, normalize(vec3(-wLean2.x * .7, 1., -wLean2.y * .7)), .7502);
   #ifdef COPY
     // Looking along the water, the straight line of sight ends much farther out than the bent one, so how far the
     // bent one goes comes from the map: the depth right here, corrected by the depth where it would end.
@@ -144,7 +159,7 @@ const SURFACE_MAIN = `
 
 const SURFACE_END = `
   float wNV = clamp(dot(wUp, wV), 0., 1.), wF = .02 + .98 * pow(1. - wNV, 5.) * (1. - .6 * wBlur);
-  vec3 wAll = totalDiffuse, wShine = min(reflectedLight.directSpecular, vec3(20.));
+  vec3 wAll = totalDiffuse, wShine = reflectedLight.directSpecular; wShine *= 1. / (1. + max(wShine.r, max(wShine.g, wShine.b)) / 9.); wShine *= 1. - .72 * wBusy;
   #ifdef PLAIN
     wShine = min(wShine, vec3(1.5)); wFoamTone *= .7;
   #endif
@@ -179,18 +194,21 @@ const GROUND = `
   /** rgb: the net of light on the bed, to multiply onto direct light. a: how wet the ground is. */
   vec4 underwater(vec3 p){
     vec2 dx = dFdx(p.xz) * 4.3, dy = dFdy(p.xz) * 4.3, g = wAt(p.xz); if (g.x < 0. || g.y < 0. || g.x > 1. || g.y > 1.) return vec4(1., 1., 1., 0.);
-    vec4 l = textureLod(wGrid, g, 0.); float near = smoothstep(-.24, -.07, l.y), h = l.x + wBase - p.y; if (near <= 0. || h < -.06 || h > max(l.y, 0.) + .06) return vec4(1., 1., 1., 0.);
+    vec4 l = textureLod(wGrid, g, 0.); float near = smoothstep(-.24, -.07, l.y), h = l.x + wBase - p.y; if (near <= 0. || h < -.06 || h > max(l.y, 0.) + .075) return vec4(1., 1., 1., 0.);
     vec2 u = (p.xz - wPool.xy) * wPool.z; float in1 = wIn(u), wet = 0., ring = 0.; if (in1 > 0.) { vec4 r = textureLod(wRaw, u, 0.); wet = r.a * in1; h += r.r * in1; float e = 1.5 / ${POOL_N}.; ring = (textureLod(wRaw, u + vec2(e, 0.), 0.).r + textureLod(wRaw, u - vec2(e, 0.), 0.).r + textureLod(wRaw, u + vec2(0., e), 0.).r + textureLod(wRaw, u - vec2(0., e), 0.).r - 4. * r.r) * in1; }
+    float tide = wSwell(p.xz); h += tide;
     h += .0009 * sin(wTime * 2.1 + p.x * 31. + p.z * 17.) + .0006 * sin(wTime * 3.3 - p.x * 47. + p.z * 53.);
     // Beyond the map of the water only what is about as high as the water is wet, not the foot of a bank.
     float a = near * smoothstep(-.026, -.001, h) * mix(smoothstep(.07, .03, h), 1., smoothstep(-.09, -.062, l.y)); a = max(a, wet * near * smoothstep(-.05, -.03, h));
+    // Sand that a wave has washed over stays dark until the next one.
+    if (wSea > 0.) { float reach = wSea * textureLod(wTide, g, 0.).g; a = max(a, reach * near * smoothstep(-.014, -.004, h - tide)); }
     if (h <= 0.) return vec4(1., 1., 1., a); wDrowned = near * smoothstep(0., .002, h);
     vec2 q = p.xz * 4.3, f = l.zw * wTime * 1.2; float v = length(l.zw), blur = 1.2 * exp(-h * 45.);
     float c1 = textureGrad(wCaustic, q + vec2(.031, .017) * wTime, dx * (1. + blur), dy * (1. + blur)).r, c2 = textureGrad(wCaustic, vec2(-q.y, q.x) * .83 + vec2(-.023, .029) * wTime + .4, dx * (1. + blur), dy * (1. + blur)).r;
     float c = min(c1, c2) * 1.55 + .12, much = smoothstep(.0, .025, h) * (1. - .5 * smoothstep(.1, .25, h)) * (1. - .45 * smoothstep(.2, .6, v)); c = mix(1., c, much); c = max(c - ring * 420. * min(h, .04) * 10., .25);
     return vec4(mix(vec3(1.), pow(vec3(max(c, .02)), vec3(1.04, 1., .95)), near), a); }`;
 
-export function buildWater({ renderer, scene, shared = {}, baked, time, layer, grid, falls = [], NOISE }) {
+export function buildWater({ renderer, scene, shared = {}, baked, time, layer, grid, falls = [], NOISE, tide }) {
   const group = new THREE.Group(), { w, h, cell } = grid, n = w * h, gl = renderer.getContext(), trash = [];
   group.name = 'water';
   const keep = (x) => { trash.push(x); return x; };
@@ -267,6 +285,15 @@ export function buildWater({ renderer, scene, shared = {}, baked, time, layer, g
     wPool: { value: new THREE.Vector4(-POOL / 2, -POOL / 2, 1 / POOL, 0) }, wRaw: { value: tankA.texture }, wWave: { value: slopes.texture }, wRipple: { value: ripple.texture }, wRidge: { value: ridge.texture }, wFoam: { value: lace.texture }, wCaustic: { value: net.texture },
     wColor: { value: null }, wDepth: { value: null }, wPx: { value: new THREE.Vector2(1, 1) }, wProj: { value: new THREE.Matrix4() }, wUnproj: { value: new THREE.Matrix4() }, wDeepTone: { value: new THREE.Color(0.012, 0.031, 0.024) }, wMudTone: { value: new THREE.Color(0.095, 0.076, 0.044) },
   };
+  // How far each spot is into a wave, and how much of the sea reaches it.
+  { const sea = tide?.sea ?? 0, T = new Uint16Array((sea ? n : 1) * 4); U.wSea = { value: sea }; if (sea) {
+      const far = Uint8Array.from(wet), R = Float32Array.from(D, (v, i) => (wet[i] ? clamp(v, -0.05, 0.4) : -0.05)); let line = [], deepest = -1; for (const i of list) { const x = i % w, y = (i / w) | 0; if ((x < 3 || y < 3 || x > w - 4 || y > h - 4) && D[i] > 0.04 && (deepest < 0 || D[i] > D[deepest])) deepest = i; }
+      if (deepest >= 0) { const at = L[deepest], reach = new Uint8Array(n); line.push(deepest); reach[deepest] = 1; while (line.length) { const i = line.pop(), x = i % w; for (const [j, ok] of [[i - 1, x > 0], [i + 1, x < w - 1], [i - w, i >= w], [i + w, i < n - w]]) if (ok && !reach[j] && wet[j] && Math.abs(L[j] - at) < 0.004 && D[j] > -0.03) { reach[j] = 1; line.push(j); } }
+        const M = Float32Array.from(reach), smear = (A, r) => { for (const [s, len, count] of [[1, w, h], [w, h, w]]) for (let c = 0; c < count; c++) { const o = s === 1 ? c * w : c, B = new Float32Array(len); let sum = 0; for (let k = -r; k <= r; k++) sum += A[o + clamp(k, 0, len - 1) * s]; for (let k = 0; k < len; k++) { B[k] = sum / (2 * r + 1); sum += A[o + Math.min(len - 1, k + r + 1) * s] - A[o + Math.max(0, k - r) * s]; } for (let k = 0; k < len; k++) A[o + k * s] = B[k]; } };
+        for (let k = 0; k < 3; k++) smear(R, 5); smear(M, 2); for (let i = 0; i < n; i++) { const x = i % w, y = (i / w) | 0, rim = smooth(0, 22, Math.min(x, y, w - 1 - x, h - 1 - y)); T[i * 4] = H(42 * Math.sqrt(Math.max(R[i] + 0.05, 0))); T[i * 4 + 1] = H(Math.max(M[i], reach[i]) * rim); } } }
+    const t = keep(new THREE.DataTexture(T, sea ? w : 1, sea ? h : 1, THREE.RGBAFormat, THREE.HalfFloatType)); t.minFilter = t.magFilter = THREE.LinearFilter; t.needsUpdate = true; U.wTide = { value: t }; }
+  // Silt that the wheels stir up. It drifts with the water and settles slowly.
+  const SILT = 256, cloud = (o = {}) => keep(new THREE.WebGLRenderTarget(SILT, SILT, { type: THREE.HalfFloatType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, ...o })); let siltA = cloud(), siltB = cloud(); U.wSilt = { value: siltA.texture }; const stir = Array.from({ length: 4 }, () => new THREE.Vector4());
   const push = Array.from({ length: PUSH }, () => new THREE.Vector4()), from = Array.from({ length: PUSH }, () => new THREE.Vector4());
   const swing = pass(`varying vec2 uv0; uniform sampler2D src; uniform vec2 shift; uniform vec4 push[${PUSH}], from[${PUSH}]; ${READ}
     void main(){ const float e = 1. / ${POOL_N}., dx = ${(POOL / POOL_N).toFixed(7)}, dt = ${STEP.toFixed(7)}; vec2 p = wPool.xy + uv0 * ${POOL.toFixed(1)}, g = wAt(p), s = uv0 + shift; vec4 m = textureLod(wGrid, g, 0.); float d = m.y, sea = step(0., g.x) * step(0., g.y) * step(g.x, 1.) * step(g.y, 1.) * step(-.4, d);
@@ -275,11 +302,14 @@ export function buildWater({ renderer, scene, shared = {}, baked, time, layer, g
       vec2 r = min(uv0, 1. - uv0); float rim = 1. - smoothstep(0., .08, min(r.x, r.y)), shoal = 1. - smoothstep(0., .008, d);
       float v = c.g + (min(9.81 * max(d, 0.), .1) * lap.x + 3e-5 * lap.y) * dt; v *= exp(-dt * (.55 + 26. * shoal + 18. * rim)); float h = (c.r + v * dt) * exp(-dt * (.2 + 22. * shoal)), foam = c.b * exp(-dt * .9);
       for (int i = 0; i < ${PUSH}; i++) { if (push[i].w == 0.) continue; vec2 q = p - push[i].xy, o = p - from[i].xy; float R = push[i].z * push[i].z, k = exp(-dot(q, q) / R); h += push[i].w * (k - from[i].z * exp(-dot(o, o) / R)); foam += from[i].w * exp(-dot(q, q) / R * .8) * step(0., d); }
-      if (sea < .5) { h = v = 0.; } h = clamp(h, -.02, .02); foam = min(foam, 1.2) * step(-.03, d); wet = max(wet * exp(-dt / 9.), smoothstep(-.001, .001, d + h) * step(-.05, d)); gl_FragColor = vec4(h, clamp(v, -3., 3.), foam, wet); }`, { src: { value: null }, shift: { value: new THREE.Vector2() }, push: { value: push }, from: { value: from }, wGrid: U.wGrid, wRaw: { value: null }, wBox: U.wBox, wPool: { value: new THREE.Vector4() }, wBase: U.wBase, wTime: time });
+      if (sea < .5) { h = v = 0.; } h = clamp(h, -.02, .02); foam = min(foam, 1.2) * step(-.03, d); wet = max(wet * exp(-dt / 9.), smoothstep(-.001, .001, d + h) * step(-.05, d)); gl_FragColor = vec4(h, clamp(v, -3., 3.), foam, wet); }`, { src: { value: null }, shift: { value: new THREE.Vector2() }, push: { value: push }, from: { value: from }, wGrid: U.wGrid, wRaw: { value: null }, wBox: U.wBox, wPool: { value: new THREE.Vector4() }, wBase: U.wBase, wTime: time, wTide: U.wTide, wSea: U.wSea });
+  const drift = pass(`varying vec2 uv0; uniform sampler2D src; uniform vec2 shift; uniform vec4 stir[4]; uniform float dt; ${READ} float at(vec2 u){ return u.x < 0. || u.y < 0. || u.x > 1. || u.y > 1. ? 0. : textureLod(src, u, 0.).r; }
+    void main(){ const float e = .7 / ${SILT}.; vec2 p = wPool.xy + uv0 * ${POOL.toFixed(1)}; vec4 m = textureLod(wGrid, wAt(p), 0.); vec2 a = uv0 + shift - m.zw * dt / ${POOL.toFixed(1)}; float s = at(a), n = (at(a + vec2(e, e)) + at(a + vec2(-e, e)) + at(a + vec2(e, -e)) + at(a - e)) * .25; s = mix(s, n, min(dt * 5., .5)) * exp(-dt / 9.);
+      for (int i = 0; i < 4; i++) { vec2 q = p - stir[i].xy; s += stir[i].w * exp(-dot(q, q) / (stir[i].z * stir[i].z)); } gl_FragColor = vec4(min(s, 1.) * step(-.01, m.y), 0., 0., 1.); }`, { src: { value: null }, shift: { value: new THREE.Vector2() }, stir: { value: stir }, dt: { value: 0 }, wGrid: U.wGrid, wBox: U.wBox, wPool: { value: new THREE.Vector4() }, wBase: U.wBase, wTime: time, wTide: U.wTide, wSea: U.wSea });
   const slope = pass(`varying vec2 uv0; uniform sampler2D src; vec4 at(float x, float y){ return textureLod(src, uv0 + vec2(x, y) / ${POOL_N}., 0.); }
     void main(){ vec4 a = at(-1., -1.), b = at(0., -1.), c = at(1., -1.), d = at(-1., 0.), e = at(1., 0.), f = at(-1., 1.), g = at(0., 1.), h = at(1., 1.), o = at(0., 0.); const float k = ${(1 / (8 * POOL / POOL_N)).toFixed(5)};
       gl_FragColor = vec4((c.r + 2. * e.r + h.r - a.r - 2. * d.r - f.r) * k, (f.r + 2. * g.r + h.r - a.r - 2. * b.r - c.r) * k, o.r, o.b); }`, { src: { value: null } });
-  { const c = new THREE.Color(), a = renderer.getClearAlpha(), t = renderer.getRenderTarget(); renderer.getClearColor(c); renderer.setClearColor(0, 0); for (const q of [tankA, tankB, slopes]) { renderer.setRenderTarget(q); renderer.clear(); } renderer.setRenderTarget(t); renderer.setClearColor(c, a); }
+  { const c = new THREE.Color(), a = renderer.getClearAlpha(), t = renderer.getRenderTarget(); renderer.getClearColor(c); renderer.setClearColor(0, 0); for (const q of [tankA, tankB, slopes, siltA, siltB]) { renderer.setRenderTarget(q); renderer.clear(); } renderer.setRenderTarget(t); renderer.setClearColor(c, a); }
 
   // ---- The surface -------------------------------------------------------------------------------------------
   const DEFINES = { high: { FINE: 1, TANK: 1, COPY: 1 }, medium: { TANK: 1 }, low: { PLAIN: 1 } };
@@ -390,7 +420,7 @@ export function buildWater({ renderer, scene, shared = {}, baked, time, layer, g
 
   // ---- Every frame ------------------------------------------------------------------------------------------------
   const cellAt = (x, z) => { const a = Math.round((x - grid.x) / cell), b = Math.round((z - grid.z) / cell); return a < 0 || b < 0 || a >= w || b >= h ? -1 : b * w + a; };
-  const DX = POOL / POOL_N, hubs = Array.from({ length: 4 }, () => ({ was: new THREE.Vector3(), now: new THREE.Vector3(), deep: 0, had: 0, amp: 0 })), pool = swing.uniforms.wPool.value; let ox = null, oz = null, beat = 0, turn = 0, still = 0;
+  const DX = POOL / POOL_N, hubs = Array.from({ length: 4 }, () => ({ was: new THREE.Vector3(), now: new THREE.Vector3(), deep: 0, had: 0, amp: 0 })), pool = swing.uniforms.wPool.value, rings = []; let ox = null, oz = null, beat = 0, turn = 0, still = 0;
   const wadeIn = (p) => { const k = cellAt(p.x, p.z); return k < 0 || !wet[k] || D[k] < 0.001 ? 0 : clamp((L[k] - (p.y - radius)) / 0.03) * smooth(0, 0.01, D[k]); };
   let radius = 0.032;
   function update(sim, wheels, dt, running, tyre = 0.032) {
@@ -401,22 +431,30 @@ export function buildWater({ renderer, scene, shared = {}, baked, time, layer, g
     if (!any && still > 3) { U.wPool.value.w = 0; ox = gx; oz = gz; hubs.forEach((q) => (q.had = 0)); return; } still = any ? 0 : still + dt;
     if (!running) return;
     const near = lips.filter((f) => Math.abs(f.a[0] - X) < POOL && Math.abs(f.a[1] - Z) < POOL && f.bottom > -9);
+    const steps = Math.floor((beat = Math.min(beat + dt, STEP * 5)) / STEP); if (!steps) return;
     hubs.forEach((q, i) => { q.was.copy(q.now); const o = wheels?.[i]; if (!o) { q.deep = 0; return; } o.getWorldPosition(q.now); q.deep = wadeIn(q.now); if (!q.had || q.was.distanceTo(q.now) > 0.3) q.was.copy(q.now), q.amp = 0; q.had = 1; });
-    beat = Math.min(beat + dt, STEP * 5); const steps = Math.floor(beat / STEP), v = Math.hypot(sim?.vel?.[0] ?? 0, sim?.vel?.[2] ?? 0);
+    const v = Math.hypot(sim?.vel?.[0] ?? 0, sim?.vel?.[2] ?? 0);
+    const slideX = (gx - ox) / POOL_N, slideZ = (gz - oz) / POOL_N;
     for (let k = 0; k < steps; k++) {
       beat -= STEP; const a = k / steps, b = (k + 1) / steps, first = k === 0; swing.uniforms.shift.value.set(first ? (gx - ox) / POOL_N : 0, first ? (gz - oz) / POOL_N : 0); if (first) { ox = gx; oz = gz; pool.set(ox * DX, oz * DX, 1 / POOL, 1); }
       for (let i = 0; i < PUSH; i++) push[i].w = 0;
       hubs.forEach((q, i) => { const dx = q.now.x - q.was.x, dz = q.now.z - q.was.z, amp = 0.017 * q.deep * smooth(0, 0.25, v), old = q.amp; q.amp += (amp - q.amp) * 0.12; if (q.amp < 1e-5 && old < 1e-5) return; push[i].set(q.was.x + dx * b, q.was.z + dz * b, 0.017, q.amp); from[i].set(q.was.x + dx * a, q.was.z + dz * a, q.amp > 1e-6 ? old / q.amp : 0, q.deep * smooth(0.15, 0.9, v) * STEP * 5); });
       if (near.length) for (let i = 4; i < 10; i++) { const f = near[turn++ % near.length], u = Math.random(), r = 0.008 + 0.012 * Math.random(), x = f.a[0] + f.dx * f.long * u + f.ox * (f.v0 * f.T + (Math.random() - 0.5) * 0.05), z = f.a[1] + f.dz * f.long * u + f.oz * (f.v0 * f.T + (Math.random() - 0.5) * 0.05); push[i].set(x, z, r, (Math.random() - 0.55) * 0.004 * Math.min(1.3, f.amount)); from[i].set(x, z, 0, 0); }
+      // Drops that fell in. Each is a short knock.
+      for (let i = 10; i < PUSH && rings.length; i++) { const r = rings.pop(); push[i].set(r[0], r[1], r[2], r[3]); from[i].set(r[0], r[1], 0, r[4]); }
       swing.uniforms.src.value = tankA.texture; draw(swing, tankB); [tankA, tankB] = [tankB, tankA];
     }
     if (steps) { slope.uniforms.src.value = tankA.texture; draw(slope, slopes); U.wRaw.value = tankA.texture; U.wPool.value.copy(pool); }
+    const slipping = Math.abs((sim?.wheel ?? 0) * radius) - v; hubs.forEach((q, i) => { const k = cellAt(q.now.x, q.now.z), soft = k < 0 || !q.deep ? 0 : 0.35 + 0.65 * murk[k]; stir[i].set(q.now.x, q.now.z, 0.024, Math.min(0.6, soft * smooth(0, 0.3, q.deep) * (0.9 * v * smooth(0.02, 0.2, v) + 2.4 * Math.max(0, slipping)) * dt * 14)); });
+    drift.uniforms.wPool.value.copy(pool); drift.uniforms.shift.value.set(slideX, slideZ); drift.uniforms.dt.value = steps * STEP; drift.uniforms.src.value = siltA.texture; draw(drift, siltB); [siltA, siltB] = [siltB, siltA]; U.wSilt.value = siltA.texture;
   }
+  /** A knock on the water: metres wide, metres high, and how much foam it makes. */
+  function ring(x, z, wide, high, foam = 0) { if (rings.length < 40) rings.push([x, z, wide, high, foam]); }
   function setLevel(l) {
     level = l; copyWorks = l !== 'high' || !!renderer.properties?.get && !!gl.blitFramebuffer; for (const m of [water, sheet, spray, mist]) { m.defines = { STANDARD: '', BAKED: 1, ...DEFINES[l] }; if (!copyWorks) { delete m.defines.COPY; if (m === water) m.defines.MIRROR = 1; } m.needsUpdate = true; }
     for (const s of sheets) s.geometry.setDrawRange(0, l === 'high' ? Infinity : s.geometry.index.count / 3 * (l === 'medium' ? 2 : 1)); for (const d of drops) d.geometry.instanceCount = Math.round(d.userData.many * (l === 'high' ? 1 : l === 'medium' ? 0.5 : 0.25)); for (const c of clouds) c.visible = l !== 'low'; if (l === 'low') U.wPool.value.w = 0;
   }
   setLevel('high');
-  const { wGrid, wRaw, wBox, wPool, wBase, wTime, wCaustic } = U;
-  return { group, update, setLevel, ground: { uniforms: { wGrid, wRaw, wBox, wPool, wBase, wTime, wCaustic }, glsl: GROUND }, uniforms: U, dispose() { group.removeFromParent(); for (const x of trash) x.dispose(); if (copy) { copy.depthTexture.dispose(); copy.dispose(); } } };
+  const { wGrid, wRaw, wBox, wPool, wBase, wTime, wCaustic, wTide, wSea } = U;
+  return { group, update, setLevel, ring, ground: { uniforms: { wGrid, wRaw, wBox, wPool, wBase, wTime, wCaustic, wTide, wSea }, glsl: GROUND }, uniforms: U, dispose() { group.removeFromParent(); for (const x of trash) x.dispose(); if (copy) { copy.depthTexture.dispose(); copy.dispose(); } } };
 }

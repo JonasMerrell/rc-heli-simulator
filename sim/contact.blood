@@ -1,0 +1,268 @@
+namespace heli
+
+// Vehicles against each other. The page hands over where the others are (`foe` in state.blood), and between two
+// frames they move on by their own speed. Every player drives only their own vehicle, so a push has to be shared:
+// ours gives way as softly as if the other weighed the same, and the other does so in its own simulation.
+//
+// The other one is a box around body and tyres. Ours is the box of its body, plus its wheels, whose tread turns: that
+// is what climbs onto the other and drives over it.
+//
+// Stiffness and damping are estimates, per kg of our own weight: about half of what a wall would do.
+const FOE_WIDTH: u64 = 17
+const FOE_MOST: u64 = 7
+const BUMP_K: f64 = 4000.0
+const BUMP_C: f64 = 75.0
+const TREAD_K: f64 = 2200.0
+const TREAD_C: f64 = 40.0
+/// Printed and painted shells on each other, and rubber on them: a tread that reaches the top edge hooks over it and climbs,
+/// against a taller flat side it slides.
+const SHELL_GRIP: f64 = 0.15
+const TREAD_GRIP: f64 = 0.9
+/// A tread that turns this fast (m/s) has lost half of its hook: flat out a truck knocks the other away, slowly it climbs.
+const HOOK_SPEED: f64 = 1.2
+/// Deeper than this the push grows no more, and it stops once they part at EASE m/s. Deeper than INSIDE nobody drove there: one was
+/// put down on the other, or news of it came late. Then only a little more than friction (m/s²) slides it out, sideways if it can.
+const BUMP_DEEP: f64 = 0.015
+const EASE: f64 = 0.3
+const INSIDE: f64 = 0.03
+const NUDGE: f64 = 14.0
+/// Faster than anything here drives (m/s): it was put somewhere else.
+const TELEPORT: f64 = 15.0
+
+@derive(Copy)
+struct Box { c: Vec3, x: Vec3, y: Vec3, z: Vec3, h: Vec3 }
+
+@inline
+priv fn Box.axis(b: Box, i: u64) -> Vec3 { if i == 0 { b.x } else if i == 1 { b.y } else { b.z } }
+@inline
+priv fn Box.half(b: Box, i: u64) -> f64 { if i == 0 { b.h.x } else if i == 1 { b.h.y } else { b.h.z } }
+/// How far it reaches from its middle along `n`.
+priv fn Box.reach(b: Box, n: Vec3) -> f64 {
+    std.f64.abs(n.dot(b.x)) * b.h.x + std.f64.abs(n.dot(b.y)) * b.h.y + std.f64.abs(n.dot(b.z)) * b.h.z
+}
+priv fn Box.local(b: Box, p: Vec3) -> Vec3 {
+    let d = p.sub(b.c)
+    Vec3.new(d.dot(b.x), d.dot(b.y), d.dot(b.z))
+}
+priv fn Box.world(b: Box, q: Vec3) -> Vec3 { b.c.add(b.x.scale(q.x)).add(b.y.scale(q.y)).add(b.z.scale(q.z)) }
+/// Corner, middle of an edge or middle of a face: 0 to 26, 13 being the middle of the box.
+priv fn Box.spot(b: Box, i: u64) -> Vec3 {
+    b.world(Vec3.new(((i % 3).to_f64() - 1.0) * b.h.x, ((i / 3 % 3).to_f64() - 1.0) * b.h.y, ((i / 9).to_f64() - 1.0) * b.h.z))
+}
+/// 0 outside, 1 well inside, and in between within 3 mm of its surface, so that no point starts or stops pushing at once.
+priv fn Box.holds(b: Box, p: Vec3) -> f64 {
+    let q = b.local(p)
+    let in_x = b.h.x - std.f64.abs(q.x)
+    let in_y = b.h.y - std.f64.abs(q.y)
+    let in_z = b.h.z - std.f64.abs(q.z)
+    std.f64.clamp(std.f64.min(in_x, std.f64.min(in_y, in_z)) / 0.003, 0.0, 1.0)
+}
+
+/// The shortest way out of the other box, and how far that is; `edge` is 9 or more for edge against edge.
+@derive(Copy)
+struct Out { n: Vec3, depth: f64, edge: u64 }
+
+/// Shape of our body and the other's box: do they overlap, and which way is out?
+priv fn way_out(us: Box, foe: Box) -> Out {
+    let d = us.c.sub(foe.c)
+    let best = Out { n: Vec3.Y, depth: 0.0, edge: 0 }
+    let least: f64 = 1000.0
+    for i in 0..15u64 {
+        let n = if i < 3 { foe.axis(i) } else if i < 6 { us.axis(i - 3) } else { us.axis((i - 6) / 3).cross(foe.axis((i - 6) % 3)) }
+        if i >= 6 {
+            // Edges that run the same way say nothing new.
+            if n.dot(n) < 0.01 { continue }
+            n = n.unit()
+        }
+        let far = d.dot(n)
+        let depth = us.reach(n) + foe.reach(n) - std.f64.abs(far)
+        if depth <= 0.0 { return Out { n, depth: 0.0, edge: i } }
+        let score = if i < 6 { depth } else { 1.05 * depth + 0.0002 }
+        // Put down inside each other: sideways out, not up onto the roof or down into the ground.
+        if std.f64.abs(n.y) > 0.7 && depth > 0.02 { score *= 4.0 }
+        if score < least {
+            least = score
+            best = Out { n: if far < 0.0 { n.scale(-1.0) } else { n }, depth, edge: i }
+        }
+    }
+    best
+}
+
+/// Where the two edges that touch come closest.
+priv fn crossing(us: Box, foe: Box, o: Out) -> Vec3 {
+    let i = if o.edge >= 6 { (o.edge - 6) / 3 } else { 9u64 }
+    let j = if o.edge >= 6 { (o.edge - 6) % 3 } else { 9u64 }
+    let a = us.c
+    let b = foe.c
+    for k in 0..3u64 {
+        if k != i { a = a.sub(us.axis(k).scale(us.half(k) * lean(us.axis(k).dot(o.n)))) }
+        if k != j { b = b.add(foe.axis(k).scale(foe.half(k) * lean(foe.axis(k).dot(o.n)))) }
+    }
+    if o.edge < 6 { return a.add(b).scale(0.5) }
+    let u = us.axis(i)
+    let v = foe.axis(j)
+    let w = a.sub(b)
+    let c = u.dot(v)
+    let below = std.f64.max(1.0 - c * c, 0.01)
+    let s = clip((c * v.dot(w) - u.dot(w)) / below, us.half(i))
+    let t = clip((v.dot(w) - c * u.dot(w)) / below, foe.half(j))
+    a.add(u.scale(s)).add(b).add(v.scale(t)).scale(0.5)
+}
+@inline
+priv fn lean(x: f64) -> f64 { if x > 0.02 { 1.0 } else if x < -0.02 { -1.0 } else { 0.0 } }
+
+/// How deep a spot of ours (0 to 26) or of the other's (27 to 53) is along `n`, if it is inside.
+priv fn spot_weight(us: Box, foe: Box, i: u64, n: Vec3, foe_top: f64, our_low: f64) -> f64 {
+    let p = if i < 27 { us.spot(i) } else { foe.spot(i - 27) }
+    let inside = if i < 27 { foe.holds(p) } else { us.holds(p) }
+    if inside <= 0.0 { return 0.0 }
+    inside * std.f64.max(if i < 27 { foe_top - p.dot(n) } else { p.dot(n) - our_low }, 0.0)
+}
+
+/// The way out, but a side that leans a little counts as upright: bumpers are round, and a lean must not lift the nose.
+priv fn upright_side(n: Vec3) -> Vec3 { Vec3.new(n.x, n.y * std.f64.clamp((std.f64.abs(n.y) - 0.15) / 0.2, 0.0, 1.0), n.z).unit() }
+
+/// A push out along `n`, soft and damped, with friction that holds back `v`, the speed against the other.
+priv fn shove(depth: f64, n: Vec3, v: Vec3, k: f64, c: f64, grip: f64) -> Vec3 {
+    let vn = v.dot(n)
+    if depth > BUMP_DEEP && vn > EASE { return Vec3.ZERO }
+    let press = std.f64.max(k * std.f64.min(depth, BUMP_DEEP) - c * clip(vn, 3.0), 0.0)
+    let slide = v.sub(n.scale(vn))
+    let speed = slide.length()
+    n.scale(press).sub(slide.scale(std.f64.min(grip * press, c * speed) / std.f64.max(speed, 0.0001)))
+}
+
+/// What the others do to ours: force and moment about its balance point, and torque that turns its right and left wheels.
+@derive(Copy)
+pub struct Meet { pub load: Load, pub right: f64, pub left: f64 }
+
+/// Moves the others on and pushes ours out of them.
+pub fn Sim.meet(mut s: Sim, world_spin: Vec3, dt: f64) -> Meet {
+    let all = Meet { load: Load { force: Vec3.ZERO, moment: Vec3.ZERO }, right: 0.0, left: 0.0 }
+    let count = std.num.min(std.f64.clamp(s.foe_n, 0.0, 7.0).to_u64(), FOE_MOST)
+    for i in 0..count {
+        let k = i * FOE_WIDTH
+        let turned = Rot { x: s.foe[k + 3], y: s.foe[k + 4], z: s.foe[k + 5], w: s.foe[k + 6] }
+        let size = turned.x * turned.x + turned.y * turned.y + turned.z * turned.z + turned.w * turned.w
+        if !(size > 0.25 && size < 4.0) { continue }
+        let fit = 1.0 / std.f64.sqrt(size)
+        turned = Rot { x: turned.x * fit, y: turned.y * fit, z: turned.z * fit, w: turned.w * fit }
+        let spin = Vec3.new(clip(s.foe[k + 10], 40.0), clip(s.foe[k + 11], 40.0), clip(s.foe[k + 12], 40.0))
+        let vel = Vec3.new(s.foe[k + 7], s.foe[k + 8], s.foe[k + 9])
+        let at = Vec3.new(s.foe[k], s.foe[k + 1], s.foe[k + 2]).add(vel.scale(dt))
+        turned = turned.spin(spin, dt)
+        s.foe[k] = at.x
+        s.foe[k + 1] = at.y
+        s.foe[k + 2] = at.z
+        s.foe[k + 3] = turned.x
+        s.foe[k + 4] = turned.y
+        s.foe[k + 5] = turned.z
+        s.foe[k + 6] = turned.w
+        let half = Vec3.new(s.foe[k + 13], s.foe[k + 14], s.foe[k + 15])
+        if !(half.x > 0.0 && half.y > 0.0 && half.z > 0.0 && half.length() < 2.0) || !(vel.length() < TELEPORT) { continue }
+        let y = turned.turn(Vec3.Y)
+        let foe = Box { c: at.add(y.scale(s.foe[k + 16])), x: turned.turn(Vec3.new(1.0, 0.0, 0.0)), y, z: turned.turn(Vec3.Z), h: half }
+        let ours = Vec3.new(s.v_box[0], s.v_box[1], s.v_box[2])
+        let near = ours.length() + std.f64.abs(s.v_box[3]) + half.length()
+        let apart = s.pos.sub(foe.c)
+        if ours.x <= 0.0 || apart.dot(apart) > near * near { continue }
+        all = s.bump_into(foe, at, vel, turned.turn(spin), world_spin, all)
+    }
+    all
+}
+
+/// One other vehicle, close by.
+priv fn Sim.bump_into(mut s: Sim, foe: Box, foe_at: Vec3, foe_vel: Vec3, foe_spin: Vec3, world_spin: Vec3, before: Meet) -> Meet {
+    let all = before
+    let side = s.quat.turn(Vec3.new(1.0, 0.0, 0.0))
+    let up = s.quat.turn(Vec3.Y)
+    let back = s.quat.turn(Vec3.Z)
+    // Our body without the wheels: as wide, as long and as low as its parts that scrape.
+    let wide: f64 = 0.0
+    let long: f64 = 0.0
+    let low: f64 = 1.0
+    for i in 0..std.num.min(s.v_scrape_n.to_u64(), 48u64) {
+        if s.v_scrape[4 * i + 3] > 0.5 { continue }
+        wide = std.f64.max(wide, std.f64.abs(s.v_scrape[4 * i]) * 0.001)
+        long = std.f64.max(long, std.f64.abs(s.v_scrape[4 * i + 2]) * 0.001)
+        low = std.f64.min(low, s.v_scrape[4 * i + 1] * 0.001 - s.v_cg)
+    }
+    let top = s.v_box[3] + s.v_box[1]
+    low = std.f64.clamp(low, s.v_box[3] - s.v_box[1], top - 0.01)
+    if wide <= 0.0 { wide = s.v_box[0] }
+    if long <= 0.0 { long = s.v_box[2] }
+    let h = Vec3.new(std.f64.min(wide, s.v_box[0]), 0.5 * (top - low), std.f64.min(long, s.v_box[2]))
+    let us = Box { c: s.pos.add(up.scale(0.5 * (top + low))), x: side, y: up, z: back, h }
+    let hit: f64 = 0.0
+
+    let o = way_out(us, foe)
+    let out = upright_side(o.n)
+    if o.depth > INSIDE {
+        // Below the balance point, against the friction under the wheels, so that it slides away and does not fall over.
+        let parting = s.vel.sub(foe_vel).dot(o.n)
+        all.load = all.load.push(up.scale(-0.5 * s.v_cg), o.n.scale(s.v_mass * NUDGE * std.f64.clamp(1.0 - parting / EASE, 0.0, 1.0)))
+        return all
+    }
+    if o.depth > 0.0 {
+        // Every spot of one box that is inside the other carries its share, the deeper the more. Where hardly any is, two edges
+        // cross, and the place where they do carries the rest.
+        let foe_top = foe.c.dot(o.n) + foe.reach(o.n)
+        let our_low = us.c.dot(o.n) - us.reach(o.n)
+        let total: f64 = 0.0
+        for i in 0..54u64 { total += spot_weight(us, foe, i, o.n, foe_top, our_low) }
+        let rest = std.f64.max(0.1 * o.depth - total, 0.0)
+        for i in 0..55u64 {
+            let weight = if i == 54 { rest } else { spot_weight(us, foe, i, o.n, foe_top, our_low) }
+            if weight <= 0.0 { continue }
+            let p = if i == 54 { crossing(us, foe, o) } else if i < 27 { us.spot(i) } else { foe.spot(i - 27) }
+            let share = weight / (total + rest)
+            // The boxes go up to the roof, but what meets first are bumpers and sills, no higher than the balance point.
+            let r = p.sub(s.pos)
+            r = r.sub(up.scale(std.f64.max(r.dot(up), 0.0) * (1.0 - std.f64.abs(o.n.dot(up)))))
+            let v = s.vel.add(world_spin.cross(r)).sub(foe_vel).sub(foe_spin.cross(s.pos.add(r).sub(foe_at)))
+            let f = shove(o.depth, out, v, s.v_mass * BUMP_K * share, s.v_mass * BUMP_C * share, SHELL_GRIP)
+            // They slide up and down past each other more easily: holding on there would throw the nose up at every hit.
+            let push = out.scale(f.dot(out))
+            let held = f.sub(push)
+            all.load = all.load.push(r, push.add(held.sub(Vec3.Y.scale(0.7 * held.y * (1.0 - std.f64.abs(out.y))))))
+            hit = std.f64.max(hit, -v.dot(out))
+        }
+    }
+
+    // The wheels, or the ends and the middle of the tracks: discs as wide as the tyre, with a tread that turns.
+    let tracked = s.v_kind > 0.5
+    let half = std.f64.max(s.v_box[0] - s.v_track, 0.0)
+    for i in 0..(if tracked { 6u64 } else { 4u64 }) {
+        let right = i % 2 == 0
+        let along = if i < 2 { -s.v_base } else if i < 4 { s.v_base } else { 0.0 }
+        let hub = side.scale(if right { s.v_track } else { -s.v_track }).add(up.scale(s.v_axle_y)).add(back.scale(along))
+        let above = (foe.c.y + foe.reach(Vec3.Y) - s.pos.y - hub.y) / s.v_tyre
+        let hook = std.f64.clamp(2.0 * (1.5 - above), 0.0, 1.0)
+        let q = foe.local(s.pos.add(hub))
+        let close = Vec3.new(clip(q.x, foe.h.x), clip(q.y, foe.h.y), clip(q.z, foe.h.z))
+        let gap = q.sub(close)
+        let far = gap.length()
+        // A hub that is inside is left to the body; close to that the wheel lets go little by little.
+        if far < 0.00001 { continue }
+        let left = std.f64.min(far / 0.01, 1.0)
+        let n = foe.x.scale(gap.x / far).add(foe.y.scale(gap.y / far)).add(foe.z.scale(gap.z / far))
+        if hook <= 0.0 { n = upright_side(n) }
+        let lies = n.dot(side)
+        let flat = std.f64.sqrt(std.f64.max(1.0 - lies * lies, 0.0))
+        let depth = s.v_tyre * flat + half * std.f64.abs(lies) - far
+        if depth <= 0.0 { continue }
+        let r = hub.sub(n.scale(far))
+        let tread = side.cross(n.scale(s.v_tyre)).scale(if !tracked { s.wheel } else if right { s.wheel_r } else { s.wheel_l })
+        let body = s.vel.add(world_spin.cross(r)).sub(foe_vel).sub(foe_spin.cross(s.pos.add(r).sub(foe_at)))
+        let rub = body.add(tread)
+        let fast = sq(tread.length() / HOOK_SPEED)
+        let grip = TREAD_GRIP * hook / (1.0 + fast * fast * fast)
+        let f = shove(depth, n, rub, s.v_mass * TREAD_K * left, s.v_mass * TREAD_C * left, grip)
+        all.load = all.load.push(r, f)
+        let turn = f.dot(side.cross(n.scale(s.v_tyre)))
+        if right { all.right += turn } else { all.left += turn }
+        hit = std.f64.max(hit, -body.dot(n))
+    }
+    s.bump = std.f64.max(s.bump, std.f64.min(hit, TELEPORT))
+    all
+}

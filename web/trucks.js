@@ -1,11 +1,13 @@
 // Builds the trucks of Rock Crawler: buildTruck(vehicle, build, dirt). Bodies are in trucks-bodies.js and
-// trucks-buggy.js and trucks-truggy.js, the running gear and tools in trucks-kit.js, the extras in trucks-extras.js.
+// trucks-buggy.js and trucks-truggy.js, the running gear and tools in trucks-kit.js, the extras in trucks-extras.js. The tank
+// goes its own way, in trucks-tank.js.
 import * as THREE from 'three';
 import { soil } from './life.js';
 import { Part, plain, makeKit, finishMaterials, runningGear, chassis } from './trucks-kit.js';
 import { pickup, scout, racer, crew, van } from './trucks-bodies.js';
 import { buggy } from './trucks-buggy.js';
 import { truggy } from './trucks-truggy.js';
+import { buildTank } from './trucks-tank.js';
 import { extras } from './trucks-extras.js';
 
 // Millimetres, the same as in vehicles.js: half wheelbase, half track, tyre radius and width, height of the balance
@@ -23,6 +25,7 @@ const TRUCKS = {
 const SIZE = { small: [-3, 0], standard: [0, 0], large: [3, 2], huge: [6, 5] }, WIDTH = { narrow: 0.8, standard: 1, wide: 1.25 };
 
 export function buildTruck(vehicle, build = {}, dirt = null) {
+  if (vehicle === 'tank') return buildTank(build, dirt);
   const v = TRUCKS[vehicle] ?? TRUCKS.pickup, given = Object.fromEntries(Object.entries(build ?? {}).filter(([, x]) => x !== undefined && x !== null));
   const b = { paint: '#7f9b79', roof: '#ece6d8', trim: '#17181a', rims: 'heat', tyres: 'mud', finish: 'satin', weights: 'none', size: 'standard', width: 'standard', lift: 'none', ...v.looks, ...given };
   const [grow, own] = SIZE[b.size] ?? SIZE.standard, lift = (b.lift === '5' || b.lift === '5mm' ? 5 : 0) + own, R = v.tyre + grow, W = v.width * (WIDTH[b.width] ?? 1), track = v.track + (W - v.width) / 2;

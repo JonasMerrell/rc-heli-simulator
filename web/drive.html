@@ -17,16 +17,17 @@
   <div id="brief"><p id="hint" role="status"></p></div>
   <dl id="data"></dl>
   <canvas id="sticks" width="440" height="210" aria-hidden="true"></canvas>
-  <label id="speed"><span>Speed</span><input type="range" min="20" max="200" step="5" aria-label="Truck speed"><output></output></label>
-  <div id="buttons"><button class="full" aria-label="Full screen" title="Full screen" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path/></svg></button><button id="b-gear">Low gear</button><button id="b-lamps" aria-pressed="false">Lights</button><button id="b-view">View</button><button id="b-lift">Pick up</button><button id="b-reset">Restart</button><button id="b-menu">Menu</button></div>
+  <label id="speed"><span>Speed</span><i class="bound"></i><input type="range" min="20" max="200" step="5" aria-label="Truck speed"><output></output></label>
+  <div id="buttons"><button class="full" aria-label="Full screen" title="Full screen" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path/></svg></button><button id="b-gear"><i class="bound"></i><span>Low gear</span></button><button id="b-lamps" aria-pressed="false"><i class="bound"></i><span>Lights</span></button><button id="b-view"><i class="bound"></i><span>View</span></button><button id="b-lift"><i class="bound"></i><span>Pick up</span></button><button id="b-reset"><i class="bound"></i><span>Restart</span></button><button id="b-menu"><i class="bound"></i><span>Menu</span></button></div>
 </div>
 <div class="gimbal" id="g-left" hidden><i></i></div>
 <div class="gimbal" id="g-right" hidden><i></i></div>
 <main id="menu">
   <header><h1>Rock Crawler</h1><div id="status"><p id="radio"></p><button class="full" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path/></svg><span>Full screen</span></button></div><p id="full-help" role="status" hidden></p></header>
-  <nav role="tablist"><button data-tab="drive" aria-selected="true">Drive</button><button data-tab="garage" aria-selected="false">Garage</button><button data-tab="setup" aria-selected="false">Setup</button><button data-tab="radio-tab" aria-selected="false">Radio</button><button data-tab="help" aria-selected="false">Controls</button></nav>
+  <nav role="tablist"><button data-tab="drive" aria-selected="true">Drive</button><button data-tab="garage" aria-selected="false">Garage</button><button data-tab="players" aria-selected="false">Players<sup></sup></button><button data-tab="setup" aria-selected="false">Setup</button><button data-tab="radio-tab" aria-selected="false">Radio</button><button data-tab="help" aria-selected="false">Controls</button></nav>
   <section id="drive"></section>
   <section id="garage" hidden></section>
+  <section id="players" hidden></section>
   <section id="setup" hidden></section>
   <section id="radio-tab" hidden></section>
   <section id="help" hidden></section>

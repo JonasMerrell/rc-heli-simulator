@@ -6,8 +6,10 @@ const saved = () => { try { return JSON.parse(localStorage.getItem(STORE) ?? loc
 export function createInput() {
   const keys = new Set(), pad = { coll: -1, yaw: 0, pitch: 0, roll: 0 }, touch = { coll: -1, yaw: 0, pitch: 0, roll: 0 };
   let maps = saved(), source = 'keyboard', holdSwitch = null, gearSwitch = null, gearWas = null, lampSwitch = null, lampWas = null, last = null, learned = null;
-  const pads = () => [...(navigator.getGamepads?.() ?? [])].filter((p) => p && p.connected && p.axes.length >= 2);
-  const active = () => pads().find((p) => maps[p.id]) ?? pads()[0] ?? null;
+  const pads = () => [...(navigator.getGamepads?.() ?? [])].filter((p) => p && p.connected && (p.axes.length >= 2 || (own && p.buttons.length)));
+  // Controls the player mapped, in Rock Crawler: web/mapping.js.
+  let own = null; const mine = (p) => (p && own?.map(p, !!maps[p.id])) || null;
+  const active = () => own?.choose(pads()) ?? pads().find((p) => maps[p.id]) ?? pads()[0] ?? null;
 
   function mapFor(p) {
     if (maps[p.id]) return maps[p.id];
@@ -22,15 +24,17 @@ export function createInput() {
   }
   // The crawler's two controls. Holding a key drives slowly at first and then faster.
   let car = false, carStick = 'right', carPad = 'sticks', carDrive = 0, carSteer = 0;
-  const larger = (a, b) => (Math.abs(a) > Math.abs(b) ? a : b), look = { x: 0, y: 0, centre: false, step: 0, pressed: [] }, wasPressed = [], drive = { drive: 0, steer: 0, coll: 0, roll: 0, yaw: 0, pitch: 0 };
+  const larger = (a, b) => (Math.abs(a) > Math.abs(b) ? a : b), look = { x: 0, y: 0, centre: false, step: 0, pressed: [], actions: [] }, wasPressed = [], drive = { drive: 0, steer: 0, coll: 0, roll: 0, yaw: 0, pitch: 0 };
   function readCar(dt) {
-    const s = read(dt), p = active(), stick = (i) => { const v = p?.axes[i] ?? 0; return Math.abs(v) < 0.1 ? 0 : (v - Math.sign(v) * 0.1) / 0.9; }; look.x = look.y = 0; look.centre = false; look.step = 0; look.pressed.length = 0;
+    const s = read(dt), p = active(), stick = (i) => { const v = p?.axes[i] ?? 0; return Math.abs(v) < 0.1 ? 0 : (v - Math.sign(v) * 0.1) / 0.9; }; look.x = look.y = 0; look.centre = false; look.step = 0; look.pressed.length = look.actions.length = 0;
+    const map = mine(p), o = map && own.read(p, map); if (o?.moved) source = 'radio'; if (source === 'radio' && !p) source = matchMedia('(pointer: coarse)').matches ? 'touch' : 'keyboard';
     if (source === 'keyboard') {
       const k = (...c) => (c.some((x) => keys.has(x)) ? 1 : 0), way = k('KeyW', 'ArrowUp') - k('KeyS', 'ArrowDown'), side = k('KeyD', 'ArrowRight') - k('KeyA', 'ArrowLeft'), fine = keys.has('ShiftLeft') || keys.has('ShiftRight');
       const most = way * (fine ? 0.32 : 1), step = (way === 0 || way * carDrive < 0 ? 6 : Math.abs(carDrive) < 0.4 ? 1.8 : 0.45) * dt;
       carDrive += Math.max(-step, Math.min(step, most - carDrive)); if (Math.abs(carDrive) > Math.abs(most) && way) carDrive = Math.max(-Math.abs(most), Math.min(Math.abs(most), carDrive));
       const turn = (side ? 3 : 5) * dt; carSteer += Math.max(-turn, Math.min(turn, side - carSteer)); drive.drive = carDrive; drive.steer = carSteer;
     } else if (source === 'touch') { drive.drive = touch.coll; drive.steer = touch.roll; }
+    else if (o) { drive.drive = o.forward; drive.steer = o.steer; Object.assign(look, { x: o.x, y: o.y, centre: o.centre, step: o.step }); look.actions.push(...o.actions); }
     else {
       const pad = p && p.mapping === 'standard' && !maps[p.id];
       // A gamepad: the left stick or the triggers drive, the right stick looks around.
@@ -48,7 +52,7 @@ export function createInput() {
   }
   let wasDown = false, stepWas = 0;
   function read(dt) {
-    const p = active(), m = p && mapFor(p);
+    const p = active(), m = p && !mine(p) && mapFor(p);
     holdSwitch = gearSwitch = null;
     if (m) {
       const v = Object.fromEntries(CHANNELS.map((c) => [c, axis(p, m[c], m.dead)]));
@@ -134,6 +138,7 @@ export function createInput() {
   }
   return {
     read: (dt) => (car ? readCar(dt) : read(dt)), learn, touch, active, look,
+    setMapper(m) { own = m; m.active = active; m.pads = pads; },
     setCar(on, stick, layout = 'sticks') { carPad = layout; if (on !== car) { touch.coll = on ? 0 : -1; carDrive = carSteer = 0; } car = on; carStick = stick; },
     forget() { const p = active(); if (p) { delete maps[p.id]; localStorage.setItem(STORE, JSON.stringify(maps)); } },
     get calibrated() { const p = active(); return !!(p && maps[p.id]); },

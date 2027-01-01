@@ -7,7 +7,7 @@ const VERT = 'varying vec2 uv0; void main(){ uv0 = uv; gl_Position = vec4(positi
 export const NOISE = 'float h1(vec2 p){ uvec2 q = uvec2(ivec2(floor(p + .5))); uint h = q.x * 374761393u + q.y * 668265263u; h = (h ^ (h >> 13)) * 1274126177u; return float((h ^ (h >> 16)) & 65535u) / 65535.; } float vn(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f); return mix(mix(h1(i), h1(i + vec2(1., 0.)), f.x), mix(h1(i + vec2(0., 1.)), h1(i + 1.), f.x), f.y); }';
 // The prints are kept in a square of 7 m that moves along with the truck. Its picture wraps around: a spot in
 // the park always lands on the same dot, and what the square leaves behind is wiped for what comes into it.
-const SPAN = 7;
+const SPAN = 7, STAMPS = 64;
 export const PRINTS = `uniform sampler2D prints; uniform vec3 printsAt; vec4 printAt(vec2 g){ vec2 o = abs(g - printsAt.xy); return texture2D(prints, g / ${SPAN}.) * (1. - smoothstep(printsAt.z - .3, printsAt.z, max(o.x, o.y))); }`;
 
 /** Lets dirt, water and the light of the place reach a material of the truck. */
@@ -33,6 +33,13 @@ export function soil(root, dirt) {
   });
 }
 
+/** What a truck carries along: dirt, and what each wheel stands on. */
+export const newCar = () => ({
+  tyre: 0.032, roll: 0, half: 0.0125, tracks: false, // roll: metres driven per radian, where that is not the tyre
+  dirt: { mud: { value: 0 }, dust: { value: 0.12 }, wet: { value: 0 }, place: { value: new THREE.Vector3(1, 1, 1) }, truckInverse: { value: new THREE.Matrix4() } },
+  at: Array.from({ length: 4 }, () => ({ p: new THREE.Vector3(), c: new THREE.Vector3(), l: new THREE.Vector3(), r: new THREE.Vector3(), run: 0, on: false, wet: 0, mud: 0, spill: 0 })),
+});
+
 export function buildLife(renderer, scene, land, motes = true) {
   const quad = new THREE.Mesh(new THREE.BufferGeometry()), cam = new THREE.OrthographicCamera();
   quad.geometry.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3)); quad.geometry.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 2, 0, 0, 2], 2)); quad.frustumCulled = false;
@@ -41,12 +48,17 @@ export function buildLife(renderer, scene, land, motes = true) {
 
   // ---- Prints: red is how deep, green how wet, blue how muddy ---------------------------------------
   const W = Math.min(matchMedia('(pointer: coarse)').matches ? 2048 : 4096, renderer.capabilities.maxTextureSize), here = { value: new THREE.Vector3(0, 0, SPAN / 2 - 0.3) }, prints = new THREE.WebGLRenderTarget(W, W, { wrapS: THREE.RepeatWrapping, wrapT: THREE.RepeatWrapping, depthBuffer: false, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, anisotropy: 4 });
-  const strip = new THREE.BufferGeometry(), P = new Float32Array(16 * 6 * 3), Q = new Float32Array(16 * 6 * 4), K = new Float32Array(16 * 6 * 3);
+  const strip = new THREE.BufferGeometry(), P = new Float32Array(STAMPS * 6 * 3), Q = new Float32Array(STAMPS * 6 * 4), K = new Float32Array(STAMPS * 6 * 3);
   strip.setAttribute('position', new THREE.BufferAttribute(P, 3).setUsage(THREE.DynamicDrawUsage)); strip.setAttribute('tread', new THREE.BufferAttribute(Q, 4).setUsage(THREE.DynamicDrawUsage)); strip.setAttribute('load', new THREE.BufferAttribute(K, 3).setUsage(THREE.DynamicDrawUsage));
   const stamp = new THREE.Mesh(strip, new THREE.ShaderMaterial({ ...plain, side: THREE.DoubleSide, transparent: true, blending: THREE.CustomBlending, blendEquation: THREE.MaxEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
     vertexShader: 'attribute vec4 tread; attribute vec3 load; varying vec4 vTread; varying vec3 vLoad; void main(){ vTread = tread; vLoad = load; gl_Position = vec4(position.xy, 0., 1.); }',
-    fragmentShader: `varying vec4 vTread; varying vec3 vLoad; ${NOISE} void main(){ float x = vTread.x, a = abs(x), side = step(0., x), k = fract(vTread.y / .0106 + a * .55 + side * .5), lug = smoothstep(.12, .24, k) * (1. - smoothstep(.62, .74, k)) * smoothstep(.02, .1, a), edge = 1. - smoothstep(.82, 1., a); float patchy = .6 + .4 * vn(vTread.zw * 90.);
-      gl_FragColor = vec4(vLoad.r * edge * (.34 + .66 * lug), vLoad.g * edge * patchy * (.45 + .55 * lug), vLoad.b * edge * patchy * lug, 1.); }` })); stamp.frustumCulled = false;
+    fragmentShader: `varying vec4 vTread; varying vec3 vLoad; ${NOISE}
+#define BAR .0079
+void main(){ float x = vTread.x, a = abs(x), side = step(0., x), band = step(vLoad.r, 0.), k = fract(vTread.y / mix(.0106, BAR, band) + (a * .55 + side * .5) * (1. - band)), lug = smoothstep(.12, .24, k) * (1. - smoothstep(.62, .74, k)) * max(band, smoothstep(.02, .1, a)), edge = 1. - smoothstep(.82, 1., a); float patchy = .6 + .4 * vn(vTread.zw * 90.);
+      gl_FragColor = vec4(abs(vLoad.r) * edge * (.34 + .66 * lug), vLoad.g * edge * patchy * (.45 + .55 * lug), vLoad.b * edge * patchy * lug, 1.); }` })); stamp.frustumCulled = false;
+  // Wet spots where drops fell.
+  const SPOTS = 64, spotAt = new Float32Array(SPOTS * 3), spots = new THREE.Points(new THREE.BufferGeometry(), new THREE.ShaderMaterial({ ...plain, transparent: true, blending: THREE.CustomBlending, blendEquation: THREE.MaxEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, vertexShader: 'void main(){ gl_Position = vec4(position.xy, 0., 1.); gl_PointSize = position.z; }', fragmentShader: 'void main(){ float r = length(gl_PointCoord * 2. - 1.); gl_FragColor = vec4(0., .75 * smoothstep(1., .6, r), 0., 1.); }' })); spots.geometry.setAttribute('position', new THREE.BufferAttribute(spotAt, 3).setUsage(THREE.DynamicDrawUsage)); spots.frustumCulled = false; let spotted = 0;
+  function spot(x, z, wide) { if (spotted >= SPOTS || Math.max(Math.abs(x - here.value.x), Math.abs(z - here.value.y)) > SPAN / 2 - 0.3) return; const f = (v) => ((v / SPAN) % 1 + 1) % 1 * 2 - 1; spotAt.set([f(x), f(z), Math.max(2, wide * 2 / SPAN * W)], spotted++ * 3); }
   const dry = new THREE.Mesh(quad.geometry, new THREE.ShaderMaterial({ ...plain, transparent: true, blending: THREE.CustomBlending, blendEquation: THREE.ReverseSubtractEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, vertexShader: VERT, fragmentShader: 'void main(){ gl_FragColor = vec4(0., 3. / 255., 0., 0.); }' })); dry.frustumCulled = false;
   /** Wipes the prints between two spots along one axis, or all of them. */
   function wipe(axis, from, to) {
@@ -74,48 +86,56 @@ export function buildLife(renderer, scene, land, motes = true) {
   // Specks that always hang in the air of the hall and catch the light.
   for (let i = N - 160; i < N; i++) { pos.set([rnd(-3, 3), rnd(-0.6, 1.4), rnd(-3, 3)], i * 3); info.set([rnd(0.0008, 0.002), motes ? rnd(0.12, 0.4) : 0, 1, Math.random()], i * 4); tone.set([2.2, 1.8, 1.3], i * 3); }
 
-  const dirt = { mud: { value: 0 }, dust: { value: 0.12 }, wet: { value: 0 }, place: { value: new THREE.Vector3(1, 1, 1) }, truckInverse: { value: new THREE.Matrix4() } };
-  const at = Array.from({ length: 4 }, () => ({ p: new THREE.Vector3(), c: new THREE.Vector3(), l: new THREE.Vector3(), r: new THREE.Vector3(), run: 0, on: false, wet: 0, mud: 0, spill: 0 })), a = new THREE.Vector3(), axis = new THREE.Vector3(), ahead = new THREE.Vector3();
+  // The truck you drive, and those of the others who drive along: each with its own dirt and its own wet tyres.
+  const own = newCar(), { dirt, at } = own, guests = [], a = new THREE.Vector3(), axis = new THREE.Vector3(), ahead = new THREE.Vector3();
   let wait = 0, beat = 0, sweep = 0, clock = 0;
   const TONES = [[0.3, 0.28, 0.25], [0.62, 0.45, 0.25], [0.09, 0.06, 0.04], [0.34, 0.29, 0.23], [0.5, 0.46, 0.4], [0.12, 0.12, 0.12], [0.85, 0.9, 1], [0.7, 0.8, 0.9], [0.42, 0.31, 0.19], [0.24, 0.22, 0.12]];
-  let tyre = 0.032, half = 0.0125;
+  let stamps = 0;
 
-  /** `wheels`: the hubs of the truck, front right first; `running` is false while paused. */
+  /** One truck: what its wheels press into the ground and throw up, and how dirty that makes it. */
+  function tread(car, sim, root, wheels, dt, height, light, onDeck) {
+    const { at, dirt, tyre, half, tracks } = car, roll = car.roll || tyre;
+    ahead.set(0, 0, -1).applyQuaternion(root.quaternion); const going = sim.vel[0] * ahead.x + sim.vel[1] * ahead.y + sim.vel[2] * ahead.z, fast = Math.abs(going), rough = Math.abs(sim.wheel * roll - going), kind = onDeck ? 0 : car === own ? sim.ground_kind : land.waterAt(sim.pos[0], sim.pos[2]) > height(sim.pos[0], sim.pos[2], sim.pos[1]) + 0.004 ? 4 : land.kind(sim.pos[0], sim.pos[2]);
+    wheels.forEach((hub, n) => {
+      const w = at[tracks ? n : n ^ 1], turning = (tracks ? (n % 2 ? sim.wheel_l : sim.wheel_r) : sim.wheel) * roll, slip = turning - going - (tracks ? sim.omega[1] * (n % 2 ? -0.05 : 0.05) : 0), rough = Math.abs(slip); hub.getWorldPosition(w.c); axis.set(1, 0, 0).transformDirection(hub.parent.matrixWorld).setY(0).normalize(); const h = height(w.c.x, w.c.z, sim.pos[1]), touch = w.c.y - tyre < h + 0.006 && w.c.y > h;
+      const level = land.waterAt(w.c.x, w.c.z), under = onDeck ? 0 : level > h + 0.003 ? 4 : land.kind(w.c.x, w.c.z), soft = [0.12, 1, 1, 0.55, 0, 0.1, 1, 0.06, 0.4, 0.2][under]; a.copy(w.c); a.y = h;
+      if (under === 4) { w.wet = 1; w.mud = Math.max(0, w.mud - dt * 0.8); } else if (under === 2) { w.mud = Math.min(1, w.mud + dt * fast * 2); w.wet = Math.max(w.wet, 0.5); } else { const go = fast * dt; w.wet = Math.max(0, w.wet - go * 0.7); w.mud = Math.max(0, w.mud - go * 0.45); }
+      const l = a.clone().addScaledVector(axis, -half), r = a.clone().addScaledVector(axis, half);
+      // A track leaves one print, where it lets go of the ground.
+      if (touch && w.on && !onDeck && under !== 4 && !(tracks && (n < 2) === going > 0)) {
+        const step = Math.hypot(a.x - w.p.x, a.z - w.p.z);
+        if (step > 0.0015 && step < 0.12) {
+          const put = (v, q, side, y, i) => { const k = (stamps * 6 + i); P.set([(v.x / SPAN - bx) * 2 - 1, (v.z / SPAN - bz) * 2 - 1, 0], k * 3); Q.set([side, y, v.x, v.z], k * 4); K.set([tracks ? -soft : soft, w.wet, w.mud], k * 3); };
+          const y0 = w.run, y1 = w.run + step; let bx = 0, bz = 0; const X = [w.l, w.r, l, r].map((v) => Math.floor(v.x / SPAN)), Z = [w.l, w.r, l, r].map((v) => Math.floor(v.z / SPAN));
+          for (bx of new Set(X)) for (bz of new Set(Z)) { if (stamps >= STAMPS) break; put(w.l, 0, -1, y0, 0); put(w.r, 0, 1, y0, 1); put(r, 0, 1, y1, 2); put(w.l, 0, -1, y0, 3); put(r, 0, 1, y1, 4); put(l, 0, -1, y1, 5); stamps++; } w.run = y1; w.p.copy(a); w.l.copy(l); w.r.copy(r);
+        } else if (step >= 0.12) { w.p.copy(a); w.l.copy(l); w.r.copy(r); }
+      } else { w.p.copy(a); w.l.copy(l); w.r.copy(r); }
+      w.on = touch; w.under = under;
+      if (!touch) return;
+      const c = TONES[under].map((x) => x * (0.25 + light * 1.5)), s = Math.sign(slip) || 1, throwAt = (k) => [-ahead.x * s * rough * k + rnd(-0.06, 0.06), rnd(0.15, 0.75) * Math.min(rough + fast * 0.3, 1.6), -ahead.z * s * rough * k + rnd(-0.06, 0.06)];
+      const base = [a.x - ahead.x * s * 0.018, h + 0.004, a.z - ahead.z * s * 0.018], many = (rate) => { w.spill += rate * dt; const k = Math.floor(w.spill); w.spill -= k; return Math.min(k, 12); };
+      if ((under > 0 && under < 4) || under >= 6) for (let i = many((fast * 6 + rough * 60) * (under === 2 ? 0.9 : under === 7 ? 0.25 : 1.2)); i > 0; i--) { const t = throwAt(0.55), dusty = under !== 2 && Math.random() < (under === 1 || under === 6 || under === 8 ? 0.45 : 0.3); if (dusty) throwOne(0, ...base, t[0] * 0.35, 0.05 + t[1] * 0.15, t[2] * 0.35, rnd(0.012, 0.03), rnd(0.07, 0.2) * Math.min(1, 0.3 + rough + fast * 0.4), rnd(0.7, 1.7), c); else throwOne(1, ...base, ...t, rnd(0.0007, under === 2 ? 0.0034 : 0.0019), 1, 0.9, c); }
+    });
+    const m = dirt.mud, d = dirt.dust, t = dirt.wet; if (kind === 2) { m.value = Math.min(1, m.value + dt * (fast * 0.12 + rough * 0.1)); t.value = Math.max(t.value, 0.35); } else if (kind === 4) { t.value = Math.min(1, t.value + dt * 1.5); m.value = Math.max(0.12 * m.value, m.value - dt * 0.12); d.value = Math.max(0, d.value - dt * 0.2); } else { t.value = Math.max(0, t.value - dt / 40); if (kind === 1 || kind === 3 || kind === 8) d.value = Math.min(0.85, d.value + dt * (fast + rough) * (1 - t.value) * 0.05); }
+  }
+
+  /** `wheels`: the hubs of the truck, front left first, or front right first for a tank; `at` always starts front right, as the simulation does; `running` is false while paused. */
   function update(sim, root, wheels, dt, running, height) {
     clock += dt; dirt.truckInverse.value.copy(root.matrixWorld).invert(); const light = land.light(sim.pos[0], sim.pos[2]); dirt.place.value.lerp(a.set(light, light, light), 1 - Math.exp(-dt * 6));
     for (let i = N - 160; i < N; i++) { const k = i * 3; pos[k] += Math.sin(clock * 0.13 + i) * 0.012 * dt; pos[k + 1] += Math.sin(clock * 0.21 + i * 1.7) * 0.01 * dt; pos[k + 2] += Math.cos(clock * 0.17 + i * 2.3) * 0.012 * dt; for (let q = 0; q < 3; q++) { const d = pos[k + q] - sim.pos[q] - (q === 1 ? 0.4 : 0), wide = q === 1 ? 1 : 3; if (d > wide) pos[k + q] -= wide * 2 * Math.ceil((d - wide) / wide / 2); else if (d < -wide) pos[k + q] += wide * 2 * Math.ceil((-d - wide) / wide / 2); } }
     follow(sim.pos[0], sim.pos[2]);
+    for (const g of guests) { g.dirt.truckInverse.value.copy(g.root.matrixWorld).invert(); const l = land.light(g.sim.pos[0], g.sim.pos[2]); g.dirt.place.value.set(l, l, l); }
     if (running) {
-      ahead.set(0, 0, -1).applyQuaternion(root.quaternion); const going = sim.vel[0] * ahead.x + sim.vel[1] * ahead.y + sim.vel[2] * ahead.z, turning = sim.wheel * tyre, slip = turning - going, fast = Math.abs(going), rough = Math.abs(slip);
-      let stamps = 0; const onDeck = land.deck, kind = onDeck ? 0 : sim.ground_kind;
-      wheels.forEach((hub, n) => {
-        const w = at[n]; hub.getWorldPosition(w.c); axis.set(1, 0, 0).transformDirection(hub.parent.matrixWorld).setY(0).normalize(); const h = height(w.c.x, w.c.z, sim.pos[1]), touch = w.c.y - tyre < h + 0.006 && w.c.y > h;
-        const level = land.waterAt(w.c.x, w.c.z), under = onDeck ? 0 : level > h + 0.003 ? 4 : land.kind(w.c.x, w.c.z), soft = [0.12, 1, 1, 0.55, 0, 0.1, 1, 0.06, 0.4, 0.2][under]; a.copy(w.c); a.y = h;
-        if (under === 4) { w.wet = 1; w.mud = Math.max(0, w.mud - dt * 0.8); } else if (under === 2) { w.mud = Math.min(1, w.mud + dt * fast * 2); w.wet = Math.max(w.wet, 0.5); } else { const go = fast * dt; w.wet = Math.max(0, w.wet - go * 0.7); w.mud = Math.max(0, w.mud - go * 0.45); }
-        const l = a.clone().addScaledVector(axis, -half), r = a.clone().addScaledVector(axis, half);
-        if (touch && w.on && !onDeck && under !== 4) {
-          const step = Math.hypot(a.x - w.p.x, a.z - w.p.z);
-          if (step > 0.0015 && step < 0.12) {
-            const put = (v, q, side, y, i) => { const k = (stamps * 6 + i); P.set([(v.x / SPAN - bx) * 2 - 1, (v.z / SPAN - bz) * 2 - 1, 0], k * 3); Q.set([side, y, v.x, v.z], k * 4); K.set([soft, w.wet, w.mud], k * 3); };
-            const y0 = w.run, y1 = w.run + step; let bx = 0, bz = 0; const X = [w.l, w.r, l, r].map((v) => Math.floor(v.x / SPAN)), Z = [w.l, w.r, l, r].map((v) => Math.floor(v.z / SPAN));
-            for (bx of new Set(X)) for (bz of new Set(Z)) { if (stamps > 15) break; put(w.l, 0, -1, y0, 0); put(w.r, 0, 1, y0, 1); put(r, 0, 1, y1, 2); put(w.l, 0, -1, y0, 3); put(r, 0, 1, y1, 4); put(l, 0, -1, y1, 5); stamps++; } w.run = y1; w.p.copy(a); w.l.copy(l); w.r.copy(r);
-          } else if (step >= 0.12) { w.p.copy(a); w.l.copy(l); w.r.copy(r); }
-        } else { w.p.copy(a); w.l.copy(l); w.r.copy(r); }
-        w.on = touch; w.under = under;
-        if (!touch) return;
-        const c = TONES[under].map((x) => x * (0.25 + light * 1.5)), s = Math.sign(slip) || 1, throwAt = (k) => [-ahead.x * s * rough * k + rnd(-0.06, 0.06), rnd(0.15, 0.75) * Math.min(rough + fast * 0.3, 1.6), -ahead.z * s * rough * k + rnd(-0.06, 0.06)];
-        const base = [a.x - ahead.x * s * 0.018, h + 0.004, a.z - ahead.z * s * 0.018], many = (rate) => { w.spill += rate * dt; const k = Math.floor(w.spill); w.spill -= k; return Math.min(k, 12); };
-        if (under === 4) for (let i = many(fast * 160 + rough * 140); i > 0; i--) throwOne(2, a.x + rnd(-0.015, 0.015), level + 0.003, a.z + rnd(-0.015, 0.015), sim.vel[0] * 0.5 + rnd(-0.25, 0.25), rnd(0.2, 0.7) * (0.3 + fast + rough * 0.6), sim.vel[2] * 0.5 + rnd(-0.25, 0.25), rnd(0.0012, 0.0032), 0.8, 0.7, [0.5 * light + 0.1, 0.46 * light + 0.1, 0.38 * light + 0.1]);
-        else if ((under > 0 && under < 4) || under >= 6) for (let i = many((fast * 6 + rough * 60) * (under === 2 ? 0.9 : under === 7 ? 0.25 : 1.2)); i > 0; i--) { const t = throwAt(0.55), dusty = under !== 2 && Math.random() < (under === 1 || under === 6 || under === 8 ? 0.45 : 0.3); if (dusty) throwOne(0, ...base, t[0] * 0.35, 0.05 + t[1] * 0.15, t[2] * 0.35, rnd(0.012, 0.03), rnd(0.07, 0.2) * Math.min(1, 0.3 + rough + fast * 0.4), rnd(0.7, 1.7), c); else throwOne(1, ...base, ...t, rnd(0.0007, under === 2 ? 0.0034 : 0.0019), 1, 0.9, c); }
-      });
+      stamps = 0; tread(own, sim, root, wheels, dt, height, light, land.deck);
+      for (const g of guests) tread(g, g.sim, g.root, g.wheels, dt, height, land.light(g.sim.pos[0], g.sim.pos[2]), land.high(g.sim.pos[0], g.sim.pos[2], g.sim.pos[1]));
       if (stamps) { for (const x of Object.values(strip.attributes)) x.needsUpdate = true; strip.setDrawRange(0, stamps * 6); run(stamp, prints); }
+      if (spotted) { spots.geometry.attributes.position.needsUpdate = true; spots.geometry.setDrawRange(0, spotted); run(spots, prints); spotted = 0; }
       sweep += dt; if (sweep > 1.5) { sweep = 0; run(dry, prints); }
-      const m = dirt.mud, d = dirt.dust, t = dirt.wet; if (kind === 2) { m.value = Math.min(1, m.value + dt * (fast * 0.12 + rough * 0.1)); t.value = Math.max(t.value, 0.35); } else if (kind === 4) { t.value = Math.min(1, t.value + dt * 1.5); m.value = Math.max(0.12 * m.value, m.value - dt * 0.12); d.value = Math.max(0, d.value - dt * 0.2); } else { t.value = Math.max(0, t.value - dt / 40); if (kind === 1 || kind === 3 || kind === 8) d.value = Math.min(0.85, d.value + dt * (fast + rough) * (1 - t.value) * 0.05); }
       // What flies falls, slows down and fades.
       for (let i = 0; i < N - 160; i++) { const k = i * 3, puff = info[i * 4 + 2] < 0.5; if (life[k] <= 0) { info[i * 4 + 1] = 0; continue; } life[k] -= dt; if (puff) { const f = Math.exp(-dt * 2.4); move[k] *= f; move[k + 1] = move[k + 1] * f + 0.012 * dt; move[k + 2] *= f; info[i * 4] += dt * 0.045; info[i * 4 + 1] = life[k + 2] * Math.max(0, life[k] / life[k + 1]) ** 1.3; } else move[k + 1] -= 9.81 * dt; for (let q = 0; q < 3; q++) pos[k + q] += move[k + q] * dt; if (!puff && move[k + 1] < 0 && pos[k + 1] < Math.max(height(pos[k], pos[k + 2], pos[k + 1] + 0.05), info[i * 4 + 2] > 1.5 ? land.waterAt(pos[k], pos[k + 2]) : -9)) life[k] = 0; }
     }
     for (const n of ['position', 'info', 'tone']) cloud.attributes[n].needsUpdate = true; renderer.getDrawingBufferSize(size); tall.value = size.y;
   }
   const size = new THREE.Vector2();
-  return { update, dirt, fit(f) { tyre = f.tyre; half = f.half; }, dispose() { flying.removeFromParent(); for (const x of [prints, strip, stamp.material, dry.material, cloud, flying.material, quad.geometry]) x.dispose(); }, wheels: at, prints: prints.texture, at: here, show(on) { flying.visible = on; } };
+  return { update, dirt, spot, guests, fit(f) { own.tyre = f.tyre; own.half = f.half; own.tracks = !!f.tracked; own.roll = f.roll; }, dispose() { flying.removeFromParent(); for (const x of [prints, strip, spots.geometry, spots.material, stamp.material, dry.material, cloud, flying.material, quad.geometry]) x.dispose(); }, wheels: at, prints: prints.texture, at: here, show(on) { flying.visible = on; } };
 }

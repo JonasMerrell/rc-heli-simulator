@@ -118,6 +118,19 @@ pub struct Sim {
     /// Parts that can scrape: how many, and x, y, z in millimetres and kind of each.
     pub v_scrape_n: f64 = 0.0
     pub v_scrape: [f64; 192] = [0.0; 192]
+    /// 0 a truck with axles, 1 a tank on tracks (tracks.blood). For the tank `v_tyre` is from an axle to the outside of the track,
+    /// `v_track` to the middle of a track, `v_stall`, `v_free` and `v_drive_i` count for one side, and axles and springs do nothing.
+    pub v_kind: f64 = 0.0
+    /// From a wheel's axle to the line in the track that keeps its length: metres driven per radian.
+    pub v_belt: f64 = 0.0
+    /// Outside of body and tyres for the others to bump into: half width, height and length, and its middle above `pos` (m).
+    pub v_box: [f64; 4] = [0.0; 4]
+    /// The other vehicles, seventeen numbers each: position, attitude (x, y, z, w), speed, rates about its own axes, and its `v_box`.
+    /// The page writes them every frame; in between they move on by themselves.
+    pub foe_n: f64 = 0.0
+    pub foe: [f64; 119] = [0.0; 119]
+    /// Speed of the hardest hit against another vehicle (m/s) since the page last set this to 0.
+    pub bump: f64 = 0.0
     /// Set to 1 to have the crawler picked up and put back where it last stood well.
     pub in_right: f64 = 0.0
 
@@ -175,6 +188,19 @@ pub struct Sim {
     pub wheel: f64 = 0.0
     pub wheel_angle: f64 = 0.0
     pub brake: f64 = 0.0
+    /// Tank: speed (rad/s, forward) and angle of each side's drive wheel, how far each track has gone round (m, up to its length),
+    /// what each motor is told (-1..1), and how far its stopped gears have wound up. `wheel` is the mean of both sides,
+    /// `throttle` and `steer` are what the sticks ask for (-1..1; right is positive).
+    pub wheel_l: f64 = 0.0
+    pub wheel_r: f64 = 0.0
+    pub angle_l: f64 = 0.0
+    pub angle_r: f64 = 0.0
+    pub belt_l: f64 = 0.0
+    pub belt_r: f64 = 0.0
+    pub drive_l: f64 = 0.0
+    pub drive_r: f64 = 0.0
+    pub held_l: f64 = 0.0
+    pub held_r: f64 = 0.0
     pub front_y: f64 = 0.0
     pub front_vy: f64 = 0.0
     pub front_tilt: f64 = 0.0
@@ -274,7 +300,7 @@ pub struct Sim {
     /// How fast each tyre slides over the ground (m/s), and how far it has dug itself in, 0 to 1.
     pub tyre_slip: [f64; 4] = [0.0; 4]
     pub tyre_dug: [f64; 4] = [0.0; 4]
-    /// How far the rubber is stretched at every contact point of the tyres.
+    /// How far the rubber is stretched at every contact point of the tyres or tracks.
     pub hold: [f64; 864] = [0.0; 864]
 }
 

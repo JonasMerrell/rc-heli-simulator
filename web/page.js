@@ -41,9 +41,10 @@ export function fullScreen(say) {
 
 /**
  * The Radio tab. `sticks`: what to push for each channel; `switches`: what else to set up, with a way to find it;
- * `middle`: how to ask for the sticks to be centred; `top`: what stands above it.
+ * `middle`: how to ask for the sticks to be centred; `top`: what stands above it; `ready`: what to say about a
+ * controller that is not set up here.
  */
-export function radioTab(input, { sticks, switches, middle, top = () => [], none = 'No radio found, using the keyboard' }) {
+export function radioTab(input, { sticks, switches, middle, top = () => [], ready = () => null, none = 'No radio found, using the keyboard' }) {
   const s = $('#radio-tab'), touch = matchMedia('(pointer: coarse)').matches; let wizard = false, state = '';
   function draw() {
     s.replaceChildren(...top(), el('h2', { textContent: 'Your transmitter' })); const p = input.active();
@@ -76,11 +77,11 @@ export function radioTab(input, { sticks, switches, middle, top = () => [], none
     w.save(); finish();
   }
   return {
-    draw,
+    draw, get busy() { return wizard; },
     /** Shows what is plugged in while the menu is open. */
     watch() {
       if ($('#menu').hidden) return; const p = input.active(), name = p ? p.id.replace(/\s*\(.*$/, '').slice(0, 30) : '';
-      const now = p ? (input.calibrated ? `${name} is set up` : p.mapping === 'standard' ? `${name} connected` : `${name} needs setup: open Radio`) : touch ? 'Touch sticks' : none;
+      const now = p ? (input.calibrated ? `${name} is set up` : ready(p, name) ?? (p.mapping === 'standard' ? `${name} connected` : `${name} needs setup: open Radio`)) : touch ? 'Touch sticks' : none;
       if (now !== state) { state = now; $('#radio').textContent = now; if (!wizard) draw(); }
     },
   };

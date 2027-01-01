@@ -7,7 +7,10 @@ Two separate apps built from one project:
 | App | File | What |
 |---|---|---|
 | RC flight simulator | `dist/heli-sim.html` | The GooSky Legend S1 helicopter and the Flite Test Mighty Mini Tiny Twig airplane |
-| Rock Crawler | `dist/rock-crawler.html` | 1/24 crawlers, the owner's own and six more, on an indoor park and outdoor maps |
+| Rock Crawler | `dist/rock-crawler.html` | 1/24 crawlers, the owner's own and six more, and the owner's 3D printed tank, on an indoor park and outdoor maps, alone or together |
+
+Rock Crawler is ready to play under [Releases](https://github.com/JonasMerrell/rc-heli-simulator/releases): for Android, for Linux and as one
+HTML file. These come from `native/`, where all of the crawler is written in Blood; its [README](native/README.md) tells more. `web/` has the older version with three.js.
 
 Open either in Chrome, Edge or Firefox. Each is one file and needs no server or internet. They keep their own settings
 and radio setup.
@@ -24,7 +27,11 @@ For the airplane: W/S throttle, A/D rudder, arrows ailerons and elevator, Space 
 
 In Rock Crawler you pick a map, build a truck in the garage and drive; there are no lessons. Controls in the menu shows the keys and a
 picture of the controller for each of its three layouts: stick or triggers, triggers only (the left stick just steers), and like a
-radio. The camera goes around, up and down in every view; Setup can turn both directions around.
+radio. For a controller that sends something odd, Your own maps every stick and button by hand; each controller keeps its own. The camera goes around, up and down in every view; Setup can turn both directions around.
+
+Up to eight people can drive together: everyone opens the page from the same `tools/serve.py` and joins under Players in the menu.
+The server only passes messages on. Every page works out its own truck, sees the others about a tenth of a second late, and can bump into and push them.
+Whoever can open the page can join, so keep it on a network you trust. The page also works from a file; then type the server's address under Players.
 C or the View button changes the camera: standing still, behind the model, or FPV on board. Setup has the FPV tilt and field of view.
 
 ## Build and test
@@ -53,11 +60,18 @@ blood test       # flies and drives the models through their tests
 | `web/ground.js` | Grip of dirt, grass, sand, mud, snow and the rest |
 | `web/vehicles.js`, `web/looks.js` | The trucks, their parts and what those do to the physics; the colours |
 | `web/trucks*.js` | The trucks in 3D |
+| `web/trucks-tank.js` | The tank, from its own print files; `tools/tank-mesh.mjs` packs those |
+| `web/net.js`, `tools/serve.py` | Driving together: sending and smoothing positions, and the server in between; `node tools/net.test.mjs` tests both |
+| `web/others.js`, `web/together.js` | The other players' trucks, names and shapes; the Players page |
 | `web/pad.js` | Controller layouts and their picture |
+| `web/mapping.js` | Mapping a controller yourself; `node tools/mapping.test.mjs` tests it with made-up odd controllers |
+| `web/icons.js` | Pictures of controller buttons and keys |
+| `web/menu-pad.js` | Using the menu with a controller |
 | `web/page.js` | What both pages use: menu, full screen, radio setup |
 | `web/` | Models, scenery, sound, input, menu |
 | `web/crawler-audio.js`, `web/sounds.js` | What you hear in Rock Crawler: when each sound plays, and how it is made. No recordings |
 | `web/fx.js` | What happens to the picture after drawing: shading in corners, reflections, blur, glow, film |
+| `web/splash.js` | Water in the air: the sheets and drops wheels throw up, splashes, drips off the truck, a waterfall drumming on the roof |
 | `web/life.js` | What the crawler does to the park: tyre prints, ripples, dust, dirt on the truck |
 | `assets/sites/` | The packed sites, made by `tools/scenery` |
 | `tools/scenery/` | Builds the sites in Blender from CC0 scans |
@@ -136,7 +150,9 @@ Trees, rocks, surfaces, props and sky from [Poly Haven](https://polyhaven.com), 
 
 The cage and panels of the rock buggy: "SCX24 Buggy" by 1_24Buddy, [Printables](https://www.printables.com/model/1156782-scx24-buggy), CC BY 4.0, simplified and scaled to 95 %.
 
+Letters: [Barlow Semi Condensed](https://github.com/jpt/barlow), SIL Open Font License 1.1.
+
 ## License
 
-[MIT](LICENSE), except for the rock buggy's cage and panels (`web/trucks-buggy-mesh.js`), which stay under
+[MIT](LICENSE), except for the rock buggy's cage and panels (`web/trucks-buggy-mesh.js`, and in `native/craft/data/craft.bin`), which stay under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The Poly Haven scans are CC0.
