@@ -1,0 +1,150 @@
+/// The part of SDL2 that the game needs, and the names a browser gives to keys and controllers.
+namespace desktop
+
+extern service Sdl {
+    fn init(flags: u32) -> i32 = "SDL_Init";
+    fn quit() = "SDL_Quit";
+    fn error() -> u64 = "SDL_GetError";
+    fn hint(@ptr name: [u8], @ptr value: [u8]) -> i32 = "SDL_SetHint";
+    fn attribute(a: i32, v: i32) -> i32 = "SDL_GL_SetAttribute";
+    fn window(@ptr title: [u8], x: i32, y: i32, w: i32, h: i32, flags: u32) -> u64 = "SDL_CreateWindow";
+    fn close_window(window: u64) = "SDL_DestroyWindow";
+    fn context(window: u64) -> u64 = "SDL_GL_CreateContext";
+    fn swap(window: u64) = "SDL_GL_SwapWindow";
+    fn interval(n: i32) -> i32 = "SDL_GL_SetSwapInterval";
+    fn dots(window: u64, @ptr mut w: [i32], @ptr mut h: [i32]) = "SDL_GL_GetDrawableSize";
+    fn size(window: u64, @ptr mut w: [i32], @ptr mut h: [i32]) = "SDL_GetWindowSize";
+    fn dpi(display: i32, @ptr mut across: [f32], @ptr mut wide: [f32], @ptr mut tall: [f32]) -> i32 = "SDL_GetDisplayDPI";
+    fn full(window: u64, flags: u32) -> i32 = "SDL_SetWindowFullscreen";
+    fn flags(window: u64) -> u32 = "SDL_GetWindowFlags";
+    fn poll(@ptr mut event: [u32]) -> i32 = "SDL_PollEvent";
+    fn ticks() -> u64 = "SDL_GetPerformanceCounter";
+    fn tick_rate() -> u64 = "SDL_GetPerformanceFrequency";
+    fn rest(ms: u32) = "SDL_Delay";
+    fn mouse(@ptr mut x: [i32], @ptr mut y: [i32]) -> u32 = "SDL_GetMouseState";
+    fn show_cursor(on: i32) -> i32 = "SDL_ShowCursor";
+    fn system_cursor(kind: i32) -> u64 = "SDL_CreateSystemCursor";
+    fn cursor(c: u64) = "SDL_SetCursor";
+    fn start_text() = "SDL_StartTextInput";
+    fn text_place(@ptr box: [i32]) = "SDL_SetTextInputRect";
+    fn stop_text() = "SDL_StopTextInput";
+    fn told(@ptr name: [u8]) -> u64 = "SDL_getenv";
+    /// Reads a file; on Android one that lies in the app.
+    fn load(@ptr path: [u8], @ptr mut n: [u64]) -> u64 = "SDL_LoadFile";
+    fn clip(@ptr text: [u8]) -> i32 = "SDL_SetClipboardText";
+    fn clipped() -> u64 = "SDL_GetClipboardText";
+    fn copy(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "SDL_memcpy";
+    fn length(from: u64) -> u64 = "SDL_strlen";
+    fn free(p: u64) = "SDL_free";
+    fn own_place() -> u64 = "SDL_GetBasePath";
+    fn keep_place(@ptr org: [u8], @ptr app: [u8]) -> u64 = "SDL_GetPrefPath";
+    fn message(flags: u32, @ptr title: [u8], @ptr text: [u8], window: u64) -> i32 = "SDL_ShowSimpleMessageBox";
+    // Controllers: those SDL knows the layout of, and all others as bare joysticks.
+    fn joysticks() -> i32 = "SDL_NumJoysticks";
+    fn is_pad(i: i32) -> i32 = "SDL_IsGameController";
+    fn vendor(i: i32) -> u16 = "SDL_JoystickGetDeviceVendor";
+    fn product(i: i32) -> u16 = "SDL_JoystickGetDeviceProduct";
+    fn open_pad(i: i32) -> u64 = "SDL_GameControllerOpen";
+    fn close_pad(pad: u64) = "SDL_GameControllerClose";
+    fn pad_there(pad: u64) -> i32 = "SDL_GameControllerGetAttached";
+    fn pad_axis(pad: u64, a: i32) -> i16 = "SDL_GameControllerGetAxis";
+    fn pad_button(pad: u64, b: i32) -> u8 = "SDL_GameControllerGetButton";
+    fn pad_name(pad: u64) -> u64 = "SDL_GameControllerName";
+    fn pad_stick(pad: u64) -> u64 = "SDL_GameControllerGetJoystick";
+    fn open_stick(i: i32) -> u64 = "SDL_JoystickOpen";
+    fn close_stick(stick: u64) = "SDL_JoystickClose";
+    fn stick_there(stick: u64) -> i32 = "SDL_JoystickGetAttached";
+    fn stick_name(stick: u64) -> u64 = "SDL_JoystickName";
+    fn stick_axes(stick: u64) -> i32 = "SDL_JoystickNumAxes";
+    fn stick_buttons(stick: u64) -> i32 = "SDL_JoystickNumButtons";
+    fn stick_hats(stick: u64) -> i32 = "SDL_JoystickNumHats";
+    fn stick_axis(stick: u64, a: i32) -> i16 = "SDL_JoystickGetAxis";
+    fn stick_button(stick: u64, b: i32) -> u8 = "SDL_JoystickGetButton";
+    fn stick_hat(stick: u64, h: i32) -> u8 = "SDL_JoystickGetHat";
+    // Sound.
+    fn open_sound(name: u64, capture: i32, @ptr want: [u32], @ptr mut have: [u32], changes: i32) -> u32 = "SDL_OpenAudioDevice";
+    fn pause_sound(device: u32, on: i32) = "SDL_PauseAudioDevice";
+    fn queue_sound(device: u32, @ptr data: [f32], bytes: u32) -> i32 = "SDL_QueueAudio";
+    fn queued_sound(device: u32) -> u32 = "SDL_GetQueuedAudioSize";
+    fn close_sound(device: u32) = "SDL_CloseAudioDevice";
+}
+
+fn cut(t: str) -> Vec<u8> { let b = std.bytes.of_str(t); b.push(0); b }
+/// The words at an address in C, or "" for none.
+fn words_at(p: u64) -> str needs { Sdl } {
+    if p == 0 { return "" }
+    let n = Sdl.length(p)
+    if n == 0 { return "" }
+    let b = Vec.filled<u8>(n, 0)
+    let _ = Sdl.copy(mut b, p, n)
+    std.text.from_utf8_lossy(b)
+}
+
+const PLAIN: [str; 57] = [
+    "Enter", "Escape", "Backspace", "Tab", "Space", "Minus", "Equal", "BracketLeft", "BracketRight", "Backslash", "IntlHash", "Semicolon", "Quote", "Backquote", "Comma", "Period", "Slash", "CapsLock",
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "PrintScreen", "ScrollLock", "Pause", "Insert", "Home", "PageUp", "Delete", "End", "PageDown", "ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp",
+    "NumLock", "NumpadDivide", "NumpadMultiply", "NumpadSubtract", "NumpadAdd", "Enter", "Numpad1", "Numpad2", "Numpad3", "Numpad4", "Numpad5", "Numpad6", "Numpad7", "Numpad8",
+]
+/// A key by its place on the keyboard, named as browsers name it.
+fn key_name(scan: u32) -> str {
+    if scan >= 4 && scan < 30 { let b: Vec<u8> = [75, 101, 121, (65 + scan - 4).to_u8()]; return std.text.from_utf8_lossy(b) }
+    if scan >= 30 && scan < 40 { return "Digit${(scan - 29) % 10}" }
+    if scan >= 40 && scan < 97 { return PLAIN[(scan - 40).to_u64()].clone() }
+    let last: [str; 8] = ["ControlLeft", "ShiftLeft", "AltLeft", "MetaLeft", "ControlRight", "ShiftRight", "AltRight", "MetaRight"]
+    if scan >= 224 && scan < 232 { last[(scan - 224).to_u64()].clone() } else { "" }
+}
+
+/// What is plugged in. `stick`: a bare joystick, such as a radio, of which nobody knows what is where.
+@derive(Copy)
+struct Held { at: u64, stick: bool, index: u64 }
+struct Pads { all: Vec<Held>, ids: Vec<str>, next: u64 }
+fn hex4(v: u16) -> str {
+    let b: Vec<u8> = []
+    for i in 0..4u32 { let d = (v.to_u32() >> (12 - i * 4)) & 15; b.push(if d < 10 { (48 + d).to_u8() } else { (87 + d).to_u8() }) }
+    std.text.from_utf8_lossy(b)
+}
+/// Opens all that is there again: after something was plugged in or pulled out.
+fn Pads.look(mut p: Pads) needs { Sdl } {
+    for h in p.all { if h.stick { Sdl.close_stick(h.at) } else { Sdl.close_pad(h.at) } }
+    p.all.clear()
+    p.ids.clear()
+    for i in 0..Sdl.joysticks() {
+        let stick = Sdl.is_pad(i) == 0
+        let at = if stick { Sdl.open_stick(i) } else { Sdl.open_pad(i) }
+        if at == 0 { continue }
+        // Android also counts keyboards and remote controls: nothing to steer with.
+        if Sdl.stick_axes(if stick { at } else { Sdl.pad_stick(at) }) < 2 { if stick { Sdl.close_stick(at) } else { Sdl.close_pad(at) }; continue }
+        let (name, what) = (words_at(if stick { Sdl.stick_name(at) } else { Sdl.pad_name(at) }), "Vendor: ${hex4(Sdl.vendor(i))} Product: ${hex4(Sdl.product(i))}")
+        p.all.push(Held { at, stick, index: p.all.len() })
+        p.ids.push(if stick { "$name ($what)" } else { "$name (STANDARD GAMEPAD $what)" })
+    }
+}
+/// The buttons in the order browsers have them; 100 and 101 are the two triggers.
+const ORDER: [i32; 17] = [0, 1, 2, 3, 9, 10, 100, 101, 4, 6, 7, 8, 11, 12, 13, 14, 5]
+fn share(v: i16) -> f64 { std.f64.max(v.to_f64() / 32767.0, -1.0) }
+fn Pads.read(p: Pads) -> Vec<menu.Pad> needs { Sdl } {
+    let out = Vec.new<menu.Pad>()
+    for h in p.all {
+        let (axes, buttons) = (Vec.new<f64>(), Vec.new<menu.Press>())
+        if h.stick {
+            if Sdl.stick_there(h.at) == 0 { continue }
+            for a in 0..Sdl.stick_axes(h.at) { axes.push(share(Sdl.stick_axis(h.at, a))) }
+            // A hat becomes two axes, as in a browser on Linux.
+            for a in 0..Sdl.stick_hats(h.at) {
+                let v = Sdl.stick_hat(h.at, a).to_u32()
+                axes.push(if v & 2 != 0 { 1.0 } else if v & 8 != 0 { -1.0 } else { 0.0 })
+                axes.push(if v & 4 != 0 { 1.0 } else if v & 1 != 0 { -1.0 } else { 0.0 })
+            }
+            for b in 0..Sdl.stick_buttons(h.at) { let on = Sdl.stick_button(h.at, b) != 0; buttons.push(menu.Press { pressed: on, value: if on { 1.0 } else { 0.0 } }) }
+        } else {
+            if Sdl.pad_there(h.at) == 0 { continue }
+            for a in 0..4i32 { axes.push(share(Sdl.pad_axis(h.at, a))) }
+            for b in ORDER {
+                if b >= 100 { let v = std.f64.max(share(Sdl.pad_axis(h.at, b - 96)), 0.0); buttons.push(menu.Press { pressed: v > 0.12, value: v }) }
+                else { let on = Sdl.pad_button(h.at, b) != 0; buttons.push(menu.Press { pressed: on, value: if on { 1.0 } else { 0.0 } }) }
+            }
+        }
+        out.push(menu.Pad { index: h.index, id: p.ids[h.index].clone(), standard: !h.stick, axes, buttons })
+    }
+    out
+}

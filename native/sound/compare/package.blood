@@ -1,0 +1,8 @@
+/// Plays the scenes of scenes.mjs without speakers, to compare with the browser version and to measure.
+Package {
+    name: "hear"
+    src: "src"
+    entry: "hear.main"
+    deps: [Dep { name: "sound" }]
+    ffi: Ffi { symbols: ["h_*"] }
+}

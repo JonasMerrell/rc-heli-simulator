@@ -1,0 +1,112 @@
+/// Places and views: matrices column by column as OpenGL wants them, and what a camera sees.
+namespace crawler
+
+const PI: f64 = 3.141592653589793
+
+@derive(Copy)
+pub struct Mat { m: [f64; 16] }
+
+pub fn v3(x: f64, y: f64, z: f64) -> heli.Vec3 { heli.Vec3.new(x, y, z) }
+pub fn far(a: heli.Vec3, b: heli.Vec3) -> f64 { a.sub(b).length() }
+pub fn lerp(a: heli.Vec3, b: heli.Vec3, k: f64) -> heli.Vec3 { a.add(b.sub(a).scale(k)) }
+pub fn bounded(x: f64, lo: f64, hi: f64) -> f64 { if x < lo { lo } else if x > hi { hi } else { x } }
+pub fn soft(a: f64, b: f64, x: f64) -> f64 { let t = bounded((x - a) / (b - a), 0.0, 1.0); t * t * (3.0 - 2.0 * t) }
+/// A number between 0 and `n` for a place that wraps around.
+pub fn wrap(x: f64, n: f64) -> f64 { x - n * std.f64.floor(x / n) }
+
+pub fn Mat.unit() -> Mat { Mat { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] } }
+pub fn Mat.mul(a: Mat, b: Mat) -> Mat {
+    let o = Mat { m: [0.0; 16] }
+    for c in 0..4u64 { for r in 0..4u64 {
+        o.m[c * 4 + r] = a.m[r] * b.m[c * 4] + a.m[4 + r] * b.m[c * 4 + 1] + a.m[8 + r] * b.m[c * 4 + 2] + a.m[12 + r] * b.m[c * 4 + 3]
+    } }
+    o
+}
+pub fn Mat.gpu(a: Mat) -> [f32; 16] {
+    let o: [f32; 16] = [0.0; 16]
+    for i in 0..16u64 { o[i] = a.m[i].to_f32() }
+    o
+}
+/// Turns by `q`, scales by `k` along its own axes and moves to `p`.
+pub fn Mat.place(p: heli.Vec3, q: heli.Rot, k: heli.Vec3) -> Mat {
+    let (a, b, c) = (q.turn(v3(k.x, 0.0, 0.0)), q.turn(v3(0.0, k.y, 0.0)), q.turn(v3(0.0, 0.0, k.z)))
+    Mat { m: [a.x, a.y, a.z, 0.0, b.x, b.y, b.z, 0.0, c.x, c.y, c.z, 0.0, p.x, p.y, p.z, 1.0] }
+}
+pub fn Mat.at(a: Mat, p: heli.Vec3) -> heli.Vec3 {
+    v3(a.m[0] * p.x + a.m[4] * p.y + a.m[8] * p.z + a.m[12], a.m[1] * p.x + a.m[5] * p.y + a.m[9] * p.z + a.m[13], a.m[2] * p.x + a.m[6] * p.y + a.m[10] * p.z + a.m[14])
+}
+pub fn Mat.along(a: Mat, p: heli.Vec3) -> heli.Vec3 {
+    v3(a.m[0] * p.x + a.m[4] * p.y + a.m[8] * p.z, a.m[1] * p.x + a.m[5] * p.y + a.m[9] * p.z, a.m[2] * p.x + a.m[6] * p.y + a.m[10] * p.z)
+}
+/// The way back, for any matrix that has one.
+pub fn Mat.inverse(a: Mat) -> Mat {
+    let m = a.m
+    let (b00, b01, b02) = (m[0] * m[5] - m[1] * m[4], m[0] * m[6] - m[2] * m[4], m[0] * m[7] - m[3] * m[4])
+    let (b03, b04, b05) = (m[1] * m[6] - m[2] * m[5], m[1] * m[7] - m[3] * m[5], m[2] * m[7] - m[3] * m[6])
+    let (b06, b07, b08) = (m[8] * m[13] - m[9] * m[12], m[8] * m[14] - m[10] * m[12], m[8] * m[15] - m[11] * m[12])
+    let (b09, b10, b11) = (m[9] * m[14] - m[10] * m[13], m[9] * m[15] - m[11] * m[13], m[10] * m[15] - m[11] * m[14])
+    let d = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06
+    if d == 0.0 { return Mat.unit() }
+    let k = 1.0 / d
+    Mat { m: [
+        (m[5] * b11 - m[6] * b10 + m[7] * b09) * k, (m[2] * b10 - m[1] * b11 - m[3] * b09) * k, (m[13] * b05 - m[14] * b04 + m[15] * b03) * k, (m[10] * b04 - m[9] * b05 - m[11] * b03) * k,
+        (m[6] * b08 - m[4] * b11 - m[7] * b07) * k, (m[0] * b11 - m[2] * b08 + m[3] * b07) * k, (m[14] * b02 - m[12] * b05 - m[15] * b01) * k, (m[8] * b05 - m[10] * b02 + m[11] * b01) * k,
+        (m[4] * b10 - m[5] * b08 + m[7] * b06) * k, (m[1] * b08 - m[0] * b10 - m[3] * b06) * k, (m[12] * b04 - m[13] * b02 + m[15] * b00) * k, (m[9] * b02 - m[8] * b04 - m[11] * b00) * k,
+        (m[5] * b07 - m[4] * b09 - m[6] * b06) * k, (m[0] * b09 - m[1] * b07 + m[2] * b06) * k, (m[13] * b01 - m[12] * b03 - m[14] * b00) * k, (m[8] * b03 - m[9] * b01 + m[10] * b00) * k,
+    ] }
+}
+/// Where a camera stands that looks from `at` along `ahead`.
+pub fn Mat.view(at: heli.Vec3, ahead: heli.Vec3, up: heli.Vec3) -> Mat {
+    let f = ahead.unit()
+    let r = f.cross(up).unit()
+    let u = r.cross(f)
+    Mat { m: [r.x, u.x, -f.x, 0.0, r.y, u.y, -f.y, 0.0, r.z, u.z, -f.z, 0.0, -r.dot(at), -u.dot(at), f.dot(at), 1.0] }
+}
+pub fn Mat.lens(tall: f64, wide: f64, near: f64, far: f64) -> Mat {
+    Mat { m: [1.0 / (tall * wide), 0.0, 0.0, 0.0, 0.0, 1.0 / tall, 0.0, 0.0, 0.0, 0.0, -(far + near) / (far - near), -1.0, 0.0, 0.0, -2.0 * far * near / (far - near), 0.0] }
+}
+pub fn Mat.flat(r: f64, near: f64, far: f64) -> Mat {
+    Mat { m: [1.0 / r, 0.0, 0.0, 0.0, 0.0, 1.0 / r, 0.0, 0.0, 0.0, 0.0, -2.0 / (far - near), 0.0, 0.0, 0.0, -(far + near) / (far - near), 1.0] }
+}
+/// Turns what a lens gives (from -1 to 1) into places in a picture (from 0 to 1).
+pub fn Mat.halved() -> Mat { Mat { m: [0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 0.5, 1.0] } }
+
+/// A camera: where it stands, which way it looks and how much it sees.
+@derive(Copy)
+pub struct Eye {
+    at: heli.Vec3
+    ahead: heli.Vec3
+    up: heli.Vec3
+    /// Angle of view from bottom to top, in degrees.
+    fov: f64 = 46.0
+    wide: f64 = 1.7778
+    near: f64 = 0.012
+    far: f64 = 700.0
+    /// How much of the left side something covers, as a share of the width: what is in the middle moves to the middle of the rest.
+    shift: f64 = 0.0
+}
+pub fn Eye.look(at: heli.Vec3, to: heli.Vec3, fov: f64, wide: f64) -> Eye { Eye { at, ahead: to.sub(at).unit(), up: v3(0.0, 1.0, 0.0), fov, wide } }
+pub fn Eye.tall(e: Eye) -> f64 { std.f64.tan(e.fov * PI / 360.0) }
+pub fn Eye.view(e: Eye) -> Mat { Mat.view(e.at, e.ahead, e.up) }
+pub fn Eye.lens(e: Eye) -> Mat { let m = Mat.lens(e.tall(), e.wide, e.near, e.far); m.m[8] = -e.shift; m }
+
+/// The sides of what a camera sees; the far one is left out.
+@derive(Copy)
+pub struct Sight { planes: [[f64; 4]; 5] }
+pub fn Sight.of(m: Mat) -> Sight {
+    let s = Sight { planes: [[0.0; 4]; 5] }
+    for k in 0..5u64 {
+        let row = k / 2
+        let sign = if k % 2 == 0 { 1.0f64 } else { -1.0 }
+        let p: [f64; 4] = [0.0; 4]
+        for c in 0..4u64 { p[c] = m.m[4 * c + 3] + sign * m.m[4 * c + row] }
+        let l = std.f64.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2])
+        for c in 0..4u64 { p[c] /= l }
+        s.planes[k] = p
+    }
+    s
+}
+pub fn Sight.sees(s: Sight, b: [f64; 4], room: f64) -> bool {
+    for p in s.planes { if p[0] * b[0] + p[1] * b[1] + p[2] * b[2] + p[3] < -b[3] - room { return false } }
+    true
+}

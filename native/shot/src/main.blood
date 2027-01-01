@@ -1,0 +1,144 @@
+/// Draws the game without a window: pictures from given spots, and how long they take.
+///   shot <folder with the maps> <folder with trucks> <spots.json> <out folder> [WIDTHxHEIGHT] [map]
+namespace shot
+
+extern service Egl {
+    fn display(id: u64) -> u64 = "eglGetDisplay";
+    fn platform(kind: u32, id: u64, list: u64) -> u64 = "eglGetPlatformDisplay";
+    fn start(d: u64, major: u64, minor: u64) -> u32 = "eglInitialize";
+    fn bind(api: u32) -> u32 = "eglBindAPI";
+    fn choose(d: u64, @ptr want: [i32], @ptr mut got: [u64], most: i32, @ptr mut n: [i32]) -> u32 = "eglChooseConfig";
+    fn context(d: u64, config: u64, share: u64, @ptr want: [i32]) -> u64 = "eglCreateContext";
+    fn surface(d: u64, config: u64, @ptr want: [i32]) -> u64 = "eglCreatePbufferSurface";
+    fn current(d: u64, draw: u64, read: u64, c: u64) -> u32 = "eglMakeCurrent";
+    fn error() -> i32 = "eglGetError";
+}
+
+@derive(Show)
+struct Trouble { what: str }
+
+fn open_screen(w: i32, h: i32) needs { Egl } fails { Trouble } {
+    let d = Egl.display(0)
+    if Egl.start(d, 0, 0) == 0 { fail Trouble { what: "no display: ${Egl.error()}" } }
+    let _ = Egl.bind(0x30A0)
+    let got: [u64; 1] = [0]
+    let n: [i32; 1] = [0]
+    let _ = Egl.choose(d, [0x3033, 1, 0x3040, 0x40, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3038], mut got, 1, mut n)
+    if n[0] == 0 { fail Trouble { what: "no picture format" } }
+    let c = Egl.context(d, got[0], 0, [0x3098, 3, 0x3038])
+    let s = Egl.surface(d, got[0], [0x3057, w, 0x3056, h, 0x3038])
+    if Egl.current(d, s, s, c) == 0 { fail Trouble { what: "no OpenGL: ${Egl.error()}" } }
+}
+
+fn number(v: std.json.Cursor, i: u64) -> f64 fails { std.json.Bad } { v.index(i)?.as_f64()? }
+fn point(c: std.json.Cursor, key: str) -> heli.Vec3 fails { std.json.Bad } { let a = c.field(key)?; crawler.v3(number(a, 0)?, number(a, 1)?, number(a, 2)?) }
+fn ms(from: u64) -> f64 { (std.perf.now_ns() - from).to_f64() / 1000000.0 }
+
+/// Writes the picture on the screen to a file.
+fn keep(w: i32, h: i32, to: str) needs { crawler.Gl, std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    let row = (w * 4).to_u64()
+    let up = Vec.filled<u8>(row * h.to_u64(), 0)
+    crawler.Gl.read(0, 0, w, h, 0x1908, 0x1401, mut up)
+    let down = Vec.with_capacity<u8>(up.len())
+    for y in 0..h.to_u64() { down.push_bytes(up[(h.to_u64() - 1 - y) * row..(h.to_u64() - y) * row]) }
+    for i in 0..down.len() / 4 { down[i * 4 + 3] = 255 }
+    let png = try { image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: down })? } catch { _ => fail Trouble { what: "can't write $to" } }
+    std.sys.Fs.write(to, png)?
+}
+
+/// A drive as tools/ref.mjs does it in the browser version: put down at `start`, then the sticks as `script` says.
+fn drive(mut stage: crawler.Stage, s: std.json.Cursor, script: std.json.Cursor, spec: craft.Spec, w: i32, h: i32) needs { crawler.Gl, std.sys.Stdio } fails { std.json.Bad, std.sys.IoError } {
+    let d = crawler.Drive.new()
+    let name = s.field("name")?.as_str()?
+    let o = s.field("start")?
+    let cam = s.str_or("cam", "chase")?
+    let wish = crawler.Wish { view: if cam == "pilot" { crawler.View.Beside } else if cam == "fpv" { crawler.View.Aboard } else { crawler.View.Behind }, shape: w.to_f64() / h.to_f64() }
+    d.obey(crawler.Rules {})
+    let mount = stage.truck.mount
+    d.take(spec, mount)
+    d.sim.gear = crawler.LOW_GEAR
+    d.stand(stage.park.land, number(o, 0)?, number(o, 1)?, number(o, 2)?, 9.0)
+    let n: u64 = 0
+    let dt = 1.0 / 60.0
+    let (live, draw) = (0.0f64, 0.0f64)
+    let list = script
+    while list.next_elem()? is .Some(e) {
+        for _i in 0..(number(e, 0)? * 60.0 + 0.5).to_u64() {
+            let t0 = std.perf.now_ns()
+            d.pass(stage.park.land, crawler.Sticks { drive: number(e, 1)?, steer: number(e, 2)? }, dt)
+            let m = crawler.Motion.of(d.sim, d.spec.fit)
+            stage.truck.model.pose(d.pose())
+            stage.truck.stand(d.root(), d.sim.quat)
+            let eye = d.cam.pass(stage.park.land, d.sim.pos, d.sim.quat, d.sim.vel, d.root(), d.spec.mount, d.spec.fit.base, wish, dt)
+            if s.opt_field("at")? is .Some(_) { eye = crawler.Eye { near: 0.05, far: 400.0, ..crawler.Eye.look(point(s, "at")?, point(s, "to")?, s.f64_or("fov", 60.0)?, w.to_f64() / h.to_f64()) } }
+            stage.live(mut d.car, m, dt, true)
+            stage.truck.dirt = [d.car.mud, d.car.dust, d.car.wet, d.car.light]
+            let t1 = std.perf.now_ns()
+            stage.frame(eye, stage.truck.lights(18.0), dt, w, h, 0, w, h)
+            live += (t1 - t0).to_f64()
+            draw += (std.perf.now_ns() - t1).to_f64()
+            n += 1
+            if n % 30 == 0 || n < 12 { let p = d.sim.pos; std.sys.Stdio.eprintln("$name ${p.x} ${p.y} ${p.z} ${d.sim.vel.length()}") }
+        }
+    }
+    std.sys.Stdio.eprintln("$name: ${live / n.to_f64() / 1000000.0} ms to drive, ${draw / n.to_f64() / 1000000.0} ms to draw, ${stage.drawn.0} triangles in ${stage.drawn.1} goes, error ${crawler.Gl.error()}")
+}
+
+fn work() needs { Egl, crawler.Gl, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Trouble, crawler.Broken, std.json.Bad, std.sys.IoError } {
+    let a = std.os.args()
+    if a.len() == 4 && a[0] == "act" { return act(a)? }
+    if a.len() > 3 && a[0] == "falls" { return falls(a)? }
+    if a.len() < 4 { fail Trouble { what: "shot <maps> <trucks> <spots.json> <out> [WxH] [map]" } }
+    let (w, h) = if a.len() > 4 { let p = a[4].split("x"); ((std.num.parse_u64(p[0]) ?? 1280).to_i32(), (std.num.parse_u64(p[1]) ?? 720).to_i32()) } else { (1280i32, 720i32) }
+    let map = if a.len() > 5 { a[5].clone() } else { "rocks" }
+    open_screen(w, h)?
+    let t0 = std.perf.now_ns()
+    let files = crawler.Files.new()
+    for f in std.sys.Fs.list(a[0])? { if f.name == "$map.bin" || f.name == "$map.hdr" || f.name == "${map}_thin.bin" || f.name.ends_with(".webp") { files.put(f.name, std.sys.Fs.read("${a[0]}/${f.name}")?) } }
+    for f in std.sys.Fs.list(a[1])? { if f.name.ends_with(".truck") { files.put(f.name, std.sys.Fs.read("${a[1]}/${f.name}")?) } }
+    let t1 = std.perf.now_ns()
+    let goods = craft.Goods.from_bytes(std.sys.Fs.read("${a[1]}/craft.bin")?)
+    let stage = crawler.Stage.build(files, map, craft.build(goods, "pickup", craft.shape_of("pickup", craft.build_of("pickup", craft.Build.new()))))?
+    crawler.Gl.finish()
+    std.sys.Stdio.eprintln("read ${ms(t0) - ms(t1)} ms, built ${ms(t1)} ms")
+    let text = std.sys.Fs.read(a[2])?
+    let all = std.json.Cursor.new(text)
+    let wide = w.to_f64() / h.to_f64()
+    let list = all
+    while list.next_elem()? is .Some(s) {
+        let name = s.field("name")?.as_str()?
+        let (truck, build) = (s.str_or("vehicle", "pickup")?, craft.Build.new())
+        if s.opt_field("build")? is .Some(b) {
+            for p in craft.parts() { if b.opt_str(p.id)? is .Some(v) { build.set(p.id, v) } }
+            for l in craft.looks() { if b.opt_str(l.id)? is .Some(v) { build.set(l.id, v) } }
+        }
+        let full = craft.build_of(truck, build)
+        let m = craft.build(goods, truck, craft.shape_of(truck, full))
+        m.thin(s.f64_or("shapes", 2.0)?.to_u64())
+        stage.fit(move m)?
+        stage.set_level(s.f64_or("level", 2.0)?.to_u64())?
+        if s.opt_field("shapes")? is .Some(n) { let look = stage.look; look.shapes = n.as_u64()?; look.plants = s.f64_or("plants", look.plants.to_f64())?.to_u64(); look.shadows = s.f64_or("shadows", look.shadows.to_f64())?.to_u64(); look.smooth = s.f64_or("smooth", look.smooth.to_f64())?.to_i32(); stage.set_look(look)? }
+        let spec = craft.spec_of(truck, full)
+        if s.opt_field("script")? is .Some(script) { drive(mut stage, s, script, spec, w, h)?; keep(w, h, "${a[3]}/$name.png")?; continue }
+        let eye = crawler.Eye { near: 0.05, far: 400.0, ..crawler.Eye.look(point(s, "at")?, point(s, "to")?, s.f64_or("fov", 60.0)?, wide) }
+        let q = s.field("pose")?
+        let place = point(s, "pose")?
+        stage.truck.stand(place, heli.Rot { x: number(q, 3)?, y: number(q, 4)?, z: number(q, 5)?, w: number(q, 6)? })
+        let light = stage.park.bright_at(place)
+        stage.truck.dirt = [0.0, 0.12, 0.0, light]
+        stage.truck.lit = s.f64_or("lamps", 0.0)?
+        for _i in 0..90u64 { stage.frame(eye, stage.truck.lights(18.0), 0.016666, w, h, 0, w, h) }
+        crawler.Gl.finish()
+        let p0 = std.perf.now_ns()
+        let cpu: f64 = 0.0
+        for _i in 0..60u64 { let c0 = std.perf.now_ns(); stage.frame(eye, stage.truck.lights(18.0), 0.016666, w, h, 0, w, h); cpu += ms(c0); crawler.Gl.finish() }
+        std.sys.Stdio.eprintln("$name: ${ms(p0) / 60.0} ms a frame, ${cpu / 60.0} ms of it on the processor, ${stage.drawn.0} triangles in ${stage.drawn.1} goes, error ${crawler.Gl.error()}")
+        keep(w, h, "${a[3]}/$name.png")?
+    }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { Egl, crawler.Gl } {
+        try { work()? } catch { Trouble { what } => std.sys.Stdio.eprintln(what), crawler.Broken { what } => std.sys.Stdio.eprintln(what), _ => std.sys.Stdio.eprintln("that didn't work: a file is missing or damaged") }
+    }
+}

@@ -1,0 +1,346 @@
+/// Driving together: talks to the server (tools/serve.py) in the same words as web/net.js.
+///
+/// It opens no connection itself. Whoever uses it does what `step` asks for, and tells what comes back:
+///   let n = net.Net.new(chance); n.server = net.server_for(page, typed); n.join(now, name, room)
+///   every frame: first `opened`, `closed` and `received` with what came in, each with the moment it did; then `sample` for
+///   everyone; then `for wish in n.step(now, .Some(net.Mine { at, state })) { .. }`, also when paused.
+/// All times are in ms and by one clock, which may start anywhere.
+///
+/// Every connection has a number, its line. It is named in `Open`, and comes back with all that is heard on it: what an
+/// old line still had to say is passed over.
+namespace net
+
+const IDLE: f64 = 250.0
+
+@derive(Copy, Eq, Show)
+pub enum Status { Off, Connecting, On, Lost }
+/// What the outside is asked to do, in this order.
+@derive(Eq, Show)
+pub enum Wish { Open { line: u64, url: str }, Close { line: u64 }, Text { line: u64, text: str }, Bytes { line: u64, bytes: Vec<u8> } }
+/// You, as the server knows you. `id` is 0 while you are not connected.
+@derive(Eq, Show)
+pub struct Me { pub id: u64 = 0, pub name: str = "", pub room: str = "" }
+pub struct Player {
+    pub id: u64,
+    pub name: str,
+    pub info: Info,
+    /// All that they said, as JSON.
+    pub said: str,
+    pub track: Track,
+}
+/// Something another player let everyone know. `data` is JSON.
+@derive(Eq, Show)
+pub struct Event { pub from: u64, pub kind: str, pub data: str }
+/// Your vehicle, and when it was like that: the time of the frame is steadier than the clock.
+@derive(Copy)
+pub struct Mine { pub at: f64, pub state: State }
+
+pub struct Net {
+    /// From `server_for`; looked at each time it connects.
+    pub server: Option<str> = .None,
+    /// How many bytes are still waiting to be sent, if the outside knows.
+    pub waiting: u64 = 0,
+    pub status: Status = .Off,
+    /// What to tell the player about it, if anything.
+    pub problem: str = "",
+    pub me: Me = Me {},
+    pub players: Vec<Player> = [],
+    /// Goes up when the status, the players or something about them changed.
+    pub changes: u64 = 0,
+    events: Vec<Event> = [],
+    out: Vec<Wish> = [],
+    dice: Dice,
+    secret: str,
+    // The connection: its number, whether there is one, and whether it is open.
+    line: u64 = 0,
+    there: bool = false,
+    open: bool = false,
+    want: Option<(str, str)> = .None,
+    info: str = "{}",
+    told: str = "",
+    tries: u64 = 0,
+    since: f64 = 0.0,
+    heard: f64 = 0.0,
+    trips: Vec<f64> = [],
+    // When to do what.
+    retry: Option<f64> = .None,
+    give_up: Option<f64> = .None,
+    beat: Option<f64> = .None,
+    tell_at: Option<f64> = .None,
+    beat_from: f64 = 0.0,
+    quiet: u64 = 0,
+    info_at: f64 = -1e18,
+    // What was sent last.
+    sent: Option<[f64; 27]> = .None,
+    next: f64 = -1e18,
+    sent_at: f64 = 0.0,
+    still_at: f64 = 0.0,
+}
+
+const GONE: str = "The connection was lost. Trying again."
+
+/// `chance`: numbers nobody can guess. They make the key that lets you take your place back after a lost connection.
+pub fn Net.new(chance: [u64; 4]) -> Net {
+    let secret = ""
+    for x in chance {
+        let v = x
+        for _i in 0..8u64 { let d = (v % 36).to_u8(); secret.push_byte(if d < 10 { '0' + d } else { 'a' + d - 10 }); v = v / 36 }
+    }
+    Net { dice: Dice.new(chance[0] ^ chance[3]), secret }
+}
+
+/// Connects, or connects anew.
+pub fn Net.join(mut n: Net, now: f64, name: str, room: str) {
+    n.drop_line()
+    n.want = .Some((name.clone(), room.clone()))
+    n.me = Me { id: 0, name: name.clone(), room: room.clone() }
+    n.tries = 0
+    n.status = .Connecting
+    n.problem = ""
+    n.dial(now)
+    if n.status is .Connecting { n.changes += 1 }
+}
+pub fn Net.leave(mut n: Net) { n.stop("") }
+/// What the others need to know to draw this vehicle. Says whether it is small enough to send: up to 4 kB as JSON.
+pub fn Net.tell_info(mut n: Net, now: f64, o: Info) -> bool { n.tell_json(now, o.to_json()) }
+/// The same for anything else, as the JSON of an object without spaces.
+pub fn Net.tell_json(mut n: Net, now: f64, json: str) -> bool {
+    if json == n.info { return true }
+    if browser_length(json) > 4000 { return false }
+    n.info = json.clone()
+    n.tell(now)
+    true
+}
+pub fn Net.rename(mut n: Net, name: str) {
+    let .Some(w) = n.want.clone() else { return }
+    if w.0 == name { return }
+    n.want = .Some((name.clone(), w.1.clone()))
+    let s = "{\"t\":\"name\",\"name\":"
+    push_quoted(mut s, name)
+    s.push("}")
+    n.say(move s)
+}
+/// Lets the others know something. `data` is JSON, or "null".
+pub fn Net.event(mut n: Net, kind: str, data: str) {
+    if !(n.status is .On) { return }
+    let s = "{\"t\":\"event\",\"kind\":"
+    push_quoted(mut s, kind)
+    s.push(",\"data\":")
+    s.push(data)
+    s.push("}")
+    n.say(move s)
+}
+/// What the others let you know since the last time.
+pub fn Net.events(mut n: Net) -> Vec<Event> { std.mem.replace(mut n.events, []) }
+/// The way to the server and back in ms, 0 until known.
+pub fn Net.ping(n: Net) -> f64 { n.half() * 2.0 }
+fn Net.half(n: Net) -> f64 {
+    if n.trips.len() == 0 { return 0.0 }
+    let least = n.trips[0]
+    for t in n.trips { least = std.f64.min(least, t) }
+    least / 2.0
+}
+fn Net.place_of(n: Net, id: u64) -> Option<u64> {
+    for i in 0..n.players.len() { if n.players[i].id == id { return .Some(i) } }
+    .None
+}
+/// A player's state for this frame, smooth and a little in the past. Call it once a frame, with the seconds that passed.
+pub fn Net.sample(mut n: Net, id: u64, dt: f64, now: f64) -> Option<State> {
+    let .Some(i) = n.place_of(id) else { return .None }
+    n.players[i].track.sample(dt, now)
+}
+/// Where a player is right now as well as can be guessed: for collisions, not to draw.
+pub fn Net.ahead(n: Net, id: u64, now: f64) -> Option<Ahead> {
+    let .Some(i) = n.place_of(id) else { return .None }
+    n.players[i].track.ahead(now, n.half())
+}
+
+// ---- The line ---------------------------------------------------------------------------------
+fn Net.say(mut n: Net, move text: str) { if n.open { n.out.push(Wish.Text { line: n.line, text }) } }
+fn Net.drop_line(mut n: Net) {
+    n.retry = .None
+    n.give_up = .None
+    n.beat = .None
+    n.tell_at = .None
+    if n.there { n.out.push(Wish.Close { line: n.line }) }
+    n.there = false
+    n.open = false
+    n.waiting = 0
+    n.players.clear()
+    n.sent = .None
+    n.me.id = 0
+}
+fn Net.lost(mut n: Net, now: f64, why: str) {
+    if n.status is .On && now - n.since > 10000.0 { n.tries = 0 }
+    n.drop_line()
+    n.status = .Lost
+    n.problem = why.clone()
+    let wait: f64 = 500.0
+    for _i in 0..std.num.min(n.tries, 10) { wait = wait * 2.0 }
+    n.tries += 1
+    n.retry = .Some(now + std.f64.min(wait, 8000.0) * (0.8 + n.dice.roll() * 0.4))
+    n.changes += 1
+}
+fn Net.stop(mut n: Net, why: str) {
+    n.want = .None
+    n.drop_line()
+    n.status = .Off
+    n.problem = why.clone()
+    n.changes += 1
+}
+fn Net.dial(mut n: Net, now: f64) {
+    let url = n.server.clone() ?? ""
+    if url.is_empty() { n.stop("Type the address of the server first."); return }
+    n.line += 1
+    n.there = true
+    n.give_up = .Some(now + 8000.0)
+    n.out.push(Wish.Open { line: n.line, url })
+}
+fn Net.failed(mut n: Net, now: f64) { n.lost(now, if n.status is .On { GONE } else { "The server does not answer. Trying again." }) }
+
+/// The connection is there.
+pub fn Net.opened(mut n: Net, line: u64) {
+    if !n.there || line != n.line || n.open { return }
+    n.open = true
+    n.told = n.info.clone()
+    let w = n.want.clone() ?? ("", "")
+    let s = "{\"t\":\"hello\",\"v\":1,\"name\":"
+    push_quoted(mut s, w.0)
+    s.push(",\"room\":")
+    push_quoted(mut s, w.1)
+    s.push(",\"info\":")
+    s.push(n.info)
+    s.push(",\"key\":")
+    push_quoted(mut s, n.secret)
+    s.push("}")
+    n.say(move s)
+}
+/// The connection is gone, or never came.
+pub fn Net.closed(mut n: Net, now: f64, line: u64) { if n.there && line == n.line { n.there = false; n.failed(now) } }
+/// The address cannot work at all. `secure`: this page came over https, which does not allow a server without it.
+pub fn Net.refused(mut n: Net, line: u64, secure: bool) {
+    if !n.there || line != n.line { return }
+    n.there = false
+    let bare = if n.server is .Some(u) { u.starts_with("ws:") } else { false }
+    n.stop(if bare && secure { "A page opened with https can only reach a server with https." } else { "That address does not work." })
+}
+/// Bytes that came in at `now`: where someone is.
+pub fn Net.received(mut n: Net, now: f64, line: u64, bytes: [u8]) {
+    if !n.there || line != n.line { return }
+    n.heard = now
+    if bytes.len() == 0 { return }
+    let .Some(i) = n.place_of(bytes[0].to_u64()) else { return }
+    if decode(bytes[1..]) is .Some(m) { n.players[i].track.push(m, now) }
+}
+/// Text that came in at `now`: who is there, and what they say.
+pub fn Net.received_text(mut n: Net, now: f64, line: u64, text: str) {
+    if !n.there || line != n.line { return }
+    n.heard = now
+    let d = try { std.json.Doc.parse(text)? } catch { _ => return }
+    n.hear(now, d.root())
+}
+fn number(m: std.json.DocNode, key: str) -> Option<u64> { if m.get(key) is .Some(x) { x.as_u64() } else { .None } }
+fn player_of(p: std.json.DocNode) -> Option<Player> {
+    let .Some(id) = number(p, "id") else { return .None }
+    .Some(Player { id, name: text_of(p, "name"), info: info_of(p.get("info")), said: raw_of(p.get("info"), "{}"), track: Track.new() })
+}
+fn Net.add(mut n: Net, move p: Player) { if n.place_of(p.id) is .Some(i) { n.players[i] = move p } else { n.players.push(move p) } }
+fn Net.hear(mut n: Net, now: f64, m: std.json.DocNode) {
+    let who = number(m, "id") ?? number(m, "from") ?? 0
+    let at = n.place_of(who)
+    let t = text_of(m, "t")
+    if t == "welcome" {
+        let .Some(all) = m.get("players") else { return }
+        n.give_up = .None
+        n.players.clear()
+        let each = all.elems()
+        while each.next(all) is .Some(p) { if player_of(p) is .Some(q) { n.add(move q) } }
+        let w = n.want.clone() ?? ("", "")
+        n.me = Me { id: who, name: if m.get("name").is_some() { text_of(m, "name") } else { w.0.clone() }, room: text_of(m, "room") }
+        n.status = .On
+        n.problem = ""
+        n.since = now
+        n.trips.clear()
+        n.pulse(now, 0)
+        if n.info != n.told { n.tell(now) }
+    } else if t == "join" {
+        let .Some(p) = m.get("player") else { return }
+        let .Some(q) = player_of(p) else { return }
+        n.add(move q)
+    } else if t == "leave" {
+        if at is .Some(i) { try { let _ = n.players.remove(i)? } catch { std.NotFound {} => () } }
+    } else if t == "info" && at.is_some() {
+        if at is .Some(i) {
+            n.players[i].info = info_of(m.get("info"))
+            n.players[i].said = raw_of(m.get("info"), "{}")
+        }
+    } else if t == "name" {
+        if who == n.me.id { n.me.name = text_of(m, "name") } else if at is .Some(i) { n.players[i].name = text_of(m, "name") }
+    } else if t == "event" {
+        if at.is_some() { n.events.push(Event { from: who, kind: text_of(m, "kind"), data: raw_of(m.get("data"), "null") }) }
+        return
+    } else if t == "pong" {
+        let .Some(x) = m.get("n") else { return }
+        n.trips.push(now - (x.as_f64() ?? now))
+        if n.trips.len() > 10 { drop_first(mut n.trips, 1) }
+        return
+    } else if t == "sorry" {
+        let why = text_of(m, "why")
+        n.stop(if why == "full" { "That room is full." } else if why == "version" { "This page and the server are not the same version. Reload the page." } else { "The server did not understand this page. Reload it." })
+        return
+    } else { return }
+    n.changes += 1
+}
+/// Tells how far away the server is, and notices when it is gone without a word.
+fn Net.pulse(mut n: Net, now: f64, quiet: u64) {
+    if quiet > 3 { n.lost(now, GONE); return }
+    let s = "{\"t\":\"ping\",\"n\":"
+    push_number(mut s, now)
+    s.push("}")
+    n.say(move s)
+    n.beat_from = now
+    n.quiet = quiet
+    n.beat = .Some(now + (if n.trips.len() < 3 { 500.0 } else { 2500.0 }))
+}
+fn Net.tell(mut n: Net, now: f64) {
+    if n.tell_at.is_some() || !(n.status is .On) || n.info == n.told { return }
+    let wait = 200.0 - (now - n.info_at)
+    // A slider being dragged.
+    if wait > 0.0 { n.tell_at = .Some(now + wait); return }
+    n.told = n.info.clone()
+    n.info_at = now
+    n.say("{\"t\":\"info\",\"info\":${n.info}}")
+}
+
+fn Net.tell_due(mut n: Net, now: f64) { if n.tell_at is .Some(t) && now >= t { n.tell_at = .None; n.tell(now) } }
+
+/// Does what is due at `now`, sends where you are if that is worth it, and says what the outside has to do. `mine` is
+/// nothing while you do not drive.
+pub fn Net.step(mut n: Net, now: f64, mine: Option<Mine>) -> Vec<Wish> {
+    if n.give_up is .Some(t) && now >= t { n.give_up = .None; n.failed(now) }
+    if n.retry is .Some(t) && now >= t { n.retry = .None; n.dial(now) }
+    // Both may be due in one frame: then the one that was due first goes first.
+    let late = if n.tell_at is .Some(t) { if n.beat is .Some(b) { b <= t } else { false } } else { false }
+    if !late { n.tell_due(now) }
+    if n.beat is .Some(t) && now >= t { n.beat = .None; n.pulse(now, if n.heard < n.beat_from { n.quiet + 1 } else { 0 }) }
+    n.tell_due(now)
+    if mine is .Some(m) { n.send(m.at, m.state) }
+    std.mem.replace(mut n.out, [])
+}
+fn Net.send(mut n: Net, time: f64, s: State) {
+    if !(n.status is .On) || !n.open { return }
+    let row = s.row()
+    for i in 0..NUMBERS { if std.f64.is_nan(row[i]) { row[i] = 0.0 } }
+    let still = if n.sent is .Some(was) { same(row, was) } else { false }
+    if still { n.still_at = time }
+    if time < n.next - 4.0 && time > n.next - 1000.0 { return }
+    if still && time - n.sent_at < IDLE - 4.0 { return }
+    // The line is stuck: old positions are no use later.
+    if n.waiting > 1000 { return }
+    let held = if n.sent.is_some() && !still && n.still_at > n.sent_at && time - n.sent_at > 1.5 * RATE { time - n.still_at } else { 0.0 }
+    n.out.push(Wish.Bytes { line: n.line, bytes: encode(s, time, held, n.half()) })
+    n.next = if std.f64.abs(time - n.next) < RATE { n.next + RATE } else { time + RATE }
+    n.sent = .Some(row)
+    n.sent_at = time
+    n.still_at = time
+}

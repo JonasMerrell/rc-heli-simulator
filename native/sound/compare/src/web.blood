@@ -1,0 +1,24 @@
+/// The same as WebAssembly, for wasm.mjs.
+namespace hear.web
+
+struct Play { s: sound.Sound, tape: hear.Tape }
+@export("h_new")
+pub fn begin(scene: [u8], rate: f64, seed: u32) -> u64 {
+    let p = Play { s: sound.Sound.new(rate), tape: hear.Tape.new(scene) }
+    p.s.seed(seed)
+    std.hot.box_new<Play>(move p)
+}
+@export("h_prepare")
+pub fn prepare(at: u64) -> u32 {
+    let p = std.hot.box_take<Play>(at)
+    let more = p.s.prepare()
+    if !more { p.tape.begin(mut p.s) }
+    std.hot.box_put<Play>(at, move p)
+    if more { 1 } else { 0 }
+}
+@export("h_frame")
+pub fn frame(at: u64) { let p = std.hot.box_take<Play>(at); p.tape.frame(mut p.s); std.hot.box_put<Play>(at, move p) }
+@export("h_mix")
+pub fn mix(at: u64, mut out: [f32]) { let p = std.hot.box_take<Play>(at); p.s.mix(mut out); std.hot.box_put<Play>(at, move p) }
+@export("h_root")
+pub fn root() {}

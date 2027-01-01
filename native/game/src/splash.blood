@@ -1,0 +1,299 @@
+/// Water that leaves the water: the sheets a wheel pushes aside, which tear into drops, what a spinning tyre throws up, the
+/// splash when it drops in, spray, and what drips off the truck afterwards. Drops that land make rings on the water or a dark
+/// spot on the ground.
+namespace crawler
+
+const DROPS: u64 = 2600
+/// The sheets: two for each wheel, each a row of water for every moment.
+const ROWS: u64 = 26
+const COLS: u64 = 8
+const LASTS: f64 = 0.19
+const STRIPS: u64 = 8
+
+@derive(Copy)
+struct Drop { p: heli.Vec3 = heli.Vec3.ZERO, v: heli.Vec3 = heli.Vec3.ZERO, size: f64 = 0.001, alpha: f64 = 0.0, mist: bool = false, light: f64 = 0.0, left: f64 = 0.0, span: f64 = 1.0, full: f64 = 0.0, seed: f64 = 0.0 }
+
+pub struct Splash {
+    drops: Vec<Drop>, next: u64
+    dice: Dice
+    bead: Program, film: Program
+    see_bead: i32, see_film: i32, now_at: i32
+    beads: Flow, films: Flow, stitches: u32
+    sent: Vec<f32>
+    /// Every corner of the sheets: where it left, how fast, and when, how far out, how far along, strength and light.
+    skin: Vec<f32>, born: Vec<f64>, full: Vec<bool>, row_of: [u64; 8], ran: [f64; 8]
+    sewn: Vec<u16>
+    now: f64
+    drip: f64, soak: f64
+    /// How many drops, from 0 to 1.
+    pub few: f64
+    /// Water fell on the truck in this frame.
+    rained: bool
+    outdoor: bool
+}
+
+const BEAD_VERT: str = r#"layout(location = 0) in vec3 position; layout(location = 1) in vec3 at; layout(location = 2) in vec4 vel; layout(location = 3) in vec4 data; out vec2 q, turn; out vec4 vData; out float vSeed, vFine, vNear;
+void main(){ vData = data; vSeed = vel.w; q = position.xy; vec4 m = viewMatrix * vec4(at, 1.); float px = -m.z * 2. / (projectionMatrix[1][1] * screen.w); vec3 v = mat3(viewMatrix) * vel.xyz; float s = length(v.xy); vec2 d = s > .02 ? v.xy / s : vec2(0., 1.); turn = d;
+  // Drops blur into streaks, as long as they fly in a 90th of a second.
+  float wide = max(data.x, px * .75), far = min(s * .0032, data.x * 5. + .0008); vFine = min(1., data.x / wide); vFine *= vFine; vNear = smoothstep(.03, .13, -m.z); if (data.z >= 2.) far = 0.;
+  m.xy += d * position.y * (wide + far) + vec2(d.y, -d.x) * position.x * wide; gl_Position = data.y > 0. && m.z < -.01 ? projectionMatrix * m : vec4(2., 2., 2., 1.); }"#
+const AIR: str = r#"layout(location = 0) out vec4 o; uniform sampler2D wColor, wFoam; uniform vec4 see; // see: colour of the air, and whether there is a picture behind it
+#define wPx screen.xy
+#define air see.rgb
+"#
+const BEAD_FRAG: str = r#"in vec2 q, turn; in vec4 vData; in float vSeed, vFine, vNear;
+void main(){ float r = dot(q, q), age = fract(vData.z), kind = floor(vData.z); if (r > 1.) discard; vec3 sky = air * vData.w; vec2 here = gl_FragCoord.xy * wPx, on = turn * q.y + vec2(turn.y, -turn.x) * q.x;
+  if (kind > 1.5) { float puff = texture(wFoam, q * .11 + vSeed * 7. + age * .05).b; float a = (1. - r) * (1. - r) * smoothstep(.2, .85, puff) * vData.y * vNear; o = vec4(sky * .8 * a, a); }
+  else {
+    // A drop is a lens that turns the picture behind it upside down.
+    float z = sqrt(1. - r), F = .04 + .4 * pow(1. - z, 3.); vec3 back = mix(sky * .4, texture(wColor, here - on * z * .05).rgb, see.w); vec3 c = mix(back, sky * (.35 + .65 * smoothstep(-.6, .7, on.y)), F) + sky * 3.2 * smoothstep(.20, .06, length(on - vec2(-.32, .42))) + sky * .35 * smoothstep(-.35, -.8, on.y) * z;
+    c = mix(sky * .95, c, vFine); float a = vData.y * mix(.75, .95, F) * smoothstep(1., .8, r) * vNear * mix(.3, 1., vFine); o = vec4(c * a, a); } }"#
+const FILM_VERT: str = r#"layout(location = 0) in vec3 position; layout(location = 1) in vec3 left; layout(location = 2) in vec4 bit; out vec4 vBit; out float vAge, vHigh; out vec3 vView; uniform float now;
+void main(){ float t = max(now - bit.x, 0.); vBit = bit; vAge = t / .19; vec3 p = position + left * t * (1. - .7 * t); p.y -= 4.9 * t * t; vHigh = p.y - position.y; vec4 m = viewMatrix * vec4(p, 1.); vView = m.xyz; gl_Position = projectionMatrix * m; }"#
+const SKIN_FRAG: str = r#"in vec4 vBit; in float vAge, vHigh; in vec3 vView;
+void main(){ if (vAge > 1.) discard; float s = vBit.y, light = fract(vBit.w) * 1.5, power = floor(vBit.w) / 100.; vec3 v = normalize(-vView), n = normalize(cross(dFdx(vView), dFdy(vView))); if (dot(n, v) < 0.) n = -n;
+  vec2 u = vec2(vBit.z * 7., s * .34 - vAge * .06); vec3 t = texture(wFoam, u).rgb, big = texture(wFoam, u * .37 + .4).rgb; vec2 bumps = vec2(texture(wFoam, u * 1.3 + .1).b, texture(wFoam, u.yx * 1.6 + .6).b) - .5; n = normalize(n + vec3(bumps * .9, 0.)); float torn = t.r * .55 + big.r * .6;
+  // It tears from the lip down and as it gets older; fingers of water stand out where it lasts longest.
+  float finger = texture(wFoam, vec2(vBit.z * 2.6, vBit.z * .7 + .2)).b; float much = 1.02 - 1.15 * vAge - (.35 + 1.1 * finger) * s * s - .35 * (1. - power) + .7 * (big.b - .5), w = .05 + fwidth(torn) * .8, whole = smoothstep(torn - w, torn + w, much) * smoothstep(0., .12, much), rim = 1. - smoothstep(.0, .2, much - torn);
+  float F = .03 + .97 * pow(1. - clamp(dot(n, v), 0., 1.), 5.); vec3 sky = air * light, back = mix(sky * .35, texture(wColor, gl_FragCoord.xy * wPx - n.xy * .035).rgb, see.w); float milk = clamp(.03 + .3 * rim + .22 * vAge + .16 * s * s, 0., .8);
+  vec3 h = normalize(v + normalize((viewMatrix * vec4(.35, .8, .3, 0.)).xyz)); vec3 c = mix(back * .93, sky * .9, milk) * (1. - F) + sky * F + sky * 2.2 * pow(max(dot(n, h), 0.), 60.); float a = whole * smoothstep(0., .25, power) * smoothstep(-.001, .004, vHigh) * smoothstep(1., .75, vAge) * smoothstep(0., .12, vAge) * mix(.8, 1., rim); o = vec4(c * a, a); }"#
+
+pub fn Splash.build(outdoor: bool) -> Splash needs { Gl } fails { Broken } {
+    let (bead, film) = (Program.make("$HEAD$BEAD_VERT", "$HEAD$AIR$BEAD_FRAG")?, Program.make("$HEAD$FILM_VERT", "$HEAD$AIR$SKIN_FRAG")?)
+    let (a, b, c) = (bead.at("see"), film.at("see"), film.at("now"))
+    // One square, and the drops as copies of it.
+    let beads = Flow { array: new_array(), buffer: new_buffer() }
+    Gl.bind_array(beads.array)
+    floats(0, 3, [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, -1.0, 1.0, 0.0, 1.0, 1.0, 0.0])
+    let _ = load_index([0u32, 1, 2, 2, 1, 3], 4)
+    Gl.bind_buffer(ARRAY, beads.buffer)
+    for p in [(1u32, 3i32, 0u64), (2, 4, 12), (3, 4, 28)] { attribute(p.0, p.1, F32, false, 44, p.2); Gl.step_attribute(p.0, 1) }
+    let films = Flow.new([(0u32, 3i32), (1, 3), (2, 4)])
+    let stitches = new_buffer()
+    Gl.bind_array(films.array)
+    Gl.bind_buffer(INDEX, stitches)
+    Gl.bind_array(0)
+    let dice = Dice { seed: 4711 }
+    let drops = Vec.filled<Drop>(DROPS, Drop {})
+    for i in 0..DROPS { drops[i].seed = dice.next() }
+    Splash {
+        drops, next: 0, dice, bead, film, see_bead: a, see_film: b, now_at: c, beads, films, stitches, sent: Vec.new<f32>(), skin: Vec.filled<f32>(STRIPS * ROWS * COLS * 10, 0.0), born: Vec.filled<f64>(STRIPS * ROWS, -9.0), full: Vec.filled<bool>(STRIPS * ROWS, false),
+        row_of: [0; 8], ran: [0.0; 8], sewn: Vec.new<u16>(), now: 0.0, drip: 0.0, soak: 0.0, few: 1.0, rained: false, outdoor,
+    }
+}
+pub fn Splash.drop(s: Splash) needs { Gl } { s.beads.drop(); s.films.drop(); Gl.drop_buffers(1, [s.stitches]); Gl.drop_program(s.bead.id); Gl.drop_program(s.film.id) }
+
+fn Splash.put(mut s: Splash, mist: bool, p: heli.Vec3, v: heli.Vec3, size: f64, alpha: f64, last: f64, light: f64) {
+    s.drops[s.next] = Drop { p, v, size, alpha, full: alpha, mist, light, left: last, span: last, seed: s.drops[s.next].seed }
+    s.next = (s.next + 1) % DROPS
+}
+/// How big a drop is: few big ones, many small ones.
+fn Splash.size(mut s: Splash) -> f64 { let r = s.dice.next(); 0.0003 + 0.0013 * r * r * r }
+/// Whole drops out of a rate: what is left over waits for the next frame.
+fn many(mut store: f64, much: f64) -> u64 { store += much; let n = std.f64.floor(store); store -= n; std.num.min(n.to_u64(), 45) }
+
+/// A row of water leaves the waterline at `p`, the outer part of it faster; rows that left one after the other hang together.
+fn Splash.peel(mut s: Splash, q: u64, p: heli.Vec3, on: heli.Vec3, out: heli.Vec3, up: f64, power: f64, light: f64, moved: f64) {
+    let row = (s.row_of[q] + 1) % ROWS
+    s.row_of[q] = row
+    s.ran[q] += moved
+    s.born[q * ROWS + row] = s.now
+    s.full[q * ROWS + row] = power > 0.02
+    let a = s.now * 23.0 + q.to_f64() * 5.0
+    let wob = 1.0 + 0.16 * std.f64.sin(a) + 0.12 * std.f64.sin(a * 2.7 + 1.0) + 0.12 * std.f64.sin(a * 5.3 + 4.0)
+    let wob2 = 1.0 + 0.14 * std.f64.sin(a * 1.6 + 2.0) + 0.1 * std.f64.sin(a * 4.1)
+    for c in 0..COLS {
+        let k = c.to_f64() / (COLS - 1).to_f64()
+        let (e, r, f) = (std.f64.pow(k, 0.8) * wob, k * wob2, 0.25 + 0.75 * k)
+        let n: [f64; 10] = [p.x, p.y, p.z, on.x * f + out.x * r, up * e, on.z * f + out.z * r, s.now, k, s.ran[q], std.f64.floor(bounded(power, 0.0, 1.0) * 100.0) + bounded(light / 1.5, 0.0, 0.98)]
+        let o = ((q * ROWS + row) * COLS + c) * 10
+        for i in 0..10u64 { s.skin[o + i] = n[i].to_f32() }
+    }
+}
+/// Hangs the rows together that are still in the air.
+fn Splash.sew(mut s: Splash) {
+    s.sewn.clear()
+    for q in 0..STRIPS { for k in 0..ROWS - 1 {
+        let r1 = (s.row_of[q] + ROWS - k) % ROWS
+        let (a, b) = (q * ROWS + r1, q * ROWS + (r1 + ROWS - 1) % ROWS)
+        if s.now - s.born[b] > LASTS { break }
+        if !s.full[a] || !s.full[b] { continue }
+        for c in 0..COLS - 1 { let (i, j) = ((a * COLS + c).to_u16(), (b * COLS + c).to_u16()); for e in [i, j, i + 1, i + 1, j, j + 1] { s.sewn.push(e) } }
+    } }
+}
+
+/// The wheels of one truck in the water; only your `own` pushes up whole sheets. Says how many are in it.
+fn Splash.wade(mut s: Splash, mut car: Car, m: Motion, land: Land, mut water: Water, dt: f64, own: bool) -> u64 {
+    let (tyre, half) = (car.fit.tyre, car.fit.half * 1.25)
+    let (ahead, side) = (m.turn.turn(v3(0.0, 0.0, -1.0)), m.turn.turn(v3(1.0, 0.0, 0.0)))
+    let going = m.vel.dot(ahead)
+    let speed = std.f64.hypot(m.vel.x, m.vel.z)
+    let light = bounded(land.light_on(m.at.x, m.at.z), 0.12, 1.3)
+    let on_deck = land.on_deck(m.at.x, m.at.z, m.at.y)
+    let go = if going < 0.0 { -1.0f64 } else { 1.0 }
+    let in_water: u64 = 0
+    let few = s.few * dt
+    for i in 0..4u64 {
+        let w = car.marks[i]
+        let turning = m.rolls[i] / car.fit.roll() * tyre
+        let spin = std.f64.abs(turning)
+        let level = if on_deck { -9.0 } else { land.water(w.c.x, w.c.z) }
+        let deep = if level > land.height(w.c.x, w.c.z, w.c.y) + 0.002 { bounded((level - (w.c.y - tyre)) / tyre, 0.0, 1.6) } else { 0.0 }
+        let was = w.deep
+        let sink = (deep - was) / dt * tyre
+        w.deep = deep
+        if deep > 0.03 {
+            in_water += 1
+            let d = 1.0 - std.num.min(deep, 1.0)
+            let reach = tyre * std.f64.sqrt(std.num.max(0.0, 1.0 - d * d))
+            let wade = soft(0.03, 0.45, deep)
+            let push = speed * wade
+            // What the tread pushes aside in front: up and out to both sides, the faster the higher.
+            if own { for k in 0..2u64 {
+                let e = if k == 0 { -1.0f64 } else { 1.0 }
+                let p = w.c.add(ahead.scale(go * reach * 0.8)).add(side.scale(e * half * 0.8))
+                s.peel(i * 2 + k, v3(p.x, level - 0.001, p.z), ahead.scale(go * push * 0.75), side.scale(e * (0.62 * push + 0.05)), 0.72 * push + 0.12, soft(0.22, 0.8, speed) * soft(0.08, 0.4, deep), light, speed * dt)
+            } }
+            for _k in 0..many(mut w.mist, (900.0 * soft(0.25, 1.2, speed) + 60.0 * soft(0.05, 0.3, speed)) * wade * few) {
+                let e = if s.dice.next() < 0.5 { -1.0f64 } else { 1.0 }
+                let fast = s.dice.next()
+                let out = (0.15 + 0.6 * fast) * push * s.dice.from(0.8, 1.2) + s.dice.from(0.0, 0.08)
+                let up = (0.1 + 0.75 * fast) * push * s.dice.from(0.8, 1.35) + 0.1
+                let (k, f) = (go * s.dice.from(-0.2, 1.0) * reach, go * s.dice.from(-0.1, 0.8) * push)
+                let (a, b) = (s.dice.from(0.6, 1.1), s.dice.from(0.6, 1.1))
+                let size = s.size()
+                s.put(false, v3(w.c.x + ahead.x * k + side.x * e * a * half, level + 0.003, w.c.z + ahead.z * k + side.z * e * b * half), v3(ahead.x * f + side.x * e * out, up, ahead.z * f + side.z * e * out), size, 1.0, 1.2, light)
+            }
+            // Drops in from above, or hits the water at speed: a crown all around.
+            if sink > 0.12 && deep - was > 0.02 {
+                let hit = bounded((sink - 0.08) * 1.6 + speed * 0.25, 0.0, 1.4)
+                for _k in 0..round(150.0 * hit * s.few).to_u64() {
+                    let t = s.dice.from(0.0, 6.283)
+                    let (c, e, out, up) = (std.f64.cos(t), std.f64.sin(t), s.dice.from(0.15, 0.6) * (0.4 + hit), s.dice.from(0.3, 1.0) * (0.35 + hit * 0.8))
+                    let size = s.size() * 1.2
+                    s.put(false, v3(w.c.x + c * reach * 0.9, level + 0.002, w.c.z + e * half * 1.2), v3(c * out + m.vel.x * 0.4, up, e * out + m.vel.z * 0.4), size, 1.0, 1.3, light)
+                }
+                water.ring(w.c.x, w.c.z, 0.02, -0.006 * hit, hit)
+            }
+        } else if own { for k in 0..2u64 { let q = i * 2 + k; s.full[q * ROWS + s.row_of[q]] = false } }
+        // What the tread carries up out of the water and lets go: straight off the tyre, so a spinning one throws high.
+        let load = std.num.max(soft(0.03, 0.4, deep), 0.35 * w.held)
+        w.held = if deep > 0.03 { 1.0 } else { std.num.max(0.0, w.held - dt * (0.25 + spin * 1.6)) }
+        let turn = if turning < 0.0 { -1.0f64 } else { 1.0 }
+        for _k in 0..many(mut w.lobs, load * (560.0 * soft(0.25, 1.8, spin) + (if deep > 0.03 { 260.0 * soft(0.15, 1.2, std.f64.abs(spin - std.f64.abs(going))) } else { 0.0 })) * few) {
+            let t = (if deep > 0.03 { std.f64.acos(bounded(1.0 - deep, -1.0, 1.0)) } else { 0.3 }) + std.f64.pow(s.dice.next(), 1.6) * 1.5
+            let (c, e, k, v) = (std.f64.cos(t), std.f64.sin(t), s.dice.from(-1.0, 1.0), turning * s.dice.from(0.75, 1.02))
+            let p = w.c.add(ahead.scale(-e * turn * tyre)).add(v3(0.0, -c * tyre, 0.0)).add(side.scale(k * half))
+            let u = ahead.scale(-c * v + going).add(v3(0.0, e * std.f64.abs(v), 0.0)).add(side.scale(k * s.dice.from(0.02, 0.14) * spin))
+            let size = s.size()
+            s.put(false, p, u, size, 1.0, 1.4, light)
+        }
+        if deep > 0.1 && speed + spin > 1.3 { for _k in 0..many(mut w.puffs, 9.0 * soft(1.3, 3.0, speed + spin) * few) {
+            let p = v3(w.c.x - ahead.x * go * tyre + s.dice.from(-0.02, 0.02), level + 0.015, w.c.z - ahead.z * go * tyre + s.dice.from(-0.02, 0.02))
+            let (up, size, last) = (s.dice.from(0.08, 0.2), s.dice.from(0.02, 0.04), s.dice.from(0.35, 0.8))
+            s.put(true, p, v3(m.vel.x * 0.3, up, m.vel.z * 0.3), size, 0.22, last, light)
+        } }
+        car.marks[i] = w
+    }
+    in_water
+}
+
+/// Your truck first, then what everything in the air does. After the wheels have found out what they stand on.
+fn Splash.pass(mut s: Splash, mut car: Car, m: Motion, land: Land, mut water: Water, mut life: Life, dt: f64) {
+    let dt = std.num.min(dt, 0.05)
+    s.rained = false
+    if dt <= 0.0 { return }
+    s.now += dt
+    let wet = s.wade(mut car, m, land, mut water, dt, true) > 0
+    let light = bounded(land.light_on(m.at.x, m.at.z), 0.12, 1.3)
+    // Out of the water it runs off the frame and the axles for a while.
+    s.soak = if wet { std.num.min(1.0, s.soak + dt * 2.0) } else { s.soak * std.f64.exp(-dt / 3.5) }
+    if car.wet < 0.03 { s.soak = 0.0 }
+    s.drip += (if wet { 0.0 } else { 75.0 * s.soak * s.soak + 2.5 * soft(0.05, 0.4, s.soak) }) * s.few * dt
+    while s.drip > 1.0 {
+        s.drip -= 1.0
+        let p = m.turn.turn(v3(s.dice.from(-1.0, 1.0) * 0.036, s.dice.from(-0.022, -0.004), s.dice.from(-0.085, 0.085))).add(m.at)
+        let v = v3(m.vel.x + s.dice.from(-0.02, 0.02), std.num.min(m.vel.y, 0.0), m.vel.z + s.dice.from(-0.02, 0.02))
+        let size = s.dice.from(0.0006, 0.0014)
+        s.put(false, p, v, size, 1.0, 1.2, light)
+    }
+    // Under a fall it drums on the roof and shoots off to all sides.
+    for f in land.falls {
+        let (u, v) = f.from_lip(m.at.x, m.at.z)
+        let top = m.at.y + car.fit.rise
+        let amount = std.num.min(f.amount, 1.5)
+        let lands = (0.24 + 0.2 * amount) * std.f64.sqrt(2.0 * std.num.max(f.top - top, 0.0) / GRAVITY)
+        if u < -0.05 || u > f.long + 0.05 || std.f64.abs(v - lands) > 0.11 || top > f.top || top < f.bottom - 0.02 { continue }
+        let hard = std.f64.sqrt(2.0 * GRAVITY * (f.top - top))
+        s.rained = true
+        s.soak = 1.0
+        for _k in 0..round(s.dice.next() + 1000.0 * amount * s.few * dt).to_u64() {
+            let k = bounded(u + s.dice.from(-0.05, 0.05), 0.0, f.long)
+            let (t, out) = (s.dice.from(0.0, 6.283), hard * s.dice.from(0.08, 0.42))
+            let p = v3(f.a[0] + f.dx * k + f.ox * lands + s.dice.from(-0.03, 0.03), top - s.dice.from(0.0, 0.012), f.a[1] + f.dz * k + f.oz * lands + s.dice.from(-0.03, 0.03))
+            let v = v3(std.f64.cos(t) * out, hard * s.dice.from(0.05, 0.3), std.f64.sin(t) * out)
+            let size = s.size()
+            s.put(false, p, v, size, 1.0, 1.0, std.num.max(light, 0.75))
+        }
+        if s.dice.next() < 26.0 * dt * s.few {
+            let p = v3(f.a[0] + f.dx * u + f.ox * lands + s.dice.from(-0.04, 0.04), top + 0.006, f.a[1] + f.dz * u + f.oz * lands + s.dice.from(-0.04, 0.04))
+            let v = v3(s.dice.from(-0.25, 0.25), s.dice.from(0.15, 0.35), s.dice.from(-0.25, 0.25))
+            let (size, last) = (s.dice.from(0.015, 0.03), s.dice.from(0.25, 0.5))
+            s.put(true, p, v, size, 0.4, last, std.num.max(light, 0.6))
+        }
+    }
+    // Everything flies, slows down in the air and lands.
+    let landed: u64 = 0
+    for i in 0..DROPS {
+        let d = s.drops[i]
+        if d.left <= 0.0 { if d.alpha != 0.0 { s.drops[i].alpha = 0.0 }; continue }
+        d.left -= dt
+        let t = bounded(1.0 - d.left / d.span, 0.0, 0.99)
+        let drag = std.f64.exp(-dt * (if d.mist { 3.0 } else { 0.0011 / d.size }))
+        d.v = v3(d.v.x * drag, d.v.y * drag - (if d.mist { 0.05 } else { GRAVITY }) * dt, d.v.z * drag)
+        d.p = d.p.add(d.v.scale(dt))
+        if d.mist { d.size += dt * 0.07; d.alpha = d.full * soft(0.0, 0.15, t) * (1.0 - t) }
+        else if d.v.y < 0.0 {
+            let (level, floor) = (land.water(d.p.x, d.p.z), land.height(d.p.x, d.p.z, d.p.y + 0.03))
+            if d.p.y < std.num.max(level, floor) {
+                d.left = 0.0
+                if landed < 14 {
+                    if level > floor + 0.002 { if d.size > 0.0007 { water.ring(d.p.x, d.p.z, 0.0065, -std.num.min(0.0024, d.size * 1.1), 0.05) } }
+                    else { life.wet_spot(d.p.x, d.p.z, d.size * s.dice.from(2.0, 3.4)) }
+                }
+                landed += 1
+            }
+        }
+        s.drops[i] = d
+    }
+    s.sew()
+}
+
+/// Draws the sheets and the drops. `color` is the picture behind them, or 0. Blending is on and nothing writes depth.
+fn Splash.draw(mut s: Splash, color: u32, foam: u32) needs { Gl } {
+    s.sent.clear()
+    for d in s.drops {
+        if d.alpha <= 0.0 { continue }
+        let kind = (if d.mist { 2.0 } else { 0.0 }) + bounded(1.0 - d.left / d.span, 0.0, 0.99)
+        add(mut s.sent, [d.p.x.to_f32(), d.p.y.to_f32(), d.p.z.to_f32(), d.v.x.to_f32(), d.v.y.to_f32(), d.v.z.to_f32(), d.seed.to_f32(), d.size.to_f32(), d.alpha.to_f32(), kind.to_f32(), d.light.to_f32()])
+    }
+    if s.sent.len() + s.sewn.len() == 0 { return }
+    let air: [f32; 3] = if s.outdoor { [0.95, 1.02, 1.12] } else { [0.62, 0.58, 0.52] }
+    let see: f32 = if color != 0 { 1.0 } else { 0.0 }
+    bind(4, FLAT, foam)
+    if color != 0 { bind(16, FLAT, color) }
+    if s.sewn.len() > 0 {
+        Gl.use_program(s.film.id)
+        Gl.set_vec4(s.see_film, air[0], air[1], air[2], see)
+        Gl.set_float(s.now_at, s.now.to_f32())
+        s.films.send(s.skin)
+        Gl.fill_u16(INDEX, size(s.sewn.len() * 2), s.sewn, STREAM)
+        Gl.draw_indexed(TRIANGLES, s.sewn.len().to_i32(), U16, size(0))
+    }
+    if s.sent.len() > 0 {
+        Gl.use_program(s.bead.id)
+        Gl.set_vec4(s.see_bead, air[0], air[1], air[2], see)
+        s.beads.send(s.sent)
+        Gl.draw_copies(TRIANGLES, 6, U16, size(0), (s.sent.len() / 11).to_i32())
+    }
+}

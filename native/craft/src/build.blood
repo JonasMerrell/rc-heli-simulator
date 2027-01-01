@@ -1,0 +1,105 @@
+/// Puts a vehicle together: body, chassis, running gear and extras.
+namespace craft
+
+/// What a body needs to know of the wheels: the openings for them, how much bigger the tyres are, and how far to draw back from them.
+struct Cut { arches: [Arch; 2], trim: f64, grow: f64, base: f64 }
+@derive(Copy)
+struct RackSpot { y: f64, z: f64, x: f64, l: f64 }
+@derive(Copy)
+struct BarSpot { y: f64, z: f64, x: f64 }
+/// lean: from flat (0) towards standing across the truck. legs: [half width, y, z] of the tubes it lies on; carrier: it hangs on one of its own.
+struct SpareSpot { at: [f64; 3], lean: f64, legs: Vec<[f64; 3]>, carrier: bool = false }
+@derive(Copy)
+struct SnorkelSpot { from: [f64; 3], foot: [f64; 3], top: [f64; 3] }
+@derive(Copy)
+struct BumperSpot { y: f64, z: f64 }
+/// Where lamps, camera and extras go on a body.
+struct Places { lamp: [f64; 3], mount: [f64; 3], rack: RackSpot, bar: Option<BarSpot>, spare: SpareSpot, snorkel: SnorkelSpot, bumper: Option<BumperSpot> }
+
+/// Millimetres: half wheelbase, half track, tyre radius and width, height of the balance point and of the axles. deck: height of the
+/// axles the chassis was drawn for. shocks: height and place of their upper ends, front and rear.
+struct Frame { base: f64, track: f64, tyre: f64, width: f64, cg: f64, axle: f64, deck: f64 = 0.0, shocks: Option<Shocks> = .None }
+fn frame_of(vehicle: str) -> Frame {
+    match vehicle {
+        "scout" => Frame { base: 59.0, track: 46.0, tyre: 29.0, width: 22.0, cg: 40.0, axle: 28.0, shocks: .Some(Shocks { front: [64.0, -50.0], rear: [66.0, 50.0] }) }
+        "buggy" => Frame { base: 77.5, track: 56.0, tyre: 36.0, width: 30.0, cg: 37.0, axle: 35.0, shocks: .Some(Shocks { x: 23.0, front: [84.0, -58.0], rear: [81.0, 58.0] }) }
+        "racer" => Frame { base: 82.5, track: 54.0, tyre: 31.0, width: 22.0, cg: 37.0, axle: 30.0, shocks: .Some(Shocks { front: [77.0, -66.0], rear: [93.0, 60.0] }) }
+        "van" => Frame { base: 72.0, track: 47.0, tyre: 30.0, width: 22.0, cg: 51.0, axle: 29.0 }
+        "crew" => Frame { base: 74.0, track: 48.5, tyre: 31.0, width: 24.0, cg: 43.0, axle: 30.0 }
+        "truggy" => Frame { base: 67.0, track: 43.5, tyre: 24.0, width: 17.0, cg: 39.0, axle: 23.0, deck: 29.0, shocks: .Some(Shocks { x: 21.0, front: [66.0, -60.0], rear: [58.0, 45.0] }) }
+        _ => Frame { base: 70.0, track: 48.5, tyre: 32.0, width: 24.5, cg: 41.0, axle: 31.0 }
+    }
+}
+/// A picture on a coat.
+fn Model.pictured(mut m: Model, move p: Picture, rough: f64, clear: bool, offset: f64 = 0.0) -> Mat {
+    m.pictures.push(p)
+    m.coat(Coat { color: ONES, rough, clear, offset, map: m.pictures.len().to_i64() - 1 })
+}
+
+/// Builds a vehicle as `shape_of` describes it; an unknown one becomes a pickup.
+pub fn build(goods: Goods, vehicle: str, look: Look) -> Model {
+    if vehicle == "tank" { return build_tank(goods, look) }
+    let (v, b, small) = (frame_of(vehicle), look.clone(), vehicle == "truggy")
+    let (grow, own): (f64, f64) = match b.size { "small" => (-3.0, 0.0), "large" => (3.0, 2.0), "huge" => (6.0, 5.0), _ => (0.0, 0.0) }
+    let lift = (if b.lift == "5" || b.lift == "5mm" { 5.0 } else { 0.0 }) + own
+    let (r, w) = (v.tyre + grow, v.width * (match b.width { "narrow" => 0.8, "wide" => 1.25, _ => 1.0 }))
+    let (track, level, up) = (v.track + (w - v.width) / 2.0, v.cg + grow + 0.75 * lift, grow + lift)
+    let m = Model.new()
+    let k = Kit.new(mut m, b, small)
+    k.letters = m.pictured(draw_letters(goods, tyre_kind(b), small), 0.95, true, -1.0)
+    if small { k.word = m.pictured(draw_word(goods), 0.7, true) } else if vehicle != "van" { k.wrap = m.pictured(draw_wrap(goods), 0.35, false) }
+    let root = m.joint(-1)
+    let mm = m.joint(root.to_i64(), 0.0, -level / 1000.0)
+    m.nodes[mm].scale = [0.001; 3]
+    // All that rides on the springs. In it a truck of any height has the measures of the plain one.
+    let sprung = m.joint(mm.to_i64(), 0.0, up)
+    let (rz, ry) = (r + 10.5 + max(0.0, grow) * 0.3 + max(0.0, w - v.width) * 0.4, max(r + 11.0 - max(0.0, -grow), v.tyre + 9.0 + lift))
+    let c = Cut { arches: [Arch { z: -v.base, y: v.axle - lift, rz, ry, p: 2.8 }, Arch { z: v.base, y: v.axle - lift, rz, ry, p: 2.8 }], trim: max(0.0, grow) * 0.8 + (if b.width == "wide" { 1.2 } else { 0.0 }), grow, base: v.base }
+    let p = Part.on(mut m, sprung.to_i64(), k)
+    let at = match vehicle { "scout" => scout(mut p, k, c), "buggy" => buggy(mut p, k, goods), "racer" => racer(mut p, k, c), "van" => van(mut p, k, c), "crew" => crew(mut p, k, c), "truggy" => truggy(mut p, k, c), _ => pickup(mut p, k, c) }
+    // Room behind the front tyres when they are turned all the way.
+    let front = max(-34.0, -(v.base - 0.71 * (r + track - v.track + 15.5 + w / 2.0)) + 1.0)
+    let dark = if small { Kit { steel: plain(0x2a2a2c, 0.32, 0.7), silver: k.black, purple: k.wire_black, brass: k.plastic, white: k.plastic, ..k.clone() } } else { k.clone() }
+    let (deck, both_ends) = (if v.deck > 0.0 { v.deck } else { v.axle }, vehicle == "buggy")
+    chassis(mut p, dark, Rails { front, base: v.base, axle0: deck, rails: !both_ends, rear: both_ends, sliders: !both_ends && !small })
+    let wheels = Wheels.new(WheelSize { r, w, rim_r: 16.8 * (v.tyre / 32.0) * (1.0 + 0.3 * grow / v.tyre), spokes: small, dusty: small })
+    running_gear(mut m, mut wheels, mm, dark, GearSize {
+        base: v.base, track, axle: v.axle + grow, axle0: deck, pin: v.track - 15.5, sprung: up, rear_steer: both_ends, shocks: v.shocks, wheel: wheels.size
+        spring: match vehicle { "racer" | "buggy" => k.orange, "crew" => k.red, _ => k.wire_black }, can: match vehicle { "scout" | "buggy" | "racer" | "van" | "crew" => k.silver, _ => k.black }
+    })
+    if b.rack { roof_rack(mut p, k, at.rack) }
+    if b.lightbar { if at.bar is .Some(q) { light_bar(mut p, k, q) } }
+    if b.spare { spare_wheel(mut p, mut m, mut wheels, k, dark, at.spare, sprung, r, w, max(0.0, grow)) }
+    if b.snorkel { snorkel(mut p, k, at.snorkel) }
+    if b.bumper { if at.bumper is .Some(q) { winch(mut p, k, q, max(0.0, grow)) } }
+    p.build(mut m)
+    m.bright = if b.lightbar { 1.5 } else { 1.0 }
+    m.lamp = [at.lamp[0] / 1000.0, (at.lamp[1] + up - level) / 1000.0, at.lamp[2] / 1000.0]
+    m.mount = [at.mount[0] / 1000.0, (at.mount[1] + up - level) / 1000.0, at.mount[2] / 1000.0]
+    let o = m.sorted()
+    o.pose(Pose {})
+    o
+}
+
+/// The wheel lies in its holder: `lean` turns it from flat (0) towards standing across the truck (90 degrees).
+fn spare_wheel(mut p: Part, mut m: Model, mut w: Wheels, k: Kit, gear: Kit, s: SpareSpot, holder: u64, r: f64, wide: f64, grow: f64) {
+    let (x, y, z, out) = (s.at[0], s.at[1], s.at[2], wide / 2.0 - (if s.carrier { 12.0 } else { 11.0 }))
+    // A bigger wheel lies lower down the slope.
+    let c: [f64; 3] = if s.carrier { [x, y + (max(0.0, r - y + 22.0) + grow * 0.4), z + out] } else { [x, y + (out * cos(s.lean) - grow * sin(s.lean)), z + (out * sin(s.lean) + grow * cos(s.lean))] }
+    let g = m.joint(holder.to_i64(), c[0], c[1], c[2])
+    m.nodes[g].turn = quat_x(s.lean)
+    let t = m.joint(g.to_i64())
+    m.nodes[t].turn = quat_z(PI / 2.0)
+    w.hang(mut m, gear, t, 1.0)
+    if s.carrier {
+        let back = z - 14.0
+        p.tube([[x - 14.0, 50.0, back], [x - 14.0, 50.0, back + 3.0], [x - 4.0, c[1] - 2.0, back + 5.0], [x + 4.0, c[1] - 2.0, back + 5.0], [x + 14.0, 50.0, back + 3.0], [x + 14.0, 50.0, back]], 1.5, k.trim)
+        p.disc(6.0, 3.0, k.trim, x, c[1], back + 5.5, .Z, 18)
+        p.rod([x, c[1], back + 5.0], [x, c[1], c[2] + 5.0], 1.6, k.steel)
+    } else {
+        for l in s.legs { p.tube([[-l[0], l[1], l[2]], [l[0], l[1], l[2]]], 1.4, k.trim) }
+        let (up, back) = (cos(s.lean), sin(s.lean))
+        p.rod([x, c[1] - up * 14.0, c[2] - back * 14.0], [x, c[1] + up * 7.0, c[2] + back * 7.0], 1.5, k.steel)
+        p.disc(3.4, 1.4, k.red, x, c[1] + up * 6.4, c[2] + back * 6.4, .Y, 14)
+    }
+}

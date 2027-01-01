@@ -1,0 +1,170 @@
+/// Its shape follows photos of clear bodies sold for trucks like these, without any badges.
+namespace craft
+
+/// Desert racer: a long pickup with wide wings, cut high over the wheels
+fn racer(mut p: Part, k: Kit, c: Cut) -> Places {
+    let z0: f64 = -107.0
+    let z1: f64 = 108.0
+    let front: Vec<Arch> = [c.arches[0], Arch { z: -108.0, y: 67.0, rz: 13.0, ry: 0.01, p: 40.0 }] // The nose is cut off level.
+    let zf = cuts(z0, -34.4, [c.arches[0]], 3.0)
+    p.all(skin(zf, { z => [[racer_width(42.0, z), min(racer_sill(z), 67.0), 0.0], [racer_width(58.0, z), 60.0, 0.0], [racer_width(70.0, z), 70.0, 0.0], [racer_width(racer_top_y(z), z) + 0.6, racer_top_y(z), 5.0], [racer_wide(z) - 15.0, racer_top_y(z) + 1.2, 5.0], [16.0, racer_hood(z), 6.0], [0.0, racer_hood(z) + 0.4, 0.0]] }, front, across: true, core: [0.0, 40.0, OPEN]), k.paint)
+    // Raised middle of the hood with a scoop.
+    p.add(sheet(14, 10, { i, j =>
+        let z = mix(-88.0, -40.0, i / 14.0)
+        let u = j / 10.0 * 2.0 - 1.0
+        let e = min(1.0, (1.0 - abs(u)) * 5.0) * min(1.0, i / 14.0 * 6.0)
+        let w = mix(9.0, 13.0, i / 14.0)
+        [u * w, racer_hood(z) + 0.2 + 1.9 * sin(e * PI / 2.0), z]
+    }, t: 0.6, core: [0.0, 40.0, OPEN]), k.paint)
+    p.add(plate(rounded([[-10.0, 0.0], [10.0, 0.0], [10.0, 2.6], [-10.0, 2.6]], 1.0), [], { u, v => [u, racer_hood(-60.0) + 2.0 + v, -60.0 - v * 0.2] }, 0.8), k.dark)
+    p.side([[-60.5, racer_hood(-60.0) + 1.0], [-60.0, racer_hood(-60.0) + 5.0], [-46.0, racer_hood(-46.0) + 2.6], [-46.0, racer_hood(-46.0)]], { _a, _b => 11.5 }, k.paint, 0.8)
+    for s in SIDES {
+        clip(mut p, k, s * 26.0, racer_hood(-88.0) - 1.0, -90.0)
+    }
+    // Doors and bed sides.
+    p.all(skin(cuts(-33.8, 24.0, [c.arches[0]], 4.0), { z => [[racer_width(42.0, z), 42.0, 0.0], [racer_width(58.0, z), 58.0, 0.0], [racer_width(66.0, z) + 0.7, 66.0, 1.5], [racer_width(83.0, z), 83.0, 2.5], [36.0, 85.0, 0.0]] }, [c.arches[0]]), k.paint)
+    p.all(skin(cuts(24.6, z1, [c.arches[1]], 4.0), { z => [[racer_width(44.0, z), racer_sill(z), 0.0], [racer_width(58.0, z), 60.0, 0.0], [racer_width(67.0, z) + 0.7, 68.0, 1.5], [racer_width(84.0, z) + 0.6, racer_top_y(z), 3.0], [racer_wide(z) - 11.0, racer_top_y(z) + 0.2, 0.0]] }, [c.arches[1]]), k.paint)
+    for s in SIDES {
+        p.add(flare(c.arches[0], { y, z => racer_width(y, z) }, [[-0.4, -0.8], [-0.4, 1.7], [2.2, 2.0], [4.2, -0.3]], s, z0: z0 + 0.5, to: 0.97, floor: 42.0), k.paint)
+        p.add(flare(c.arches[1], { y, z => racer_width(y, z) }, [[-0.4, -0.8], [-0.4, 1.7], [2.2, 2.0], [4.4, -0.3]], s, from: 0.03, z1: z1 - 0.5, floor: 44.0), k.paint)
+        p.add(liner(c.arches[0], { y, z => racer_width(y, z) }, 27.0, s, floor: 44.0, z0: z0 + 2.0), k.print)
+        p.add(liner(c.arches[1], { y, z => racer_width(y, z) }, 27.0, s, floor: 46.0, z1: z1 - 2.0), k.print)
+        p.add(plate([[24.6, 72.0], [z1, 72.0], [z1, 84.0], [24.6, 84.0]], [], { z, y => [s * (racer_wide(z) - 11.0), y, z] }, 0.8), k.inner)
+        line(mut p, k, [[s * racer_width(80.0, -31.0), 82.6, -30.0], [s * (racer_width(60.0, -31.0) + 0.1), 60.0, -30.0], [s * (racer_width(47.0, -31.0) + 0.1), 46.0, -28.0], [s * (racer_width(47.0, 15.0) + 0.1), 46.0, 14.0], [s * (racer_width(66.0, 17.0) + 0.75), 66.0, 17.0], [s * racer_width(80.0, 17.0), 82.6, 17.0]])
+        handle(mut p, k, s, racer_width(75.0, 12.0) + 0.1, 75.0, 11.0, k.black)
+        mirror(mut p, k, s, 40.0, 85.0, -22.0, 6.0, 7.0, k.black)
+        p.box(0.6, 3.0, 10.0, k.amber, s * (racer_width(75.0, -92.0) + 0.1), 75.0, -92.0, 0.0, s * 0.26)
+    }
+    // Cab with a chopped roof.
+    let z_a: f64 = -34.0
+    let yb: f64 = 84.4
+    let yt: f64 = 107.0
+    let win = rounded([[racer_foot(86.4) + 4.4, 86.4], [racer_foot(105.0) + 3.4, 105.0], [14.0, 105.0], [16.2, 86.4]], 1.6, 3)
+    for s in SIDES {
+        p.add(plate([[z_a, yb - 1.5], [racer_foot(yt), yt], [racer_back(yt), yt], [25.5, yb - 1.5]], [win.clone()], { z, y => racer_at(z, y, s) }, 1.0), k.paint)
+        pane(mut p, k, win, { z, y => [s * (racer_lean(y) + 0.1), y, z] })
+        p.rod(racer_at(racer_foot(86.4) + 11.5, 86.4, s), racer_at(racer_foot(105.0) + 9.0, 105.0, s), 0.6, k.black)
+    }
+    let wind = rounded([[-35.4, 86.2], [35.4, 86.2], [31.4, 105.4], [-31.4, 105.4]], 2.4)
+    let rear_win = rounded([[-30.0, 88.0], [30.0, 88.0], [28.0, 104.0], [-28.0, 104.0]], 2.4)
+    p.add(plate([[-racer_lean(yb - 1.0), yb - 1.0], [racer_lean(yb - 1.0), yb - 1.0], [racer_lean(yt), yt], [-racer_lean(yt), yt]], [wind.clone()], { x, y => [x, y, racer_foot(y)] }, 1.0), k.paint)
+    pane(mut p, k, wind, { x, y => [x, y, racer_foot(y) - 0.25] })
+    p.add(plate([[-racer_lean(yb - 6.0), 72.0], [racer_lean(yb - 6.0), 72.0], [racer_lean(yb), yb], [racer_lean(yt), yt], [-racer_lean(yt), yt], [-racer_lean(yb), yb]], [rear_win.clone()], { x, y => [x, y, racer_back(y)] }, 1.0), k.paint)
+    pane(mut p, k, rear_win, { x, y => [x, y, racer_back(y) + 0.3] })
+    p.add(dome(-15.5, 23.0, 35.2, 110.2, drop: 4.6, edge: 0.14, crown: 0.9), k.roof)
+    p.box(66.0, 0.8, 5.0, k.black, 0.0, 86.3, -37.6, -0.1)
+    for s in SIDES {
+        p.rod([s * 8.0 - 6.0, 87.6, -36.4], [s * 8.0 + 9.0, 95.0, -25.6], 0.45, k.black)
+    }
+    // Nose: a slim grille between square lamps, over a skid plate and tubes.
+    p.add(plate(rounded([[-39.0, 67.0], [-26.0, 61.0], [26.0, 61.0], [39.0, 67.0], [38.6, 74.0], [30.0, 77.6], [-30.0, 77.6], [-38.6, 74.0]], 1.6, 3), [], { x, y => [x, y, z0 - 0.1 + abs(x) * 0.02] }, 1.4), k.paint)
+    p.add(plate(rounded([[-24.0, 63.0], [24.0, 63.0], [24.0, 74.6], [-24.0, 74.6]], 1.2, 3), [], { x, y => [x, y, z0 - 1.6] }, 0.8), k.dark)
+    for i in steps(6) {
+        p.box(47.0, 0.7, 1.2, if i % 5.0 != 0.0 { k.black } else { k.silver }, 0.0, 63.8 + i * 2.05, z0 - 2.0)
+    }
+    for s in SIDES {
+        p.block(11.4, 9.6, 2.0, 0.8, k.black, s * 31.0, 71.6, z0 - 0.8)
+        lamp(mut p, k, s * 31.0, 71.8, z0 - 1.6, 4.1, k.silver)
+    }
+    if !k.b.bumper {
+        let z = z0 - 5.0
+        let y: f64 = 63.0
+        p.tube([[-26.0, y + 2.0, z + 5.0], [-21.0, y, z], [21.0, y, z], [26.0, y + 2.0, z + 5.0]], 1.4, k.trim)
+        p.tube([[-21.0, y, z], [-14.0, 73.5, z - 0.5], [14.0, 73.5, z - 0.5], [21.0, y, z]], 1.3, k.trim)
+        p.add(plate(rounded([[-19.0, 0.0], [19.0, 0.0], [10.0, -19.0], [-10.0, -19.0]], 1.0), [[[x + 2.1 * cos(i * 0.5236), v + 2.1 * sin(i * 0.5236)] for i in steps(12)] for (x, v) in [(-9.0f64, -7.0f64), (0.0f64, -7.0f64), (9.0f64, -7.0f64), (-4.5f64, -13.0f64), (4.5f64, -13.0f64)]], { u, v => [u, y - 2.0 + v, z - v * 0.55] }, 0.9), k.silver)
+        for s in SIDES {
+            p.rod([s * 12.0, y, z], [s * 13.0, 56.0, -92.0], 1.3, k.trim)
+        }
+    }
+    // Tail: gate, lamps, and the inside of the bed.
+    p.add(plate(rounded([[-47.0, 61.0], [47.0, 61.0], [47.4, 80.0], [46.0, 84.6], [-46.0, 84.6], [-47.4, 80.0]], 1.4, 3), [], { x, y => [x, y, z1 - 0.8] }, 1.2), k.paint)
+    p.add(plate(rounded([[-33.0, 65.0], [33.0, 65.0], [33.0, 80.0], [-33.0, 80.0]], 1.6, 3), [rounded([[-32.0, 66.0], [32.0, 66.0], [32.0, 79.0], [-32.0, 79.0]], 1.4, 3)], { x, y => [x, y, z1 + 0.4] }, 0.5), k.inner)
+    p.block(12.0, 2.2, 1.4, 0.5, k.black, 0.0, 81.0, z1 + 0.6)
+    for s in SIDES {
+        p.block(5.0, 13.0, 1.6, 0.6, k.tail, s * 41.0, 72.5, z1 + 0.7)
+        p.box(4.0, 2.6, 0.5, k.white, s * 41.0, 69.0, z1 + 1.6)
+    }
+    p.add(plate([[-36.0, 25.0], [36.0, 25.0], [36.0, 106.0], [-36.0, 106.0]], [[[14.0, 60.0], [35.4, 60.0], [35.4, 105.0], [14.0, 105.0]], [[-35.4, 60.0], [-14.0, 60.0], [-14.0, 105.0], [-35.4, 105.0]]], { x, z => [x, 71.0, z] }, 1.0), k.print)
+    for i in steps(9) {
+        p.box(1.2, 0.8, 34.0, k.black, -28.0 + i * 7.0, 71.9, 42.0)
+    }
+    p.block(24.0, 13.0, 16.0, 1.4, k.silver, 0.0, 78.6, 40.0)
+    p.disc(3.4, 1.4, k.black, 5.0, 85.6, 40.0, .Y, 18)
+    for s in SIDES {
+        p.box(2.0, 13.4, 16.6, k.black, s * 8.0, 78.6, 40.0)
+    }
+    battery(mut p, k, 0.0, 64.0, 74.0)
+    // Bed cage: tall hoop behind the cab, legs running back beside the long shocks.
+    for s in SIDES {
+        p.tube([[s * 31.0, 71.0, 28.0], [s * 30.0, 105.0, 28.0], [s * 24.0, 109.0, 28.0]], 1.7, k.trim)
+        p.tube([[s * 29.6, 104.0, 28.5], [s * 27.0, 91.0, 66.0], [s * 26.0, 71.0, 103.0]], 1.6, k.trim)
+        p.tube([[s * 27.0, 91.0, 66.0], [s * 28.0, 71.0, 62.0]], 1.5, k.trim)
+        p.rod([s * 30.0, 88.0, 28.0], [s * 27.0, 91.0, 66.0], 1.3, k.trim)
+    }
+    p.tube([[-24.0, 109.0, 28.0], [24.0, 109.0, 28.0]], 1.7, k.trim)
+    p.tube([[-27.0, 91.0, 66.0], [27.0, 91.0, 66.0]], 1.6, k.trim)
+    p.rod([-30.0, 72.0, 28.0], [29.6, 104.0, 28.0], 1.3, k.trim)
+    p.rod([30.0, 72.0, 28.0], [-29.6, 104.0, 28.0], 1.3, k.trim)
+    p.rod([-29.4, 103.4, 30.0], [26.8, 91.4, 65.0], 1.3, k.trim)
+    p.rod([29.4, 103.4, 30.0], [-26.8, 91.4, 65.0], 1.3, k.trim)
+    if !k.b.lightbar {
+        for x in [-15.0f64, 0.0, 15.0] {
+            p.rod([x, 109.0, -9.0], [x, 112.0, -11.0], 1.0, k.black)
+            p.disc(4.4, 4.0, k.black, x, 115.0, -12.0, .Z, 20, 3.0)
+            lamp(mut p, k, x, 115.0, -14.2, 3.9, k.black)
+        }
+    }
+    // Inside.
+    p.box(70.0, 1.2, 52.0, k.print, 0.0, 62.0, -4.0)
+    p.box(70.0, 24.0, 1.0, k.print, 0.0, 74.0, -33.0)
+    wheel_and_dash(mut p, k, -16.0, 84.0, -25.0, 34.0)
+    for s in SIDES {
+        seat(mut p, k, s * 16.0, 70.0, -2.0, if s < 0.0 { k.red } else { k.cloth }, 1.0)
+    }
+    driver(mut p, k, -16.0, 72.0, 0.0, k.orange)
+    for s in SIDES {
+        p.tube([[s * 33.0, 63.0, 14.0], [s * 31.0, 104.0, 14.0]], 1.2, k.trim)
+    }
+    p.tube([[-31.0, 104.0, 14.0], [31.0, 104.0, 14.0]], 1.2, k.trim)
+    Places {
+        lamp: [0.0, 70.4, -110.0]
+        mount: [0.0, 97.0, -46.0]
+        rack: RackSpot { y: 110.8, z: 4.0, x: 29.0, l: 18.0 }
+        bar: .Some(BarSpot { y: 109.6, z: -12.0, x: 27.0 })
+        spare: SpareSpot { at: [0.0, 97.0, 82.0], lean: 0.49, legs: [[26.4, 82.6, 81.0], [26.8, 88.0, 71.0]] }
+        snorkel: SnorkelSpot { from: [41.0, 81.0, -46.0], foot: [41.6, 85.4, -35.0], top: [36.4, 110.0, -13.0] }
+        bumper: .Some(BumperSpot { y: 55.0, z: -111.0 })
+    }
+}
+fn racer_wide(x: f64) -> f64 {
+    let z0 = -107.0f64
+    let z1 = 108.0f64
+    curve([[z0, 39.0], [-98.0, 46.0], [-82.0, 50.5], [-60.0, 48.5], [-40.0, 42.5], [-28.0, 41.5], [22.0, 41.5], [38.0, 44.0], [62.0, 50.0], [84.0, 51.5], [z1, 47.5]], x)
+}
+fn racer_top_y(x: f64) -> f64 {
+    let z0 = -107.0f64
+    let z1 = 108.0f64
+    curve([[z0, 75.0], [-98.0, 79.0], [-80.0, 81.5], [-40.0, 83.0], [z1, 84.5]], x)
+}
+fn racer_hood(x: f64) -> f64 {
+    let z0 = -107.0f64
+    curve([[z0, 77.5], [-96.0, 81.5], [-70.0, 84.5], [-34.0, 88.0]], x)
+}
+fn racer_sill(x: f64) -> f64 { curve([[-60.0, 60.0], [-40.0, 42.0], [26.0, 42.0], [44.0, 46.0], [104.0, 60.0]], x) }
+fn racer_width(y: f64, z: f64) -> f64 { racer_wide(z) - max(0.0, 62.0 - y) * 0.09 - max(0.0, y - 74.0) * 0.12 }
+fn racer_lean(y: f64) -> f64 {
+    let yb = 84.4f64
+    39.6 - (y - yb) * 0.25
+}
+fn racer_foot(y: f64) -> f64 {
+    let z_a = -34.0f64
+    let yb = 84.4f64
+    let yt = 107.0f64
+    mix(z_a, -12.5, (y - yb) / (yt - yb))
+}
+fn racer_back(y: f64) -> f64 {
+    let yb = 84.4f64
+    let yt = 107.0f64
+    mix(25.5, 20.5, (y - yb) / (yt - yb))
+}
+fn racer_at(z: f64, y: f64, s: f64) -> [f64; 3] { [s * racer_lean(y), y, z] }

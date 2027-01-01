@@ -1,0 +1,6 @@
+/// Settings, buttons and the menu, without drawing calls.
+Package {
+    name: "menu"
+    src: "src"
+    entry: "menu.root"
+}

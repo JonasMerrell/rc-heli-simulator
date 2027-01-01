@@ -1,0 +1,46 @@
+/// For meet.mjs: drives round and tells where it saw the others. `wire.meet address name room seconds`
+namespace wire.meet
+
+/// The same way as in meet.mjs, by the clock on the wall. `k` shifts it.
+fn place(t: f64, k: f64) -> [f64; 3] { [3.0 * std.f64.sin(0.55 * t + k), 0.0, 3.0 * std.f64.cos(0.43 * t + k)] }
+
+pub fn main() fails { std.sys.IoError, std.os.Errno } { provide { std.sys.Host, wire.Live } {
+    let a = std.os.args()
+    let end = wire.now_ms() + (std.num.parse_f64(a[3]) ?? 5.0) * 1000.0
+    let r = std.sys.Random.bytes(32)?
+    let n = net.Net.new([word(r, 0), word(r, 8), word(r, 16), word(r, 24)])
+    n.server = net.server_for("", a[0])
+    let w = wire.Wire.new()
+    defer w.close()
+    let _ = n.tell_info(wire.now_ms(), net.Info { truck: "scout", build: [net.Choice { part: "motor", option: "speed" }], map: "rocks" })
+    n.join(wire.now_ms(), a[1], a[2])
+    let others = net.Others.new()
+    let gone = Vec.new<u64>()
+    let was = wire.now_ms()
+    let last = net.Status.Off
+    while wire.now_ms() < end {
+        let now = wire.now_ms()
+        w.pour(mut n)
+        if n.status != last { last = n.status; std.sys.Stdio.write_out("# ${n.status} ${n.problem} ${n.me.name}\n")? }
+        for g in others.greet(n) { std.sys.Stdio.write_out("# ${g.note}\n")? }
+        if others.to_build(n, "rocks", mut gone) is .Some(o) { others.fitted(o.id, net.Body {}) }
+        others.update(mut n, (now - was) / 1000.0, now, "rocks", [0.0, 0.0, 0.0])
+        was = now
+        let wall = std.sys.Clock.wall().ns.to_f64() / 1000000000.0
+        for o in others.all {
+            if !o.seen { continue }
+            if n.ahead(o.id, now) is .Some(h) { std.sys.Stdio.write_out("${o.name} $wall ${o.state.pos[0]} ${o.state.pos[2]} ${h.pos[0]} ${h.pos[2]} ${n.ping()}\n")? }
+        }
+        let (p, q) = (place(wall, 2.0), place(wall + 0.001, 2.0))
+        let vel = [(q[0] - p[0]) * 1000.0, 0.0f64, (q[2] - p[2]) * 1000.0]
+        w.send(n.step(now, .Some(net.Mine { at: now, state: net.State { pos: p, vel, flags: net.LAMPS } })))
+        std.sys.Clock.sleep(std.time.millis(16))
+    }
+    std.sys.Stdio.write_out("# ${n.status} at the end\n")?
+    n.leave()
+    w.send(n.step(wire.now_ms(), .None))
+} }
+fn word(b: [u8], at: u64) -> u64 {
+    let r = std.bytes.Reader.new(b[at..])
+    r.u64_le() ?? 0
+}

@@ -1,0 +1,175 @@
+/// Thinned vehicles: fewer triangles, and still whole.
+namespace craft
+
+/// The shapes that aren't made from numbers, wherever the tests are started.
+fn goods_here() -> Goods needs { std.sys.Fs } {
+    for at in ["data/craft.bin", "craft/data/craft.bin", "native/craft/data/craft.bin"] {
+        let bytes = try { std.sys.Fs.read(at)? } catch { _ => Vec.new<u8>() }
+        if bytes.len() > 0 { return Goods { bytes } }
+    }
+    Goods { bytes: [] }
+}
+fn told_of(list: str) -> Build {
+    let b = Build.new()
+    for q in list.split(" ") { let w = q.split("="); if w.len() == 2 { b.set(w[0], w[1]) } }
+    b
+}
+fn number_of(s: Shape) -> u64 { (if s.idx.len() > 0 { s.idx.len() } else { s.p.len() / 3 }) / 3 }
+fn box_around(s: Shape) -> [[f64; 3]; 2] {
+    let (a, b): ([f64; 3], [f64; 3]) = ([1e300; 3], [-1e300; 3])
+    for i in 0..s.p.len() / 3 { let p = at3(s.p, i); for k in 0..3u64 { a[k] = min(a[k], p[k]); b[k] = max(b[k], p[k]) } }
+    [a, b]
+}
+fn all_real(v: [f32]) -> bool { for x in v { if !(x.to_f64() > -1e9 && x.to_f64() < 1e9) { return false } }; true }
+fn same(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].to_bits() != b[i].to_bits() { return false } }
+    true
+}
+/// Triangles that look away from the side of one of their corners, and those without any area.
+fn wrong_way(s: Shape, stretch: [f64; 3]) -> [u64; 2] {
+    let o: [u64; 2] = [0, 0]
+    for t in 0..number_of(s) {
+        let c = [if s.idx.len() > 0 { s.idx[t * 3 + k].to_u64() } else { t * 3 + k } for k in 0..3u64]
+        let p = [[at3(s.p, i)[0] * stretch[0], at3(s.p, i)[1] * stretch[1], at3(s.p, i)[2] * stretch[2]] for i in c]
+        let side = cross(less(p[1], p[0]), less(p[2], p[0]))
+        if long(side) < 1e-9 { o[1] += 1; continue }
+        let away = false
+        for i in c { let n = at3(s.n, i); if dot(side, [n[0] / stretch[0], n[1] / stretch[1], n[2] / stretch[2]]) < 0.0 { away = true } }
+        if away { o[0] += 1 }
+    }
+    o
+}
+
+/// Says what is wrong with a thinned vehicle; "" if nothing is.
+fn trouble(goods: Goods, vehicle: str, parts: str, level: u64) -> str {
+    let look = shape_of(vehicle, build_of(vehicle, told_of(parts)))
+    let (old, m) = (build(goods, vehicle, look), build(goods, vehicle, look))
+    m.thin(level)
+    let who = "$vehicle $parts, level $level"
+    if m.shapes.len() != old.shapes.len() || m.nodes.len() != old.nodes.len() { return "$who: parts are missing" }
+    let (before, after) = (0u64, 0u64)
+    for i in 0..m.shapes.len() {
+        let (kind, stretch, used, _) = old.role(i)
+        let (a, b) = (number_of(old.shapes[i]), number_of(m.shapes[i]))
+        let at = "$who, shape $i"
+        if !used || a == 0 || b == 0 { return "$at: empty" }
+        if b > a { return "$at: $b triangles instead of $a" }
+        let n = m.shapes[i].p.len() / 3
+        if !all_real(m.shapes[i].p) || !all_real(m.shapes[i].n) || !all_real(m.shapes[i].color) || !all_real(m.shapes[i].surf) { return "$at: not a number" }
+        if m.shapes[i].n.len() != n * 3 || m.shapes[i].idx.len() % 3 != 0 { return "$at: lengths" }
+        if m.shapes[i].color.len() != (if old.shapes[i].color.len() > 0 { n * 3 } else { 0 }) || m.shapes[i].surf.len() != (if old.shapes[i].surf.len() > 0 { n * 2 } else { 0 }) { return "$at: lengths" }
+        if old.shapes[i].link.len() > 0 || old.shapes[i].uv.len() > 0 {
+            if a != b || !same(old.shapes[i].p, m.shapes[i].p) || !same(old.shapes[i].n, m.shapes[i].n) || !same(old.shapes[i].uv, m.shapes[i].uv) || !same(old.shapes[i].link, m.shapes[i].link) { return "$at: a belt or a picture has changed" }
+            continue
+        }
+        before += a
+        after += b
+        let used_up = Vec.filled<bool>(n, false)
+        for q in m.shapes[i].idx { if q.to_u64() >= n { return "$at: no corner $q" }; used_up[q.to_u64()] = true }
+        for q in used_up { if !q { return "$at: a corner is left over" } }
+        let (was, now) = (wrong_way(old.shapes[i], stretch), wrong_way(m.shapes[i], stretch))
+        if now[0] > was[0] { return "$at: ${now[0]} triangles look the wrong way, not ${was[0]}" }
+        if now[1] > 0 { return "$at: ${now[1]} triangles without area" }
+        let (far, x, y) = (slack_of(level).far[kind], box_around(old.shapes[i]), box_around(m.shapes[i]))
+        for e in 0..2u64 { for k in 0..3u64 { if abs(x[e][k] - y[e][k]) * stretch[k] > far + 1e-4 { return "$at: ${abs(x[e][k] - y[e][k]) * stretch[k]} mm smaller" } } }
+    }
+    // Without what has to stay as it is.
+    let share = after.to_f64() / before.to_f64()
+    if share > (if level == 1 { 0.8 } else { 0.65 }) { return "$who: still $after of $before triangles" }
+    ""
+}
+const EXTRAS: str = "rack=yes lightbar=yes spare=yes snorkel=yes bumper=yes weights=brass"
+/// Both levels of each of a list of `vehicle|parts`.
+fn troubles(list: [str]) -> str needs { std.sys.Fs } {
+    let goods = goods_here()
+    if goods.bytes.len() == 0 { return "data/craft.bin is missing" }
+    for q in list { for level in [1u64, 0] {
+        let w = q.split("|")
+        let t = trouble(goods, w[0], w[1], level)
+        if t != "" { return t }
+    } }
+    ""
+}
+test "pickup and scout, plain and with everything" { provide { std.sys.Host } { assert troubles(["pickup|tyres=mud", "pickup|$EXTRAS tyres=trail size=huge", "scout|tyres=mud", "scout|$EXTRAS tyres=sticky finish=gloss"]) == "" } }
+test "buggy and racer, plain and with everything" { provide { std.sys.Host } { assert troubles(["buggy|tyres=mud", "buggy|$EXTRAS tyres=studs", "racer|tyres=trail", "racer|$EXTRAS tyres=paddle size=small"]) == "" } }
+test "van and crew cab, plain and with everything" { provide { std.sys.Host } { assert troubles(["van|tyres=trail", "van|$EXTRAS tyres=slick width=wide", "crew|tyres=trail", "crew|$EXTRAS tyres=studs lift=5mm"]) == "" } }
+test "truggy and tank, plain and with everything" { provide { std.sys.Host } { assert troubles(["truggy|tyres=trail", "truggy|$EXTRAS tyres=mud rims=heat", "tank|top=turret", "tank|top=lid"]) == "" } }
+test "every tyre in every size" { provide { std.sys.Host } { assert troubles(["pickup|rims=heat tyres=mud size=small", "pickup|tyres=sticky size=large width=wide", "pickup|tyres=paddle size=huge", "pickup|tyres=studs width=narrow", "pickup|tyres=slick size=large", "truggy|tyres=paddle", "truggy|tyres=slick rims=silver", "truggy|tyres=sticky size=huge"]) == "" } }
+test "level 2 leaves a vehicle as it is, and thinning always ends the same" {
+    provide { std.sys.Host } {
+        let goods = goods_here()
+        let look = shape_of("truggy", build_of("truggy", Build.new()))
+        let (a, b, c) = (build(goods, "truggy", look), build(goods, "truggy", look), build(goods, "truggy", look))
+        b.thin(2)
+        for i in 0..a.shapes.len() { assert same(a.shapes[i].p, b.shapes[i].p) && a.shapes[i].idx.len() == b.shapes[i].idx.len() }
+        b.thin(0)
+        c.thin(0)
+        for i in 0..b.shapes.len() { assert same(b.shapes[i].p, c.shapes[i].p) && b.shapes[i].idx == c.shapes[i].idx }
+    }
+}
+
+fn shape_from(move g: Geo) -> Shape { Shape { p: g.p, n: g.n, uv: [], color: [], surf: [], link: [], idx: g.idx } }
+/// How many edges have no triangle on their other side.
+fn open_edges(s: Shape) -> u64 {
+    let w = weave(Shape { p: s.p.clone(), n: s.n.clone(), uv: [], color: [], surf: [], link: [], idx: s.idx.clone() }, ONES, 0.1, slack_of(1))
+    let sides = Map.new<u64, i64>()
+    for t in 0..w.live.len() { if w.live[t] { for k in 0..3u64 {
+        let (a, b) = (w.at[t * 3 + k].to_u64(), w.at[t * 3 + (k + 1) % 3].to_u64())
+        let (key, d): (u64, i64) = if a < b { (a * 1000000 + b, 1) } else { (b * 1000000 + a, -1) }
+        sides.insert(key, (sides.get(key) ?? 0) + d)
+    } } }
+    let n: u64 = 0
+    for key in sides.keys() { if (sides.get(key) ?? 0) != 0 { n += 1 } }
+    n
+}
+/// The furthest that a corner of `a` is from the surface of `b`.
+fn furthest_from(a: Shape, b: Shape) -> f64 {
+    let o: f64 = 0.0
+    for i in 0..a.p.len() / 3 {
+        let (p, d) = (at3(a.p, i), 1e300f64)
+        for t in 0..b.idx.len() / 3 {
+            let (x, y, z) = (at3(b.p, b.idx[t * 3].to_u64()), at3(b.p, b.idx[t * 3 + 1].to_u64()), at3(b.p, b.idx[t * 3 + 2].to_u64()))
+            d = min(d, long(less(blend(nearest(p, x, y, z), x, y, z), p)))
+        }
+        o = max(o, d)
+    }
+    o
+}
+test "round solids stay closed, near to what they were, and round" {
+    for level in [1u64, 0] { for far in [0.2f64, 0.6] {
+        for g in [sphere(6.0, 24, 16), cylinder(5.0, 3.0, 20.0, 32), torus(12.0, 3.0, 16, 48), cylinder(1.4, 1.4, 30.0, 12)] {
+            let old = shape_from(g.clone())
+            let new = thinner(shape_from(g.clone()), ONES, far, slack_of(level), false)
+            assert new.idx.len() < old.idx.len()
+            assert new.idx.len() >= 12 * 3
+            assert open_edges(old) == 0
+            assert open_edges(new) == 0
+            assert furthest_from(old, new) <= far + 1e-6
+            assert wrong_way(new, ONES)[0] == 0
+        }
+    } }
+}
+test "colours keep their borders" {
+    // A flat strip, red on the left and green on the right, cut into small fields.
+    let (g, color) = (Geo.new(400), Vec.new<f32>())
+    for i in 0..10u64 { for j in 0..10u64 {
+        let (x, y, from) = (i.to_f64(), j.to_f64(), g.count())
+        for q in [[x, y], [x + 1.0, y], [x + 1.0, y + 1.0], [x, y + 1.0]] {
+            g.corner([q[0], q[1], 0.0], [0.0, 0.0, 1.0])
+            for v in (if i < 4 { [1.0f32, 0.0f32, 0.0f32] } else { [0.0f32, 1.0f32, 0.0f32] }) { color.push(v) }
+        }
+        g.tri(from, from + 1, from + 2)
+        g.tri(from, from + 2, from + 3)
+    } }
+    let n = thinner(Shape { p: g.p, n: g.n, uv: [], color, surf: [], link: [], idx: g.idx }, ONES, 0.3, slack_of(0), false)
+    let (red, green) = (0.0f64, 0.0f64)
+    for t in 0..n.idx.len() / 3 {
+        let (a, b, c) = (n.idx[t * 3].to_u64(), n.idx[t * 3 + 1].to_u64(), n.idx[t * 3 + 2].to_u64())
+        let size = long(cross(less(at3(n.p, b), at3(n.p, a)), less(at3(n.p, c), at3(n.p, a)))) / 2.0
+        if n.color[a * 3] > 0.5f32 { red += size } else { green += size }
+        assert n.color[a * 3] == n.color[b * 3] && n.color[b * 3] == n.color[c * 3]
+    }
+    assert n.idx.len() / 3 < 30
+    assert abs(red - 40.0) < 1e-6 && abs(green - 60.0) < 1e-6
+}

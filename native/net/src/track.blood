@@ -1,0 +1,223 @@
+/// Follows one vehicle through the messages that come in, and works out where it is in between and just after them.
+/// Times are in ms; the sender's clock may differ from ours.
+namespace net
+
+const RATE: f64 = 33.333333333333336
+const STALE: f64 = 3000.0
+
+@derive(Copy)
+struct Snap { t: f64, row: [f64; 27], jump: bool = false }
+/// How late a message was, and when that was.
+@derive(Copy)
+struct Late { at: f64, by: f64 }
+/// What is still shown beside the newest guess, after a guess turned out wrong.
+@derive(Copy)
+struct Off { pos: [f64; 3], quat: [f64; 4], row: [f64; 27] }
+
+pub struct Track {
+    snaps: Vec<Snap> = Vec.new<Snap>(),
+    late: Vec<Late> = Vec.new<Late>(),
+    clock: f64 = 0.0,
+    lag: f64 = 0.0,
+    base: f64 = 0.0,
+    delay: f64 = 80.0,
+    gap: f64 = RATE,
+    play: Option<f64> = .None,
+    heard: f64 = -1e18,
+    asked: f64 = 0.0,
+    acc: [f64; 3] = [0.0, 0.0, 0.0],
+    off: Option<Off> = .None,
+}
+/// Where someone is right now as well as can be guessed.
+@derive(Copy, Show)
+pub struct Ahead { pub pos: [f64; 3], pub quat: [f64; 4], pub vel: [f64; 3], pub omega: [f64; 3] }
+
+/// How far ahead it is guessed when nothing came for `ms`: all of it at first, then ever less, never more than 200 ms.
+fn reach(ms: f64) -> f64 { if ms < 120.0 { std.f64.max(ms, 0.0) } else { 200.0 - 80.0 * std.f64.exp((120.0 - ms) / 80.0) } }
+
+pub fn Track.new() -> Track { Track {} }
+/// How far behind the quickest message the picture runs, in ms.
+pub fn Track.delay(k: Track) -> f64 { k.delay }
+
+/// Where it was at `t`, or will be if that has not come in yet.
+fn Track.at(k: Track, t: f64) -> [f64; 27] {
+    let i = k.snaps.len() - 1
+    let last = k.snaps[i]
+    if t >= last.t { return k.guess(last.row, reach(t - last.t) / 1000.0) }
+    while i > 0 && k.snaps[i - 1].t > t { i -= 1 }
+    if i == 0 { return k.snaps[0].row }
+    let (a, b) = (k.snaps[i - 1], k.snaps[i])
+    if b.jump { return a.row }
+    let h = (b.t - a.t) / 1000.0
+    let f = (t - a.t) / 1000.0 / h
+    // The speed at both ends bends the path, but not beyond where it went: it may have hit something in between.
+    let (pa, va, vb) = (three(a.row, POS), three(a.row, VEL), three(b.row, VEL))
+    let move_by = plus(three(b.row, POS), pa, -1.0)
+    let far = 3.0 * long(move_by)
+    let ka = std.f64.min(1.0, far / some(long(va) * h))
+    let kb = std.f64.min(1.0, far / some(long(vb) * h))
+    let e = f * f * (3.0 - 2.0 * f)
+    let u = f * (1.0 - f) * (1.0 - f) * h * ka
+    let v = f * f * (f - 1.0) * h * kb
+    let r = a.row
+    for n in 0..3u64 { r[n] = pa[n] + move_by[n] * e + va[n] * u + vb[n] * v }
+    put4(mut r, slerp(four(a.row), four(b.row), f))
+    for n in VEL..13 { r[n] = a.row[n] + (b.row[n] - a.row[n]) * f }
+    for n in LINES { r[n] = a.row[n] + (b.row[n] - a.row[n]) * f }
+    for p in ANGLES {
+        let (n, by) = p
+        let rolled = if n == TURRET { 0.0f64 } else { (a.row[by] + b.row[by]) / 2.0 * h }
+        r[n] = a.row[n] + (rolled + wrap(b.row[n] - a.row[n] - rolled)) * f
+    }
+    r
+}
+fn some(x: f64) -> f64 { if x == 0.0 { 1.0 } else { x } }
+fn Track.guess(k: Track, a: [f64; 27], s: f64) -> [f64; 27] {
+    if s == 0.0 { return a }
+    let (vel, acc) = (three(a, VEL), k.acc)
+    let slowing = dot(vel, acc)
+    // Brakes to a stop, not into reverse.
+    let far = if slowing < 0.0 { std.f64.min(s, -dot(vel, vel) / slowing) } else { s }
+    let goes = if far < s { 0.0f64 } else { 1.0f64 }
+    let r = a
+    for i in 0..3u64 {
+        r[i] = a[i] + vel[i] * far + acc[i] * far * far / 2.0
+        r[VEL + i] = (vel[i] + acc[i] * far) * goes
+    }
+    put4(mut r, spun(four(a), three(a, OMEGA), s))
+    for p in ANGLES { if p.0 != TURRET { r[p.0] = a[p.0] + a[p.1] * s } }
+    r
+}
+/// What is shown now, before something changes that. The picture must not jump then: `blend` keeps the difference and lets it fade.
+fn Track.shown(k: Track) -> Option<[f64; 27]> {
+    if k.snaps.len() == 0 { return .None }
+    match k.play { .Some(t) => .Some(k.at(t)), .None => .None }
+}
+fn Track.blend(mut k: Track, was: Option<[f64; 27]>) {
+    let .Some(old) = was else { return }
+    let .Some(t) = k.play else { return }
+    let now = k.at(t)
+    if old == now { return }
+    let d = plus(three(old, POS), three(now, POS), -1.0)
+    if long(d) > (if k.snaps[k.snaps.len() - 1].jump { 0.5 } else { 1.5 }) { k.off = .None; return }
+    let o = k.off ?? Off { pos: [0.0, 0.0, 0.0], quat: ONE, row: [0.0; 27] }
+    let q = four(now)
+    o.pos = plus(o.pos, d, 1.0)
+    o.quat = mul(o.quat, mul(four(old), [-q[0], -q[1], -q[2], q[3]]))
+    for n in LINES { o.row[n] = o.row[n] + old[n] - now[n] }
+    for p in ANGLES { o.row[p.0] = wrap(o.row[p.0] + old[p.0] - now[p.0]) }
+    k.off = .Some(o)
+}
+
+/// A message that came in at `now`.
+pub fn Track.push(mut k: Track, m: Message, now: f64) {
+    let last: Option<Snap> = if k.snaps.len() > 0 { .Some(k.snaps[k.snaps.len() - 1]) } else { .None }
+    // The sender's clock starts again after five days.
+    let t = if last.is_some() { k.clock + round((m.time - k.clock) * 10.0).to_i64().to_i32().to_f64() / 10.0 } else { m.time }
+    if last is .Some(l) && (t > l.t + 1000.0 || t < l.t - 1000.0) {
+        k.snaps.clear()
+        k.late.clear()
+        k.play = .None
+        k.off = .None
+        last = .None
+    }
+    if last is .Some(l) && t <= l.t { return }
+    k.clock = t
+    k.heard = now
+    k.lag = m.lag
+    let s = Snap { t, row: m.state.row() }
+    // How late messages are, counted from the quickest of the last six seconds.
+    k.late.push(Late { at: now, by: now - t })
+    let gone: u64 = 0
+    while k.late.len() - gone > 200 || k.late[gone].at < now - 6000.0 { gone += 1 }
+    drop_first(mut k.late, gone)
+    let by = Vec.with_capacity<f64>(k.late.len())
+    for x in k.late { by.push(x.by) }
+    by.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    k.base = by[0]
+    if last is .Some(l) && t - l.t < 80.0 { k.gap = k.gap + (t - l.t - k.gap) * 0.1 }
+    k.delay = bound(k.gap + by[std.f64.floor((by.len() - 1).to_f64() * 0.9).to_u64()] - k.base + 6.0, 50.0, 120.0)
+
+    let was = k.shown()
+    if last is .Some(l) {
+        let from = l
+        let still = t - m.held
+        if m.held > 0.0 && still > from.t + 1.0 {
+            from = Snap { t: still, row: from.row }
+            k.snaps.push(from)
+        }
+        let h = (t - from.t) / 1000.0
+        let (a, b, va, vb) = (three(from.row, POS), three(s.row, POS), three(from.row, VEL), three(s.row, VEL))
+        let d: [f64; 3] = [0.0, 0.0, 0.0]
+        for i in 0..3u64 { d[i] = b[i] - a[i] - (va[i] + vb[i]) / 2.0 * h }
+        s.jump = long(d) > 0.5
+    }
+    k.snaps.push(s)
+    let old: u64 = 0
+    let play = k.play ?? 0.0
+    while k.snaps.len() - old > 60 || (k.snaps.len() - old > 4 && k.snaps[old + 1].t < play) { old += 1 }
+    drop_first(mut k.snaps, old)
+    k.acc = k.speeding(t, three(s.row, VEL))
+    k.blend(was)
+}
+fn drop_first<T: std.Copy>(mut v: Vec<T>, n: u64) {
+    if n == 0 { return }
+    let left = v.slice(n, v.len())
+    v = move left
+}
+/// Speeding up, braking and bends, from about the last 70 ms.
+fn Track.speeding(k: Track, t: f64, vel: [f64; 3]) -> [f64; 3] {
+    let zero: [f64; 3] = [0.0, 0.0, 0.0]
+    let i = k.snaps.len()
+    while i > 0 && k.snaps[i - 1].t >= t - 50.0 { i -= 1 }
+    if i == 0 { return zero }
+    let from = k.snaps[i - 1]
+    let h = (t - from.t) / 1000.0
+    if !(h < 0.2) { return zero }
+    for x in k.snaps { if x.jump && x.t > from.t { return zero } }
+    let a = plus(vel, three(from.row, VEL), -1.0)
+    for n in 0..3u64 { a[n] = a[n] / h }
+    let l = long(a)
+    if l > 12.0 { for n in 0..3u64 { a[n] = a[n] * 12.0 / l } }
+    a
+}
+
+/// What to show for this frame, smooth and a little in the past, or nothing once it is silent. Call it once a frame, with
+/// the seconds that passed.
+pub fn Track.sample(mut k: Track, dt: f64, now: f64) -> Option<State> {
+    if k.snaps.len() == 0 || now - k.heard > STALE { k.play = .None; k.off = .None; return .None }
+    // Runs on smoothly with the frames, a little faster or slower to stay `delay` behind the newest that could be here.
+    let passed = now - k.asked
+    let step = if std.f64.abs(dt * 1000.0 - passed) < 20.0 { dt * 1000.0 } else { passed }
+    let want = now - k.base - k.delay
+    k.asked = now
+    if k.play is .Some(p) {
+        let wrong = want - (p + step)
+        k.play = .Some(p + step)
+        if std.f64.abs(wrong) > 250.0 {
+            let was = k.shown()
+            k.play = .Some(want)
+            k.blend(was)
+        } else { k.play = .Some(p + step + bound(wrong * 0.05, -0.1 * step, 0.1 * step)) }
+    } else { k.play = .Some(want) }
+    let out = k.at(k.play ?? want)
+    if k.off is .Some(was) {
+        let o = was
+        let f = std.f64.exp(-step / 90.0)
+        o.pos = times(o.pos, f)
+        o.quat = slerp(ONE, o.quat, f)
+        let small = true
+        for i in 0..NUMBERS { o.row[i] = o.row[i] * f; out[i] = out[i] + o.row[i]; if !(std.f64.abs(o.row[i]) < 1e-3) { small = false } }
+        for i in 0..3u64 { out[i] = out[i] + o.pos[i] }
+        put4(mut out, mul(o.quat, four(out)))
+        k.off = if long(o.pos) < 1e-4 && o.quat[3] > 0.999999 && small { .None } else { .Some(o) }
+    }
+    for p in ANGLES { out[p.0] = turned(out[p.0]) }
+    .Some(from_row(out))
+}
+/// Where it is right now, for collisions. `mine`: our own delay to the server in ms.
+pub fn Track.ahead(k: Track, now: f64, mine: f64) -> Option<Ahead> {
+    if k.snaps.len() == 0 || now - k.heard > STALE { return .None }
+    let r = k.at(now - k.base + k.lag + mine)
+    .Some(Ahead { pos: three(r, POS), quat: four(r), vel: three(r, VEL), omega: three(r, OMEGA) })
+}

@@ -1,0 +1,218 @@
+/// The window and its loop, for a computer and for Android. Everything that makes the game is in `play`.
+namespace desktop
+
+@derive(Show)
+struct Trouble { what: str }
+struct Wishes { data: str = "", w: i32 = 1280, h: i32 = 720, scale: f64 = 0.0, windowed: bool = false, phone: bool = false }
+
+fn wishes(own: str) -> Wishes needs { std.sys.Env } fails { Trouble } {
+    let a = std.os.args()
+    let w = Wishes { data: "${own}data" }
+    let i: u64 = 0
+    while i < a.len() {
+        let more = i + 1 < a.len()
+        if a[i] == "--data" && more { w.data = a[i + 1].clone(); i += 1 }
+        else if a[i] == "--size" && more {
+            let p = a[i + 1].split("x")
+            w.w = (std.num.parse_u64(p[0]) ?? 1280).to_i32()
+            w.h = if p.len() > 1 { (std.num.parse_u64(p[1]) ?? 720).to_i32() } else { 720 }
+            w.windowed = true
+            i += 1
+        }
+        else if a[i] == "--scale" && more { w.scale = std.num.parse_f64(a[i + 1]) ?? 0.0; i += 1 }
+        else if a[i] == "--windowed" { w.windowed = true }
+        else { fail Trouble { what: "rock-crawler [--data <folder>] [--size 1280x720] [--scale 1.5] [--windowed]" } }
+        i += 1
+    }
+    w
+}
+fn read_or(path: str) -> str needs { std.sys.Fs } { try { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } catch { _ => "" } }
+/// A file of the game: from its folder, or out of the app itself on Android.
+fn goods(w: Wishes, name: str) -> Option<Vec<u8>> needs { std.sys.Fs, Sdl } {
+    if !w.phone { return try { Option<Vec<u8>>.Some(std.sys.Fs.read("${w.data}/$name")?) } catch { _ => .None } }
+    let n: [u64; 1] = [0]
+    let from = Sdl.load(cut(name), mut n)
+    if from == 0 { return .None }
+    let b = Vec.filled<u8>(n[0], 0)
+    if n[0] > 0 { let _ = Sdl.copy(mut b, from, n[0]) }
+    Sdl.free(from)
+    .Some(b)
+}
+/// What cameras and round corners take from the edges, in dots, told by the app: the same on both sides, because the phone may be turned.
+fn edges(ratio: f64) -> menu.Insets needs { Sdl } {
+    let p = std.text.split(words_at(Sdl.told(cut("CRAWLER_EDGES"))), ",")
+    if p.len() != 3 { return menu.Insets {} }
+    let (side, top, bottom) = ((std.num.parse_f64(p[0]) ?? 0.0) / ratio, (std.num.parse_f64(p[1]) ?? 0.0) / ratio, (std.num.parse_f64(p[2]) ?? 0.0) / ratio)
+    menu.Insets { top, right: side, bottom, left: side }
+}
+fn low(n: u32) -> i32 { n.cast_signed() }
+fn single(bits: u32) -> f64 { f32.from_bits(bits).to_f64() }
+
+/// How large the menu is drawn: as many dots to a unit as the screen is fine.
+fn fineness(window: u64, asked: f64, phone: bool) -> f64 needs { Sdl } {
+    let (dw, dh, w, h): ([i32; 1], [i32; 1], [i32; 1], [i32; 1]) = ([0], [0], [0], [0])
+    Sdl.dots(window, mut dw, mut dh)
+    Sdl.size(window, mut w, mut h)
+    let have = dw[0].to_f64() / std.f64.max(w[0].to_f64(), 1.0)
+    if asked > 0.0 { return asked }
+    if have > 1.01 { return have }
+    let (a, b, c): ([f32; 1], [f32; 1], [f32; 1]) = ([0.0], [0.0], [0.0])
+    if Sdl.dpi(0, mut a, mut b, mut c) != 0 { return 1.0 }
+    // Android's own measure: 160 to the inch are one dot to a unit. At least 360 units have to fit from top to bottom.
+    if phone { return std.f64.max(1.0, std.f64.min(a[0].to_f64() / 160.0, std.f64.min(dw[0].to_f64(), dh[0].to_f64()) / 360.0)) }
+    std.f64.min(std.f64.max(std.f64.floor(b[0].to_f64() / 96.0 * 4.0 + 0.3) / 4.0, 1.0), 3.0)
+}
+
+/// The clock of `wire`, so that times of the picture and of the line to the others are the same.
+fn run(own: str, keep: str, w: Wishes) needs { Sdl, crawler.Gl, std.sys.Fs, std.sys.Stdio, wire.Outside } fails { Trouble, std.sys.IoError, std.os.Errno } {
+    // OpenGL ES 3, no depth of its own: the game draws into pictures of its own first.
+    for a in [(17i32, 3i32), (18, 0), (21, 4), (5, 1), (6, 0), (7, 0)] { let _ = Sdl.attribute(a.0, a.1) }
+    // A window with OpenGL that can change its size and may be as fine as the screen.
+    let window = Sdl.window(cut("Rock Crawler"), 0x2FFF0000, 0x2FFF0000, w.w, w.h, if w.phone { 0x2003 } else { 0x2022 | (if w.windowed { 0u32 } else { 0x1001 }) })
+    if window == 0 { fail Trouble { what: "No window: ${words_at(Sdl.error())}" } }
+    defer Sdl.close_window(window)
+    if Sdl.context(window) == 0 { fail Trouble { what: "${if w.phone { "This device" } else { "This computer" }} has no OpenGL ES 3: ${words_at(Sdl.error())}" } }
+    if Sdl.interval(-1) != 0 { let _ = Sdl.interval(1) }
+    // On Android this brings up the keyboard, so there only while a field waits for letters.
+    if w.phone { Sdl.stop_text() } else { Sdl.start_text() }
+    let (writing, lifted) = (false, false)
+    // Two channels of 32 bit floats, 48000 a second, 512 at a time.
+    let have: [u32; 8] = [0; 8]
+    let speaker = Sdl.open_sound(0, 0, [48000, 0x8120 | (2 << 16), 512, 0, 0, 0, 0, 0], mut have, 0)
+    if speaker != 0 { Sdl.pause_sound(speaker, 0) } else { std.sys.Stdio.eprintln("no sound: ${words_at(Sdl.error())}") }
+    defer Sdl.close_sound(speaker)
+    let hands: [u64; 3] = [Sdl.system_cursor(0), Sdl.system_cursor(11), Sdl.system_cursor(1)]
+
+    let r = std.sys.Random.bytes(32)?
+    let luck = std.bytes.Reader.new(r)
+    let chance: [u64; 4] = [luck.u64_le() ?? 1, luck.u64_le() ?? 2, luck.u64_le() ?? 3, luck.u64_le() ?? 4]
+    let g = begin(keep, chance, w)
+    let line = wire.Wire.new()
+    defer line.close()
+    let pads = Pads { all: [], ids: [], next: 0 }
+    pads.look()
+    let had = false
+    let (looks, on) = (9u32, true)
+    let ratio = fineness(window, w.scale, w.phone)
+    let bit = Vec.filled<f32>(1024, 0.0)
+    let slow: u64 = 0
+    while on {
+        if !g.due(wire.now_ms()) { Sdl.rest(1); continue }
+        let e: [u32; 16] = [0; 16]
+        let (dw, dh, ww, wh): ([i32; 1], [i32; 1], [i32; 1], [i32; 1]) = ([0], [0], [0], [0])
+        Sdl.dots(window, mut dw, mut dh)
+        Sdl.size(window, mut ww, mut wh)
+        // From the window's own measure to the menu's units.
+        let k = dw[0].to_f64() / std.f64.max(ww[0].to_f64(), 1.0) / ratio
+        while Sdl.poll(mut e) != 0 {
+            let t = e[0]
+            if t == 0x100 { on = false }
+            else if t == 0x300 || t == 0x301 {
+                let (code, down, held, mods) = (key_name(e[4]), t == 0x300, e[3] >> 8 & 0xFF != 0, e[6] & 0xFFFF)
+                let (shift, ctrl, alt) = (mods & 3 != 0, mods & 0xCC0 != 0, mods & 0x300 != 0)
+                if down && !held && (code == "F11" || (alt && code == "Enter")) { fill(window); continue }
+                if down && alt && code == "F4" { on = false; continue }
+                if down && ctrl && g.menu.typing().is_some() {
+                    if code == "KeyV" { let p = Sdl.clipped(); g.menu.text(words_at(p)); Sdl.free(p); continue }
+                    if code == "KeyC" || code == "KeyX" { let m = g.menu.marked(); if m != "" { let _ = Sdl.clip(cut(m)); if code == "KeyX" { let _ = g.menu.key("Backspace", true, false, false, false) } }; continue }
+                }
+                // Android's back button opens and closes the menu.
+                if e[4] == 270 { code = "Escape" }
+                if code != "" { let _ = g.menu.key(code, down, held, shift, ctrl) }
+            }
+            else if t == 0x303 {
+                if g.menu.typing().is_some() {
+                    let b: Vec<u8> = []
+                    for i in 0..32u64 { let c = (e[3 + i / 4] >> ((i % 4) * 8).to_u32() & 0xFF).to_u8(); if c == 0 { break }; b.push(c) }
+                    g.menu.text(std.text.from_utf8_lossy(b))
+                }
+            }
+            // The mouse, unless it is a finger that also comes as one.
+            else if t == 0x400 && e[3] != 0xFFFFFFFF { g.menu.pointer(0, .Move, low(e[5]).to_f64() * k, low(e[6]).to_f64() * k, .Mouse) }
+            else if (t == 0x401 || t == 0x402) && e[3] != 0xFFFFFFFF { if e[4] & 0xFF == 1 { g.menu.pointer(0, if t == 0x401 { menu.Moment.Down } else { menu.Moment.Up }, low(e[5]).to_f64() * k, low(e[6]).to_f64() * k, .Mouse) } }
+            else if t == 0x403 { let (x, y): ([i32; 1], [i32; 1]) = ([0], [0]); mouse(mut x, mut y); let up = single(e[8]); g.menu.wheel(x[0].to_f64() * k, y[0].to_f64() * k, (if up == 0.0 { low(e[5]).to_f64() } else { up }) * -100.0) }
+            else if t >= 0x700 && t <= 0x702 { if t == 0x701 { lifted = true }; g.menu.pointer(100 + e[4].to_u64(), if t == 0x700 { menu.Moment.Down } else if t == 0x701 { menu.Moment.Up } else { menu.Moment.Move }, single(e[6]) * dw[0].to_f64() / ratio, single(e[7]) * dh[0].to_f64() / ratio, .Finger) }
+            // Android took the picture away while something else was in front: everything on the graphics chip is lost.
+            else if t == 0x2001 {
+                g.net.leave()
+                line.send(g.net.step(wire.now_ms(), .None))
+                g = begin(keep, chance, w)
+            }
+            else if t == 0x605 || t == 0x606 { pads.look() }
+            else if t == 0x200 { let what = e[3] & 0xFF; if what == 7 { g.away(true) } else if what == 9 || what == 12 { g.away(false) } else if what == 13 { g.menu.let_go() } }
+        }
+        let now = pads.read()
+        if now.len() > 0 || had { had = now.len() > 0; g.menu.set_pads(now) }
+        for f in g.wants() { if goods(w, f) is .Some(b) { g.file(f, b) } else { g.missing("$f in ${w.data}") } }
+        if w.phone { g.menu.set_full(false, true) } else { g.menu.set_full(true, Sdl.flags(window) & 0x1001 == 0x1001) }
+        g.resize(dw[0], dh[0], ratio, if w.phone { edges(ratio) } else { menu.Insets {} })
+        line.pour(mut g.net)
+        let t0 = wire.now_ms()
+        g.frame(t0, 0)
+        line.send(g.wires())
+        for x in g.keeps() { try { std.sys.Fs.write("$keep${x.0}", std.bytes.of_str(x.1))? } catch { _ => std.sys.Stdio.eprintln("can't keep ${x.0} in $keep") } }
+        for x in g.asks() { if x == .FullScreen { fill(window) } }
+        // The keyboard of the phone: again after every tap, as the player may have put it away or gone to another field.
+        if w.phone {
+            if g.menu.field_at() is .Some(b) {
+                // Where the field is, so that Android can push the picture up until the keyboard does not cover it.
+                if !writing || lifted { let r: [i32; 4] = [(b.x * ratio).to_i32(), (b.y * ratio).to_i32(), (b.w * ratio).to_i32(), (b.h * ratio).to_i32()]; Sdl.text_place(r); Sdl.start_text() }
+                writing = true
+            } else if writing { writing = false; Sdl.stop_text() }
+            lifted = false
+        }
+        let look = match g.menu.pointer_look() { .Arrow => 0u32, .Hand => 1, .Text => 2, .Hidden => 3 }
+        if look != looks { looks = look; let _ = Sdl.show_cursor(if look == 3 { 0 } else { 1 }); if look < 3 { Sdl.cursor(hands[look.to_u64()]) } }
+        // About 50 ms of sound lie ready, on a phone more, as its pictures may come slowly.
+        if speaker != 0 { while Sdl.queued_sound(speaker) < 48000 * 8 / 1000 * (if w.phone { 90u32 } else { 50 }) { g.hear(mut bit); let _ = Sdl.queue_sound(speaker, bit, 4096) } }
+        g.cost = wire.now_ms() - t0
+        Sdl.swap(window)
+        // Without a screen to wait for, not more than 250 pictures a second.
+        let took = wire.now_ms() - t0
+        if took < 4.0 { slow += 1; if slow > 20 { Sdl.rest((4.0 - took).to_u32()) } } else { slow = 0 }
+    }
+    g.net.leave()
+    g.net.waiting = 0
+    line.send(g.net.step(wire.now_ms(), .None))
+}
+/// The game as the player left it. On a phone it starts with the details a phone can keep up with.
+fn begin(keep: str, chance: [u64; 4], w: Wishes) -> play.Game needs { std.sys.Fs } {
+    let s = read_or("${keep}crawler.settings")
+    if s == "" && w.phone { s = "{\"detail\":\"low\"}" }
+    let g = play.Game.new(menu.Kept { settings: s, buttons: read_or("${keep}crawler.buttons"), radio: read_or("${keep}crawler.radio") }, chance, w.phone, 48000.0, "")
+    g.menu.set_from_file(true)
+    g.menu.set_program(true)
+    g
+}
+fn mouse(mut x: [i32], mut y: [i32]) needs { Sdl } { let _ = Sdl.mouse(mut x, mut y) }
+fn fill(window: u64) needs { Sdl } { let _ = Sdl.full(window, if Sdl.flags(window) & 0x1001 == 0x1001 { 0 } else { 0x1001 }) }
+
+/// Everything from the first to the last, with what the computer or the phone provides. Gives 0 if all went well.
+fn whole(w: Wishes, here: str) -> u8 needs { Sdl, crawler.Gl, std.sys.Fs, std.sys.Stdio, std.sys.Env, wire.Outside } {
+    // Keep a tap from coming twice, and hear controllers when another window is in front.
+    let _ = Sdl.hint(cut("SDL_TOUCH_MOUSE_EVENTS"), cut("0"))
+    let _ = Sdl.hint(cut("SDL_VIDEO_HIGHDPI_DISABLED"), cut("0"))
+    let _ = Sdl.hint(cut("SDL_APP_NAME"), cut("Rock Crawler"))
+    // Picture, sound and controllers.
+    if Sdl.init(0x2230) != 0 && Sdl.init(0x2220) != 0 { std.sys.Stdio.eprintln("SDL: ${words_at(Sdl.error())}"); return 1 }
+    defer Sdl.quit()
+    let kept = Sdl.keep_place(cut(""), cut("rock-crawler"))
+    let keep = words_at(kept)
+    Sdl.free(kept)
+    let what = try { run(here, keep, if w.phone { w } else { wishes(here)? })?; "" } catch { Trouble { what: t } => t, _ => "A file can't be read or written." }
+    if what == "" { return 0 }
+    std.sys.Stdio.eprintln(what)
+    let _ = Sdl.message(0x10, cut("Rock Crawler"), cut(what), 0)
+    1
+}
+pub fn main() -> u8 { provide { std.sys.Host, wire.Live, Sdl, crawler.Gl } {
+    let own = Sdl.own_place()
+    let here = words_at(own)
+    Sdl.free(own)
+    whole(Wishes {}, here)
+} }
+/// Where SDL starts the game on Android.
+@export("SDL_main")
+pub fn from_android(n: i32, words: u64) -> i32 {
+    provide { std.sys.Host } { provide { wire.Phone, Sdl, crawler.Gl } { whole(Wishes { phone: true, data: "the app" }, "").to_i32() } }
+}

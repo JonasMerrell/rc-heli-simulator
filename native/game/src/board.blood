@@ -1,0 +1,114 @@
+/// Lays the menu and what stands on the screen while you drive over the picture: triangles that take their dots from one sheet
+/// of letters and shapes, or from pictures.
+namespace crawler
+
+const BOARD_VERT: str = r#"#version 300 es
+precision highp float; layout(location = 0) in vec2 at; layout(location = 1) in vec2 uv; layout(location = 2) in vec4 ink; uniform vec4 look; out vec2 u; out vec4 c;
+void main(){ u = uv; c = ink; gl_Position = vec4(at.x * look.x - 1., 1. - at.y * look.y, 0., 1.); }
+"#
+const BOARD_FRAG: str = r#"#version 300 es
+precision highp float; layout(location = 0) out vec4 o; in vec2 u; in vec4 c; uniform sampler2D map; uniform vec4 look;
+void main(){ vec4 t = texture(map, u); o = look.z > .5 ? c * t : c * t.r; }
+"#
+pub struct Board { program: Program, array: u32, corners: u32, order: u32, sheet: u32, revision: u64, pictures: Map<str, u32> }
+pub fn Board.build() -> Board needs { Gl } fails { Broken } {
+    let program = Program.make(BOARD_VERT, BOARD_FRAG)?
+    let (array, corners, order, sheet) = (new_array(), new_buffer(), new_buffer(), new_texture())
+    Gl.bind_array(array)
+    Gl.bind_buffer(ARRAY, corners)
+    attribute(0, 2, F32, false, 32, 0)
+    attribute(1, 2, F32, false, 32, 8)
+    attribute(2, 4, F32, false, 32, 16)
+    Gl.bind_buffer(INDEX, order)
+    Gl.bind_array(0)
+    bind(0, FLAT, sheet)
+    let n = menu.SHEET.to_i32()
+    Gl.storage(FLAT, 1, 0x8229, n, n)
+    options(FLAT, LINEAR, LINEAR, CLAMP)
+    // What was never written has to be empty.
+    Gl.pixel_store(0x0CF5, 1)
+    let none = Vec.filled<u8>(menu.SHEET * 256, 0)
+    for i in 0..8i32 { Gl.part(FLAT, 0, 0, i * 256, n, 256, 0x1903, U8, none) }
+    Board { program, array, corners, order, sheet, revision: 0, pictures: Map.new<str, u32>() }
+}
+/// A picture the menu knows by this name.
+pub fn Board.hang(mut b: Board, name: str, file: [u8]) needs { Gl } fails { Broken } {
+    let p = Picture.read(file)?
+    // Mixed as a browser does, so its colours stay as they are written.
+    let t = new_texture()
+    bind(0, FLAT, t)
+    Gl.pixel_store(0x0CF5, 1)
+    Gl.storage(FLAT, levels(p.w, p.h), RGBA8, p.w.to_i32(), p.h.to_i32())
+    Gl.part(FLAT, 0, 0, 0, p.w.to_i32(), p.h.to_i32(), RGBA, U8, p.data)
+    Gl.mipmap(FLAT)
+    options(FLAT, MIPS, LINEAR, CLAMP)
+    b.pictures.insert(name.clone(), t)
+}
+pub fn Board.has(b: Board, name: str) -> bool { b.pictures.contains(name) }
+/// The letters and shapes that are new, before `lay`.
+pub fn Board.learn(mut b: Board, s: menu.Sheet) needs { Gl } {
+    if s.revision == b.revision { return }
+    let n = menu.SHEET
+    // A board that was just built knows nothing yet.
+    let (from, to) = if b.revision == 0 { (0u64, n) } else { (s.from, s.to) }
+    b.revision = s.revision
+    if to <= from { return }
+    bind(0, FLAT, b.sheet)
+    Gl.pixel_store(0x0CF5, 1)
+    Gl.part(FLAT, 0, 0, from.to_i32(), n.to_i32(), (to - from).to_i32(), 0x1903, U8, s.dots[from * n..to * n])
+}
+pub fn Board.lay(b: Board, l: menu.List, to: u32) needs { Gl } {
+    if l.marks.len() == 0 || l.w <= 0 { return }
+    Gl.bind_target(TARGET, to)
+    Gl.viewport(0, 0, l.w.to_i32(), l.h.to_i32())
+    Gl.disable(DEPTH_TEST)
+    Gl.disable(CULLING)
+    Gl.enable(BLENDING)
+    Gl.blend(1, 0x0303)
+    Gl.use_program(b.program.id)
+    Gl.bind_array(b.array)
+    Gl.bind_buffer(ARRAY, b.corners)
+    Gl.fill_f32(ARRAY, size(l.verts.len() * 4), l.verts, STREAM)
+    Gl.bind_buffer(INDEX, b.order)
+    Gl.fill_u32(INDEX, size(l.marks.len() * 4), l.marks, STREAM)
+    Gl.enable(SCISSORS)
+    let (w, h) = ((2.0 / l.w.to_f64()).to_f32(), (2.0 / l.h.to_f64()).to_f32())
+    for r in l.runs {
+        if r.clip[2] <= r.clip[0] || r.clip[3] <= r.clip[1] { continue }
+        let t: Option<u32> = match r.tex { .Picture { name } => b.pictures.lookup(name), _ => .Some(b.sheet) }
+        let .Some(id) = t else { continue }
+        bind(0, FLAT, id)
+        Gl.set_vec4(b.program.look, w, h, if r.tex is .Picture { .. } { 1.0 } else { 0.0 }, 0.0)
+        Gl.scissor(r.clip[0].to_i32(), (l.h - r.clip[3]).to_i32(), (r.clip[2] - r.clip[0]).to_i32(), (r.clip[3] - r.clip[1]).to_i32())
+        Gl.draw_indexed(TRIANGLES, r.count.to_i32(), U32, size(r.first * 4))
+    }
+    Gl.disable(SCISSORS)
+    Gl.disable(BLENDING)
+    Gl.bind_array(0)
+}
+/// An empty screen, while there is no map.
+pub fn blank(to: u32, w: i32, h: i32) needs { Gl } {
+    Gl.bind_target(TARGET, to)
+    Gl.viewport(0, 0, w, h)
+    Gl.clear_color(0.045, 0.05, 0.055, 1.0)
+    Gl.clear(COLOR_BIT)
+}
+/// Gives everything back to the graphics chip: maps, trucks, the board and all shaders. Nothing made before may be used after.
+/// Names that nothing has are passed over.
+pub fn wipe_out() needs { Gl } {
+    Gl.bind_target(TARGET, 0)
+    Gl.bind_array(0)
+    Gl.use_program(0)
+    for i in 0..30u32 {
+        let list = Vec.with_capacity<u32>(1000)
+        for k in 0..1000u32 { list.push(i * 1000 + k + 1) }
+        Gl.drop_arrays(1000, list)
+        Gl.drop_buffers(1000, list)
+        Gl.drop_textures(1000, list)
+        Gl.drop_targets(1000, list)
+        Gl.drop_stores(1000, list)
+    }
+    for i in 1..30000u32 { Gl.drop_program(i) }
+    let n: u64 = 0
+    while n < 4000 && Gl.error() != 0 { n += 1 }
+}

@@ -1,0 +1,848 @@
+/// Draws the menu: every page of it, thing by thing, and remembers where each one is.
+namespace menu
+
+const INK: u32 = 0xf1f4ec
+const DIM: u32 = 0xaab3a4
+const GREEN: u32 = 0xb4f000
+const ON_GREEN: u32 = 0x10140a
+fn panel() -> Ink { ink_a(0x121714, 0.9) }
+fn hairline() -> Ink { white(0.13) }
+
+/// A browser lays things out in 64ths, and leaves off what is over; over a long page that adds up to a dot. Line heights in
+/// this file that look odd, such as 23.796875, come from this: 17 times 1.4.
+fn unit(v: f64) -> f64 { std.f64.floor(v * 64.0) / 64.0 }
+/// Where the letters stand in a line `lh` high that begins at zero, the way a browser puts them there.
+fn Menu.base(m: Menu, size: f64, lh: f64) -> f64 {
+    let up = std.f64.floor(size * m.ratio + 0.5)
+    let low = std.f64.floor(size * 0.2 * m.ratio + 0.5)
+    (std.f64.floor((lh * m.ratio - up - low) / 2.0 + 0.0001) + up) / m.ratio
+}
+fn plain(size: f64) -> Type { Type { size } }
+fn heavy(size: f64) -> Type { Type { size, bold: true } }
+
+/// Text over several lines, each `lh` high; `strut` is the size of type that sets the line. Gives the height.
+fn Menu.words(mut m: Menu, text: str, x: f64, y: f64, w: f64, t: Type, lh: f64, strut: f64, c: Ink) -> f64 {
+    let parts = m.paint.wrap(text, t, w)
+    let base = m.base(strut, lh)
+    for i in 0..parts.len() { let _ = m.paint.text(text[parts[i].from..parts[i].to], x, y + i.to_f64() * lh + base, t, c) }
+    parts.len().to_f64() * lh
+}
+/// A paragraph on a page, in quiet ink, no wider than reads well. Moves the pen on.
+fn Menu.para(mut m: Menu, text: str, c: Ink, size: f64) {
+    let (x, y, w) = (m.cx, m.pen, std.f64.min(m.cw, 46.0 * 0.504 * size))
+    m.pen += m.words(text, x, y, w, plain(size), unit(size * 1.4), size, c)
+    m.tell("p", text)
+}
+/// A heading; `gap` is what stands free above it.
+fn Menu.head(mut m: Menu, text: str, gap: f64) {
+    m.pen += gap
+    let (x, y, w) = (m.cx, m.pen, m.cw)
+    m.pen += m.words(text, x, y, w, heavy(17.0), 23.796875, 17.0, ink(INK)) + 8.0
+    m.tell("h2", text)
+}
+
+fn Menu.item(mut m: Menu, what: What, sort: Sort, b: Box, line: Box, area: Area, off: bool) { m.items.push(Item { what, sort, b, line, area, off }) }
+/// The ring around what has the keyboard or the controller.
+fn Menu.mark_focus(mut m: Menu, what: What, b: Box, radius: f64, tight: bool) {
+    if m.focus != what || !m.ring || (!m.open && what != .Speed) { return }
+    let (line, off, c) = if m.by_pad { (3.0f64, if tight { 0.0f64 } else { 2.0 }, white(1.0)) } else { (2.0f64, 2.0f64, ink(GREEN)) }
+    let g = line + off
+    m.paint.round(b.grown(g), if radius > 0.0 { radius + g } else { 0.0 }, line, c, 0)
+}
+/// Is something in this line in use with the controller?
+fn Menu.lit_line(mut m: Menu, what: What, line: Box) { if m.by_pad && m.focus == what && what != .None { m.paint.area(line.grown(6.0), white(0.07)) } }
+
+@derive(Copy, Eq) enum Look { Plain, Go, Chosen, Waiting }
+/// The body of a button without its words; `open` as for Paint.round.
+fn Menu.plate(mut m: Menu, what: What, b: Box, look: Look, open: u64) {
+    let hover = m.over == what && !m.by_pad
+    let (fill, edge) = match look {
+        .Go => (ink(GREEN), ink(GREEN)),
+        .Chosen => (Ink { a: 0.12, ..ink(GREEN) }, ink(GREEN)),
+        .Waiting => (white(if hover { 0.16 } else { 0.08 }), ink(GREEN)),
+        .Plain => (white(if hover { 0.16 } else { 0.08 }), hairline())
+    }
+    m.paint.round(b, 6.0, 0.0, fill, open)
+    m.paint.round(b, 6.0, 1.0, edge, open)
+}
+/// A button with words in its middle.
+fn Menu.button(mut m: Menu, what: What, words: str, b: Box, look: Look, size: f64, area: Area, off: bool) {
+    m.plate(what, b, look, 0)
+    m.item(what, .Button, b, b, area, off)
+    if m.gather { m.thing("button", what, words, "", if look == .Chosen { 1 } else if what is .Layout { .. } { 0 } else { -1 }, b, off) }
+    let t = Type { size, bold: look == .Go }
+    let w = m.paint.wide(words, t)
+    let base = m.base(size, unit(size * 1.4))
+    let _ = m.paint.text(words, b.x + (b.w - w) / 2.0, b.y + (b.h - unit(size * 1.4)) / 2.0 + base, t, if look == .Go { ink(ON_GREEN) } else { ink(INK) })
+    m.mark_focus(what, b, 6.0, false)
+}
+fn Menu.button_width(mut m: Menu, words: str, go: bool, pad: f64) -> f64 { m.paint.wide(words, Type { size: 17.0, bold: go }) + pad * 2.0 + 2.0 }
+
+/// A list is as high as its letters are in whole dots, and a frame around them.
+fn Menu.select_high(m: Menu) -> f64 { 16.0 + (std.f64.floor(17.0 * m.ratio + 0.5) + std.f64.floor(3.4 * m.ratio + 0.5)) / m.ratio }
+/// The box of a list with the chosen word.
+fn Menu.select(mut m: Menu, what: What, b: Box, line: Box) {
+    let (all, at) = m.options(what)
+    m.paint.round(b, 6.0, 0.0, ink(0x232a25), 0)
+    m.paint.round(b, 6.0, 1.0, hairline(), 0)
+    m.item(what, .Select, b, line, .Page, false)
+    if m.gather { m.thing_list(what, all, if m.list is .Some(l) && l.what == what { l.at } else { at }, b) }
+    m.paint.clip(box_of(b.x, b.y, b.w - 25.0, b.h))
+    if all.len() > 0 { let base = m.base(17.0, b.h - 14.0); let _ = m.paint.text(all[at], b.x + 13.0, b.y + 7.0 + base, plain(17.0), ink(INK)) }
+    m.paint.unclip()
+    m.paint.svg("M0.5 0.5L4.5 4.5L8.5 0.5", Turn { e: b.right() - 13.0 - 0.5 / m.ratio, f: b.y + b.h / 2.0 - 2.3, ..Turn.scaled(1.0) }, 2.0 / m.ratio, false, ink(INK))
+    m.mark_focus(what, b, 6.0, false)
+}
+fn Menu.slider(mut m: Menu, what: What, b: Box, line: Box, area: Area) {
+    let mid = b.y + b.h / 2.0
+    let track = box_of(b.x + 1.0 / m.ratio, mid - 4.0, b.w - 2.0 / m.ratio, 8.0)
+    let k = m.knob(what, b)
+    m.item(what, .Range, b, line, area, false)
+    if m.gather { m.thing_range(what, b) }
+    m.paint.round(track, 4.0, 0.0, ink(0x3b3b3b), 0)
+    m.paint.clip(box_of(b.x, b.y, k - b.x, b.h))
+    m.paint.round(track, 4.0, 0.0, ink(GREEN), 0)
+    m.paint.unclip()
+    m.paint.round(track, 4.0, 1.0, ink(0x858585), 0)
+    m.paint.disc(k, m.paint.px(mid).to_f64() / m.paint.ratio, 7.8, Turn {}, 0.0, ink(GREEN))
+    m.mark_focus(what, b, 0.0, false)
+}
+fn Menu.check(mut m: Menu, what: What, on: bool, b: Box, line: Box) {
+    m.item(what, .Check, b, line, .Page, false)
+    if m.gather { let l = m.label.clone(); m.thing("check", what, l, "", if on { 1 } else { 0 }, b, false) }
+    if on {
+        m.paint.round(b, 2.0, 0.0, ink(GREEN), 0)
+        m.paint.svg("M3.2 12.2L5.7 9.8L8.8 13.1L16.5 3.5L19 5.5L9 18z", m.paint.on_dots(b.x, b.y, b.w / 22.0), 0.0, false, ink(0x3b3b3b))
+    } else { m.paint.round(b, 2.0, 0.0, ink(0x3b3b3b), 0); m.paint.round(b, 2.0, 1.0, ink(0x858585), 0) }
+    m.mark_focus(what, b, 0.0, false)
+}
+
+/// Begins a row of a page: its line and what it is called; `tall` is how high the thing on its right stands. Gives the
+/// place on the right.
+fn Menu.row(mut m: Menu, what: What, label: str, more: str, small: str, wide: f64, tall: f64, pad: f64) -> (Box, Box) {
+    if m.gather { m.label = label.clone(); m.small = small.clone() }
+    let room = m.cw - wide - 12.0
+    let parts = m.paint.wrap(label, plain(17.0), room)
+    let text_h = parts.len().to_f64() * 23.796875
+    let first = std.f64.max(text_h, tall)
+    let notes = if small.len() > 0 { m.paint.wrap(small, plain(15.0), m.cw).len().to_f64() * 19.5 + 17.0 } else { 0.0 }
+    let inner = first + notes
+    if small.len() == 0 { inner = std.f64.max(inner, 43.0 - pad * 2.0); first = inner }
+    let line = box_of(m.cx, m.pen, m.cw, inner + pad * 2.0 + 1.0)
+    m.lit_line(what, line)
+    m.paint.area(box_of(m.cx, m.pen, m.cw, 1.0), hairline())
+    let top = m.pen + 1.0 + pad
+    let _ = m.words(label, m.cx, top + (first - text_h) / 2.0, room, plain(17.0), 23.796875, 17.0, ink(INK))
+    if more.len() > 0 && parts.len() > 0 { let base = m.base(17.0, 23.796875); let _ = m.paint.text(more, m.cx + parts[parts.len() - 1].wide + 6.0, top + (first + text_h) / 2.0 - 23.796875 + base, Type { size: 17.0, even: true }, ink(DIM)) }
+    if small.len() > 0 { let _ = m.words(small, m.cx, top + first + 12.0, m.cw, plain(15.0), 19.5, 15.0, ink(DIM)) }
+    m.pen += line.h
+    (box_of(m.cx + m.cw - wide, top + (first - tall) / 2.0, wide, tall), line)
+}
+
+// ---- The frame around the pages --------------------------------------------------------------------------------------------
+
+/// The line under the name: what you drive with.
+fn Menu.radio_words(m: Menu) -> str {
+    let .Some(i) = m.active else { return if m.coarse { "Touch sticks" } else { "No radio found, using the keyboard" } }
+    let name = short_name(m.pads[i].id)
+    let e: u64 = 0
+    let n: u64 = 0
+    while e < name.len() && n < 30 { e = step_from(name, e, false); n += 1 }
+    name = name[0..e].clone()
+    if m.sticks.known(m.pads[i]) { return "$name is set up" }
+    let own = m.cfg.is("pad", "own")
+    if m.mapper.map(m.pads[i], own, false).is_some() { return "$name: your own buttons" }
+    if m.pads[i].standard { "$name connected" } else { "$name: map it under Controls, Your own" }
+}
+fn Paint.full_icon(mut p: Paint, on: bool, x: f64, y: f64, c: Ink) { p.svg(if on { "M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" } else { "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" }, p.on_dots(x, y, 20.0 / 24.0), 2.0, true, c) }
+
+/// Draws everything anew.
+fn Menu.compose(mut m: Menu) {
+    m.lay_out()
+    // The page got shorter than where it was scrolled to.
+    let most = m.farthest()
+    if m.open && m.scrolls[m.tab] > most { m.scrolls[m.tab] = most; m.lay_out() }
+    if m.paint.full { m.paint.wipe(); m.lay_out() }
+    m.stale = false
+    m.read_due = true
+}
+/// The frame to draw. It stays the same as long as nothing changes.
+pub fn Menu.draw(mut m: Menu) -> view List { if m.stale { m.compose() }; m.paint.list }
+/// The sheet its letters and shapes lie on; upload it when its revision changed, and say so with `sheet_taken`.
+pub fn Menu.sheet(m: Menu) -> view Sheet { m.paint.sheet }
+pub fn Menu.sheet_taken(mut m: Menu) { m.paint.sheet.from = 0; m.paint.sheet.to = 0 }
+
+fn Menu.lay_out(mut m: Menu) {
+    m.paint.begin(m.w, m.h, m.ratio)
+    m.items.clear()
+    m.labels.clear()
+    m.ask_h = 0.0
+    m.taken.clear()
+    for i in 0..m.tags.len() { m.draw_tag(i) }
+    if m.open { m.draw_menu() } else { m.draw_hud() }
+    m.draw_pace()
+    if m.load.len() > 0 {
+        let w = std.f64.min(m.paint.wide(m.load, plain(17.0)), m.w / 2.0 - 40.0)
+        let text = m.load.clone()
+        let n = m.paint.wrap(text, plain(17.0), w).len().to_f64()
+        let b = box_of((m.w - w - 40.0) / 2.0, (m.h - n * 23.796875 - 24.0) / 2.0, w + 40.0, n * 23.796875 + 24.0)
+        m.paint.round(b, 8.0, 0.0, panel(), 0)
+        let _ = m.words(text, b.x + 20.0, b.y + 12.0, w, plain(17.0), 23.796875, 17.0, ink(INK))
+    }
+    if m.list is .Some(l) { m.draw_list(l) }
+}
+
+fn Menu.draw_menu(mut m: Menu) {
+    let w = m.panel_width()
+    m.paint.area(box_of(0.0, 0.0, w, m.h), panel())
+    m.cx = 22.0 + m.safe.left
+    m.cw = w - m.cx - 22.0
+    let y = 24.0 + m.safe.top
+    let base = m.base(34.0, 34.0)
+    let _ = m.paint.text("Rock Crawler", m.cx, y + base, heavy(34.0), ink(INK))
+    m.tell("h1", "Rock Crawler")
+    y += 44.0
+    // What you drive with, and the button that fills the screen.
+    let words = m.radio_words()
+    let full = if m.fills { "Exit full screen" } else { "Full screen" }
+    let full_w = if m.can_fill { m.button_width(full, false, 14.0) + 28.0 } else { 0.0 }
+    let room = m.cw - if m.can_fill { full_w + 12.0 } else { 0.0 }
+    let words_h = m.paint.wrap(words, plain(17.0), room).len().to_f64() * 23.796875
+    let high = if m.can_fill { std.f64.max(words_h, 41.8) } else { words_h }
+    let _ = m.words(words, m.cx, y + (high - words_h) / 2.0, room, plain(17.0), 23.796875, 17.0, ink(DIM))
+    m.tell("p", words)
+    if m.can_fill {
+        let b = box_of(m.cx + m.cw - full_w, y + (high - 41.8) / 2.0, full_w, 41.8)
+        let what = What.Full { small: false }
+        m.plate(what, b, .Plain, 0)
+        m.item(what, .Button, b, b, .Header, false)
+        if m.gather { m.thing("button", what, full, "", -1, b, false) }
+        m.paint.full_icon(m.fills, b.x + 15.0, b.y + 10.9, ink(INK))
+        let base = m.base(17.0, 23.796875)
+        let _ = m.paint.text(full, b.x + 43.0, b.y + 9.0 + base, plain(17.0), ink(INK))
+        m.mark_focus(what, b, 6.0, false)
+    }
+    y += high
+    if m.fill_help.len() > 0 { let t = m.fill_help.clone(); y += 8.0; y += m.words(t, m.cx, y, m.cw, plain(17.0), 23.796875, 17.0, ink(DIM)); m.tell("p", t) }
+    y += 16.0
+    y += m.draw_tabs(y) + 17.0
+    // The foot.
+    let foot = 75.0 + m.safe.bottom + if m.by_pad { m.hints_height() + 10.0 } else { 0.0 }
+    let fy = m.h - foot
+    m.sec = box_of(m.safe.left, y, w - m.safe.left, std.f64.max(fy - 16.0 - y, 0.0))
+    m.paint.clip(m.sec)
+    let top = y + 2.0 - std.f64.floor(m.scrolls[m.tab] * m.ratio + 0.5) / m.ratio
+    m.pen = top
+    if m.tab == DRIVE { m.page_drive() } else if m.tab == GARAGE { m.page_garage() } else if m.tab == PLAYERS { m.page_players() } else if m.tab == SETUP { m.page_setup() } else if m.tab == GRAPHICS { m.page_graphics() } else if m.tab == RADIO { m.page_radio() } else { m.page_help() }
+    m.depth = m.paint.px(m.pen - top + 30.0).to_f64() / m.ratio
+    m.paint.unclip()
+    if m.depth > m.sec.h + 1.0 {
+        // How far down the page you are.
+        let l = std.f64.max(m.sec.h * m.sec.h / m.depth, 24.0)
+        m.paint.round(box_of(w - 8.0, m.sec.y + (m.sec.h - l) * m.scrolls[m.tab] / m.farthest(), 4.0, l), 2.0, 0.0, white(0.18), 0)
+    }
+    m.paint.area(box_of(m.safe.left, fy, w - m.safe.left, 1.0), hairline())
+    let go = box_of(m.cx, fy + 13.0, m.cw, 48.0)
+    m.button(.Go, if m.driving { "Continue" } else { "Drive" }, go, .Go, 20.0, .Footer, !m.ready)
+    if m.by_pad { m.draw_hints(go.bottom() + 10.0) }
+    m.draw_board()
+}
+/// The tabs, in one line if they fit there with letters that read well, or in two. Gives their height.
+fn Menu.draw_tabs(mut m: Menu, y0: f64) -> f64 {
+    let y = y0
+    let (size, least) = (17.0f64, 9.0f64)
+    let extra = if m.net.status == .On { let t = "${m.net.players.len() + 1}"; m.paint.wide(t, heavy(13.0)) + 4.0 } else { 4.0 }
+    let (all, first): (f64, f64) = (0.0, 0.0)
+    for i in 0..PAGES { let t = TABS[i].clone(); all += m.paint.wide(t, heavy(17.0)); if i == SETUP { first = all } }
+    while size > 15.0 && all * size / 17.0 + extra + least * 6.0 > m.cw { size -= 0.5 }
+    let lines: u64 = if all * size / 17.0 + extra + least * 6.0 > m.cw { 2 } else { 1 }
+    let gap: f64 = 16.0
+    if lines == 2 { size = 17.0; gap = std.f64.min(18.0, (m.cw - first - extra) / 3.0) } else { gap = std.f64.min(16.0, (m.cw - all * size / 17.0 - extra) / 6.0) }
+    let row: f64 = if lines == 2 { 36.0 } else { 40.0 }
+    m.paint.area(box_of(m.cx, y + row * lines.to_f64(), m.cw, 1.0), hairline())
+    let x = m.cx
+    let base = m.base(size, 23.796875)
+    if m.gather { m.group = "Menu" }
+    for i in 0..PAGES {
+        if lines == 2 && i == GRAPHICS { x = m.cx; y += row }
+        let count = if i == PLAYERS && m.net.status == .On { "${m.net.players.len() + 1}" } else { "" }
+        let name = TABS[i].clone()
+        let tw = m.paint.wide(name, heavy(size))
+        let cw = if count.len() > 0 { m.paint.wide(count, heavy(13.0)) } else { 0.0 }
+        let b = box_of(x, y, tw + if i == PLAYERS { 4.0 + cw } else { 0.0 }, row)
+        let what = What.Tab { n: i }
+        m.item(what, .Button, b, b, .Nav, false)
+        if m.gather { m.thing("tab", what, name, "", if m.tab == i { 1 } else { 0 }, b, false) }
+        let on = m.tab == i
+        let _ = m.paint.text(name, x, y + row - 33.4 + base, heavy(size), ink(if on || m.over == what { INK } else { DIM }))
+        if cw > 0.0 { let _ = m.paint.text(count, x + tw + 4.0, y + row - 33.4 + base - 6.0, heavy(13.0), ink(GREEN)) }
+        if on { m.paint.area(box_of(x, y + row - 3.0, b.w, 3.0), ink(GREEN)) }
+        m.mark_focus(what, b, 0.0, false)
+        x += b.w + gap
+    }
+    if m.gather { m.group = "" }
+    row * lines.to_f64()
+}
+/// The lines the hints under the big button take: where each one stands, and how high they are together.
+fn Menu.place_hints(mut m: Menu) -> (Vec<Pt>, f64) {
+    let out: Vec<Pt> = []
+    let std_pad = if m.active is .Some(i) { m.pads[i].standard } else { false }
+    let id = if m.active is .Some(i) { m.pads[i].id.clone() } else { "" }
+    let (x, y, from) = (0.0f64, 0.0f64, 0u64)
+    for i in 0..m.hints.len() {
+        let w = m.paint.wide(m.hints[i].words, plain(15.0)) + 6.0
+        for k in 0..m.hints[i].icons.len() { w += icon_width(m.hints[i].icons[k], std_pad, id) + if k > 0 { 4.0 } else { 0.0 } }
+        if x > 0.0 && x + w > m.cw { let by = (m.cw - x + 16.0) / 2.0; for k in from..i { out[k].x += by }; from = i; x = 0.0; y += 25.0 }
+        out.push(Pt { x, y })
+        x += w + 16.0
+    }
+    let by = (m.cw - x + 16.0) / 2.0
+    for k in from..out.len() { out[k].x += by }
+    (move out, y + 21.0)
+}
+fn Menu.hints_height(mut m: Menu) -> f64 { m.place_hints().1 }
+fn Menu.draw_hints(mut m: Menu, y: f64) {
+    let (at, _) = m.place_hints()
+    let std_pad = if m.active is .Some(i) { m.pads[i].standard } else { false }
+    let id = if m.active is .Some(i) { m.pads[i].id.clone() } else { "" }
+    let base = m.base(15.0, 21.0)
+    for i in 0..at.len() {
+        let x = m.cx + at[i].x
+        for k in 0..m.hints[i].icons.len() { let g = m.hints[i].icons[k]; m.paint.icon(g, std_pad, id, x, y + at[i].y); x += icon_width(g, std_pad, id) + 4.0 }
+        let _ = m.paint.text(m.hints[i].words, x + 2.0, y + at[i].y + base, plain(15.0), ink(DIM))
+    }
+}
+
+/// The open list: under its box, or above it where there is more room.
+fn Menu.list_box(m: Menu, l: Opened) -> (Box, f64) {
+    let (all, _) = m.options(l.what)
+    let b = if m.find(l.what) is .Some(i) { m.items[i].b } else { box_of(0.0, 0.0, 100.0, 0.0) }
+    let row: f64 = if m.coarse { 40.0 } else { 30.0 }
+    let h = all.len().to_f64() * row + 8.0
+    let wide = b.w
+    for t in all { wide = std.f64.max(wide, letters_in(t).to_f64() * 7.6 + 30.0) }
+    let (below, above) = (m.h - b.bottom() - 8.0, b.y - 8.0)
+    let high = std.f64.min(h, std.f64.max(std.f64.max(below, above), row + 8.0))
+    let x = std.f64.max(std.f64.min(b.right() - wide, m.w - wide - 4.0), 4.0)
+    (box_of(x, if h <= below || below >= above { b.bottom() + 3.0 } else { b.y - 3.0 - high }, wide, high), row)
+}
+fn Menu.list_row(m: Menu, x: f64, y: f64) -> Option<u64> {
+    let .Some(l) = m.list else { return .None }
+    let (b, row) = m.list_box(l)
+    if !b.has(x, y) || y < b.y + 4.0 { return .None }
+    let i = ((y - b.y - 4.0 + l.top) / row).to_u64()
+    if i < m.options(l.what).0.len() { .Some(i) } else { .None }
+}
+fn Menu.draw_list(mut m: Menu, l0: Opened) {
+    let l = l0
+    let (all, at) = m.options(l.what)
+    let (b, row) = m.list_box(l)
+    // What the keyboard is on stays in view.
+    let most = std.f64.max(all.len().to_f64() * row + 8.0 - b.h, 0.0)
+    l.top = within(l.top, 0.0, most)
+    let y = l.at.to_f64() * row
+    if y < l.top { l.top = y } else if y + row + 8.0 > l.top + b.h { l.top = std.f64.min(y + row + 8.0 - b.h, most) }
+    m.list = .Some(l)
+    m.paint.round(box_of(b.x, b.y + 2.0, b.w, b.h).grown(1.0), 7.0, 0.0, ink_a(0, 0.4), 0)
+    m.paint.round(b, 6.0, 0.0, ink(0x232a25), 0)
+    m.paint.round(b, 6.0, 1.0, white(0.22), 0)
+    m.paint.clip(b.grown(-2.0))
+    let base = m.base(17.0, row)
+    for i in 0..all.len() {
+        let r = box_of(b.x + 4.0, b.y + 4.0 + i.to_f64() * row - l.top, b.w - 8.0, row)
+        if i == l.at { m.paint.round(r, 4.0, 0.0, white(0.14), 0) }
+        let _ = m.paint.text(all[i], r.x + 9.0, r.y + base, plain(17.0), ink(if i == at { GREEN } else { INK }))
+    }
+    m.paint.unclip()
+}
+
+// ---- Drive and Garage --------------------------------------------------------------------------------------------------------
+
+fn Menu.page_drive(mut m: Menu) {
+    let high: f64 = if m.w <= 700.0 { 96.0 } else { 118.0 }
+    for i in 0..m.maps.len() {
+        if i > 0 { m.pen += 10.0 }
+        let b = box_of(m.cx, m.pen, m.cw, high)
+        let what = What.Map { n: i }
+        let on = m.cfg.is("map", m.maps[i].key)
+        m.item(what, .Button, b, b, .Page, false)
+        if m.gather { let t = "${m.maps[i].title}. ${m.maps[i].about}"; m.thing("button", what, t, "", if on { 1 } else { 0 }, b, false) }
+        m.pen += high
+        if b.bottom() < m.sec.y - 8.0 || b.y > m.sec.bottom() + 8.0 { continue }
+        m.paint.round(b, 6.0, 0.0, ink(0x333a35), 0)
+        // The picture fills what is inside the border, and runs on under it where it is too big.
+        let (iw, ih) = (b.w - 4.0, high - 4.0)
+        let (name, wide) = (m.maps[i].picture.clone(), m.maps[i].wide)
+        if name.len() > 0 {
+            let (pw, ph) = if wide > iw / ih { (ih * wide, ih) } else { (iw, iw / wide) }
+            let (vw, vh) = (std.f64.min(pw, b.w), std.f64.min(ph, b.h))
+            m.paint.picture(name, box_of(b.x + (b.w - vw) / 2.0, b.y + (b.h - vh) / 2.0, vw, vh), if vw == b.w && vh == b.h { 6.0 } else { 4.0 }, wide)
+        }
+        let about = m.maps[i].about.clone()
+        let small = m.paint.wrap(about, plain(15.0), b.w - 28.0).len().to_f64() * 21.25
+        let y = b.bottom() - 10.0 - small - 25.0
+        m.paint.slope(box_of(b.x + 2.0, y - 22.0, iw, b.bottom() - 2.0 - y + 22.0), ink_a(0x0a0d0b, 0.0), ink_a(0x0a0d0b, 0.88))
+        let base = m.base(20.0, 25.0)
+        let title = m.maps[i].title.clone()
+        let _ = m.paint.text(title, b.x + 14.0, y + base, heavy(20.0), ink(INK))
+        let _ = m.words(about, b.x + 14.0, y + 25.0, b.w - 28.0, plain(15.0), 21.25, 17.0, ink(INK))
+        m.paint.round(b, 6.0, 2.0, if on { ink(GREEN) } else if m.over == what { white(0.3) } else { hairline() }, 0)
+        m.mark_focus(what, b, 6.0, true)
+    }
+}
+fn Menu.page_garage(mut m: Menu) {
+    for i in 0..m.garage.trucks.len() {
+        if i > 0 { m.pen += 8.0 }
+        let what = What.Truck { n: i }
+        let on = m.cfg.is("truck", m.garage.trucks[i].key)
+        let (name, about) = (m.garage.trucks[i].name.clone(), m.garage.trucks[i].about.clone())
+        let small = m.paint.wrap(about, plain(15.0), m.cw - 28.0).len().to_f64() * 21.25
+        let b = box_of(m.cx, m.pen, m.cw, 45.0 + small)
+        m.item(what, .Button, b, b, .Page, false)
+        if m.gather { m.thing("button", what, "$name. $about", "", if on { 1 } else { 0 }, b, false) }
+        m.paint.round(b, 6.0, 0.0, if on { Ink { a: 0.1, ..ink(GREEN) } } else { white(if m.over == what && !m.by_pad { 0.16 } else { 0.08 }) }, 0)
+        m.paint.round(b, 6.0, 2.0, if on { ink(GREEN) } else { hairline() }, 0)
+        let base = m.base(20.0, 25.0)
+        let _ = m.paint.text(name, b.x + 14.0, b.y + 10.0 + base, heavy(20.0), ink(INK))
+        let _ = m.words(about, b.x + 14.0, b.y + 35.0, b.w - 28.0, plain(15.0), 21.25, 17.0, ink(DIM))
+        m.mark_focus(what, b, 6.0, true)
+        m.pen += b.h
+    }
+    m.pen += 14.0
+    let each = (m.cw - 24.0) / 3.0
+    let (b1, b2) = (m.base(21.0, 29.4), m.base(15.0, 21.0))
+    for i in 0..m.garage.facts.len() {
+        if m.gather { let t = "${m.garage.facts[i].label}: ${m.garage.facts[i].value}"; m.tell("p", t) }
+        let x = m.cx + i.to_f64() * (each + 12.0)
+        let _ = m.paint.text(m.garage.facts[i].value, x, m.pen + b1, Type { size: 21.0, bold: true, even: true }, ink(INK))
+        let _ = m.paint.text(m.garage.facts[i].label, x, m.pen + 29.390625 + b2, plain(15.0), ink(DIM))
+    }
+    m.pen += 50.4
+    for g in 0..m.garage.groups.len() {
+        let title = m.garage.groups[g].title.clone()
+        m.head(title, 20.0)
+        for p in 0..m.garage.groups[g].parts.len() {
+            let what = What.Part { g, p }
+            let (label, about) = (m.garage.groups[g].parts[p].label.clone(), m.garage.groups[g].parts[p].about.clone())
+            match m.garage.groups[g].parts[p].kind {
+                .Swatches => m.swatches(g, p, label),
+                .List => { let (b, line) = m.row(what, label, "", about, 170.0, m.select_high(), 5.0); m.select(what, b, line) },
+                .Check => {
+                    let on = m.garage.groups[g].parts[p].chosen == "yes"
+                    let (b, line) = m.row(what, label, "", about, 22.0, 22.0, 5.0)
+                    m.labels.push((box_of(line.x, b.y - 6.0, m.paint.wide(label, plain(17.0)), 34.0), what))
+                    m.check(what, on, b, line)
+                }
+            }
+        }
+    }
+    m.pen += 18.0
+    let b = box_of(m.cx, m.pen, m.cw, 41.8)
+    let words = "Back to the standard ${m.garage.standard}"
+    m.button(.Standard, words, b, .Plain, 17.0, .Page, false)
+    m.pen += 41.8
+}
+fn Menu.swatches(mut m: Menu, g: u64, p: u64, label: str) {
+    let n = m.garage.groups[g].parts[p].choices.len()
+    let chosen = m.garage.groups[g].parts[p].chosen.clone()
+    let rows = (n + 5) / 6
+    let what = if m.focus is .Swatch { g: a, p: b, .. } && a == g && b == p { m.focus } else { What.None }
+    let (b, line) = m.row(what, label, "", "", 232.0, rows.to_f64() * 36.0 - 6.0, 9.0)
+    if m.gather { m.group = label.clone() }
+    for i in 0..n {
+        let in_row = std.num.min(n - i / 6 * 6, 6)
+        let s = box_of(b.right() - (in_row - i % 6).to_f64() * 36.0 + 6.0, b.y + (i / 6).to_f64() * 36.0, 30.0, 30.0)
+        let me = What.Swatch { g, p, c: i }
+        m.item(me, .Button, s, line, .Page, false)
+        if m.gather { let t = m.garage.groups[g].parts[p].choices[i].label.clone(); m.thing("radio", me, t, "", if m.garage.groups[g].parts[p].choices[i].id == chosen { 1 } else { 0 }, s, false) }
+        let c = Ink.hex(m.garage.groups[g].parts[p].choices[i].colour)
+        if m.garage.groups[g].parts[p].choices[i].colour2.len() > 0 { let to = Ink.hex(m.garage.groups[g].parts[p].choices[i].colour2); m.paint.slant(s, 15.0, c, to) } else { m.paint.round(s, 15.0, 0.0, c, 0) }
+        m.paint.round(s, 15.0, 2.0, white(0.25), 0)
+        if m.garage.groups[g].parts[p].choices[i].id == chosen { m.paint.round(s.grown(4.0), 19.0, 2.0, ink(GREEN), 0) }
+        m.mark_focus(me, s, 15.0, false)
+    }
+    if m.gather { m.group = "" }
+}
+
+// ---- Players, Setup and Radio ----------------------------------------------------------------------------------------------------
+
+fn Menu.field(mut m: Menu, n: u64, label: str, hold: str, small: str) {
+    let what = What.Field { n }
+    let (b, line) = m.row(what, label, "", small, 170.0, 37.8, 5.0)
+    m.paint.round(b, 6.0, 0.0, ink(0x232a25), 0)
+    m.paint.round(b, 6.0, 1.0, hairline(), 0)
+    m.item(what, .Text, b, line, .Page, false)
+    let text = m.field_text(n)
+    if m.gather { m.thing_text(what, text, hold, b) }
+    let inner = box_of(b.x + 9.0, b.y + 1.0, b.w - 18.0, b.h - 2.0)
+    let base = m.base(17.0, 23.796875)
+    let y = b.y + 7.0
+    m.paint.clip(inner)
+    if m.focus == what {
+        let at = m.paint.wide(text[0..m.caret], plain(17.0))
+        let from = m.paint.wide(text[0..m.mark], plain(17.0))
+        let whole = m.paint.wide(text, plain(17.0))
+        if at - m.slip > inner.w - 1.0 { m.slip = at - inner.w + 1.0 } else if at < m.slip { m.slip = at }
+        m.slip = within(m.slip, 0.0, std.f64.max(whole - inner.w + 1.0, 0.0))
+        if from != at { m.paint.area(box_of(inner.x - m.slip + std.f64.min(at, from), y + 1.0, std.f64.abs(at - from), 21.0), ink_a(GREEN, 0.35)) }
+        else if (m.clock / 500.0).to_u64() % 2 == 0 { m.paint.area(box_of(inner.x - m.slip + at, y + 1.0, 1.0, 21.0), ink(INK)) }
+        let _ = m.paint.text(text, inner.x - m.slip, y + base, plain(17.0), ink(INK))
+    } else { let _ = m.paint.text(text, inner.x, y + base, plain(17.0), ink(INK)) }
+    if text.len() == 0 { let _ = m.paint.text(hold, inner.x, y + base, plain(17.0), ink(0x757575)) }
+    m.paint.unclip()
+    m.mark_focus(what, b, 6.0, false)
+}
+/// Puts the caret where the text was touched.
+fn Menu.place_caret(mut m: Menu, i: u64, x: f64) {
+    let to = x - m.items[i].b.x - 9.0 + m.slip
+    let text = m.typed.clone()
+    let (best, least) = (0u64, 1.0e9f64)
+    let k: u64 = 0
+    while true {
+        let d = std.f64.abs(m.paint.wide(text[0..k], plain(17.0)) - to)
+        if d < least { least = d; best = k }
+        if k >= text.len() { break }
+        k = step_from(text, k, false)
+    }
+    m.caret = best
+    m.stale = true
+}
+fn Menu.page_players(mut m: Menu) {
+    if m.net.status == .Off {
+        m.para(if m.program { "Drive together with everyone on the same server: you see each other, and you can bump, push and block each other." } else { "Drive together with everyone who opens this page: you see each other, and you can bump, push and block each other." }, ink(DIM), 17.0)
+        m.field(0, "Your name", "Driver", "")
+        m.field(1, "Room", "Everyone", "Leave it empty to meet everyone. Type the same word as your friends to be on your own.")
+        if m.from_file { m.field(2, "Server", "the address of the game", if m.program { "Type the web address where the game is hosted." } else { "This page was opened from a file. Type the web address where the game is hosted." }) }
+        m.pen += 16.0
+        let b = box_of(m.cx, m.pen, m.cw, 44.0)
+        m.button(.Join, "Join", b, .Go, 17.0, .Page, false)
+        m.pen += 44.0
+    } else {
+        let room = m.net.room.clone()
+        let words = if m.net.status == .Connecting { "Connecting…" } else if m.net.status == .Lost { "The connection is gone. Trying again…" } else if room != "" && room != "everyone" { "You are in the room “$room”." } else { "You are in the room for everyone." }
+        m.pen += 2.0
+        m.para(words, ink(if m.net.status == .On { INK } else { DIM }), 17.0)
+        m.pen += 12.0
+        let here = m.cfg.str_or("map", "")
+        let me = if m.net.name != "" { m.net.name.clone() } else { m.cfg.str_or("name", "") }
+        let truck = "Truck"
+        for t in m.garage.trucks { if m.cfg.is("truck", t.key) { truck = t.name.clone() } }
+        m.player(white(1.0), "$me (you)", truck, here, "", .None)
+        for i in 0..m.net.players.len() {
+            let (id, name, t, map) = (m.net.players[i].id, m.net.players[i].name.clone(), m.net.players[i].truck.clone(), m.net.players[i].map.clone())
+            let known = false
+            for c in m.maps { if c.key == map { known = true } }
+            if map == here { m.player(colour_of(id), name, t, map, "Go there", What.GoTo { id }) } else if known { m.player(colour_of(id), name, t, map, "Same map", What.Follow { id }) } else { m.player(colour_of(id), name, t, map, "", .None) }
+        }
+        if m.net.status == .On && m.net.players.len() == 0 { m.pen += 12.0; m.para(if m.program { "Nobody else is here yet. They only have to join on the same server, with this program or in a browser." } else { "Nobody else is here yet. They only have to open this page and join." }, ink(DIM), 17.0) }
+        m.pen += 16.0
+        let b = box_of(m.cx, m.pen, m.cw, 41.8)
+        m.button(.Leave, "Leave", b, .Plain, 17.0, .Page, false)
+        m.pen += 41.8
+    }
+    if m.net.problem.len() > 0 { let p = m.net.problem.clone(); m.pen += 12.0; m.para(p, ink(0xffb020), 17.0) }
+}
+fn Menu.player(mut m: Menu, c: Ink, name: str, truck: str, map: str, words: str, what: What) {
+    let place = "choosing a map"
+    for k in m.maps { if k.key == map { place = k.title.clone() } }
+    let bw = if words.len() > 0 { m.button_width(words, false, 11.0) } else { 0.0 }
+    let room = m.cw - 22.0 - if bw > 0.0 { bw + 10.0 } else { 0.0 }
+    let about = "$truck, $place"
+    let small = m.paint.wrap(about, plain(15.0), room).len().to_f64() * 21.25
+    let (y, h) = (m.pen, 35.5 + small)
+    if m.gather { m.tell("p", "$name, $about"); m.label = name.clone() }
+    m.paint.area(box_of(m.cx, y, m.cw, 1.0), hairline())
+    let mid = y + 1.0 + (h - 1.0) / 2.0
+    m.paint.round(box_of(m.cx, mid - 6.0, 12.0, 12.0), 6.0, 0.0, c, 0)
+    let base = m.base(18.0, 22.5)
+    // A name too long for its line ends in dots.
+    let shown = name.clone()
+    while m.paint.wide(shown, heavy(18.0)) > room && shown.len() > 4 { let e = if shown.ends_with("…") { shown.len() - 3 } else { shown.len() }; e = step_from(shown, e, true); shown = "${shown[0..e]}…" }
+    let _ = m.paint.text(shown, m.cx + 22.0, y + 7.0 + base, heavy(18.0), ink(INK))
+    let _ = m.words(about, m.cx + 22.0, y + 29.5, room, plain(15.0), 21.25, 17.0, ink(DIM))
+    if bw > 0.0 { m.button(what, words, box_of(m.cx + m.cw - bw, mid - 18.0, bw, 36.0), .Plain, 17.0, .Page, false) }
+    m.pen += h
+}
+fn Menu.page_graphics(mut m: Menu) { let n = m.rows.len(); m.setting_rows(PICTURE_ROW, n) }
+fn Menu.page_setup(mut m: Menu) {
+    m.setting_rows(0, PICTURE_ROW)
+    m.head("Credits", 20.0)
+    let c = credits()
+    m.para(c[0], ink(DIM), 17.0)
+    m.pen += 8.0
+    m.para(c[1], ink(DIM), 17.0)
+}
+fn Menu.setting_rows(mut m: Menu, from: u64, to: u64) {
+    for n in from..to {
+        let what = What.Set { n }
+        let (label, small, key) = (m.rows[n].label.clone(), m.rows[n].small.clone(), m.rows[n].key.clone())
+        if m.rows[n].head.len() > 0 { let t = m.rows[n].head.clone(); m.head(t, if n == from { 0.0 } else { 20.0 }) }
+        match m.rows[n].kind {
+            .Pick => { let (b, line) = m.row(what, label, "", small, 170.0, m.select_high(), 5.0); m.select(what, b, line) },
+            .Slide => { let v = "${m.in_force(key)}${m.rows[n].unit}"; let (b, line) = m.row(what, label, v, small, 170.0, 16.0, 5.0); m.slider(what, b, line, .Page) },
+            .Tick => {
+                let on = m.in_force(key) == "yes"
+                let (b, line) = m.row(what, label, "", small, 22.0, 22.0, 5.0)
+                m.labels.push((box_of(line.x, b.y - 6.0, m.paint.wide(label, plain(17.0)), 34.0), what))
+                m.check(what, on, b, line)
+            }
+        }
+    }
+}
+fn Menu.page_radio(mut m: Menu) {
+    if m.wizard is .Some(l) {
+        let words = l.words()
+        let next = match l.stage { .Sweep | .Centre => "Next", .Switch { .. } | .Quiet { n: 1 } => "Skip", _ => "" }
+        let y = m.pen
+        m.para(words, ink(INK), 21.0)
+        m.pen = std.f64.max(m.pen, y + 84.0)
+        let x = m.cx
+        if next.len() > 0 { let w = m.button_width(next, true, 14.0); m.button(.Next, next, box_of(x, m.pen, w, 41.8), .Go, 17.0, .Page, false); x += w + 10.0 }
+        let w = m.button_width("Cancel", false, 14.0)
+        m.button(.Cancel, "Cancel", box_of(x, m.pen, w, 41.8), .Plain, 17.0, .Page, false)
+        m.pen += 41.8
+        return
+    }
+    m.head("Your transmitter", 0.0)
+    let .Some(i) = m.active else { m.para(if m.program { "Plug in a transmitter that has a USB joystick mode, or a USB simulator dongle." } else { "Plug in a transmitter that has a USB joystick mode, or a USB simulator dongle, then move a stick. The browser only shows it after you move something." }, ink(DIM), 17.0); return }
+    let known = m.sticks.known(m.pads[i])
+    let words = "Found ${m.pads[i].id}."
+    m.para(words, ink(DIM), 17.0)
+    m.pen += 12.0
+    let t = if known { "Set up again" } else { "Set up the sticks" }
+    let w = m.button_width(t, true, 14.0)
+    m.button(.Learn, t, box_of(m.cx, m.pen, w, 41.8), .Go, 17.0, .Page, false)
+    if known { let f = m.button_width("Forget", false, 14.0); m.button(.Forget, "Forget", box_of(m.cx + w + 10.0, m.pen, f, 41.8), .Plain, 17.0, .Page, false) }
+    m.pen += 41.8
+}
+
+// ---- Controls ----------------------------------------------------------------------------------------------------------------------
+
+/// Buttons in a line that breaks where it is full.
+fn Menu.bar(mut m: Menu, all: [(What, str, Look)]) {
+    let (x, y) = (m.cx, m.pen)
+    for a in all {
+        let w = m.button_width(a.1, a.2 == .Go, 11.0)
+        if x > m.cx && x + w > m.cx + m.cw + 0.02 { x = m.cx; y += 42.0 }
+        m.button(a.0, a.1, box_of(x, y, w, 36.0), a.2, 17.0, .Page, false)
+        x += w + 6.0
+    }
+    m.pen = y + 36.0
+}
+fn Menu.page_help(mut m: Menu) {
+    let pad = m.cfg.str_or("pad", "sticks")
+    m.head("Controller", 0.0)
+    let tabs: Vec<(What, str, Look)> = []
+    for i in 0..4u64 { tabs.push((What.Layout { n: i }, m.rows[PAD_ROW].words[i].clone(), if m.rows[PAD_ROW].values[i] == pad { Look.Chosen } else { Look.Plain })) }
+    m.bar(tabs)
+    m.pen += 8.0
+    if pad == "own" { m.draw_mapping() } else {
+        m.para(layout_about(pad), ink(DIM), 17.0)
+        m.pen += 8.0
+        if m.gather { let t = pad_words(pad); m.tell("p", t) }
+        m.pad_picture(pad)
+        m.para("Is a button in the wrong place, or does the controller do nothing? Choose Your own and map it yourself.", ink(DIM), 17.0)
+    }
+    m.head("Keyboard and mouse", 20.0)
+    let keys: [(str, str); 15] = [("W, S or up, down", "Forward, back"), ("A, D or left, right", "Steering"), ("Shift", "Slower"), ("G", "Low or high gear"), ("L", "Lights"), ("C", "Change view"), ("Space", "Pick it up"), ("[ and ]", "Slower or faster motor"), ("Drag the picture", "Camera: around, up and down"), ("Q, E", "Camera around"), ("Z, X", "Camera down, up"), ("Mouse wheel", "Zoom"), ("R", "Restart"), ("F3", "Show or hide the FPS"), ("Esc", "Menu")]
+    let first = m.cw * 0.42
+    for k in keys {
+        m.paint.area(box_of(m.cx, m.pen, m.cw, 1.0), hairline())
+        if m.gather { m.tell("p", "${k.0}: ${k.1}") }
+        let y = m.pen + 8.0
+        let a = m.words(k.0, m.cx, y, first, heavy(17.0), 23.796875, 17.0, ink(INK))
+        let b = m.words(k.1, m.cx + first, y, m.cw - first, plain(17.0), 23.796875, 17.0, ink(INK))
+        m.pen += std.f64.max(a, b) + 15.0
+    }
+    m.head("Touch", 20.0)
+    m.para("Left pad drives, right pad steers. Drag the picture to move the camera around, up and down; pinch to zoom.", ink(DIM), 17.0)
+}
+
+fn Menu.draw_mapping(mut m: Menu) {
+    let .Some(k) = m.active else { m.para(if m.program { "Connect your controller." } else { "Connect your controller and press any button on it. The browser only shows it after that." }, ink(DIM), 17.0); return }
+    let standard = m.pads[k].standard
+    let map = m.mapper.map(m.pads[k], true, false) ?? Binds.empty()
+    let bare = map.is_bare()
+    if m.pads.len() > 1 { let (b, line) = m.row(.WhichPad, "Controller", "", "", 170.0, m.select_high(), 5.0); m.select(.WhichPad, b, line); m.pen += 4.0 }
+    let listening = m.mapper.listen.is_some()
+    let top = m.pen
+    // While it listens, the question stays in sight; it is drawn last, over the lines.
+    let block: f64 = if listening { m.ask_height() } else { 0.0 }
+    if listening { m.pen += block; m.ask_h = block } else {
+        let words = if m.mapper.note.len() > 0 { m.mapper.note.clone() } else if bare { "Nothing is mapped yet. Go through everything once, or set single lines below." } else { "Press something on the controller and its line lights up." }
+        let y = m.pen
+        m.para(words, ink(DIM), 17.0)
+        m.pen = std.f64.max(m.pen, y + 44.2) + 8.0
+        let all: Vec<(What, str, Look)> = [(What.SetAll, "Set all, one by one", if bare { Look.Go } else { Look.Plain })]
+        if !bare { all.push((What.ClearAll, "Clear all", Look.Plain)) }
+        if standard { all.push((What.Usual, "Back to standard", Look.Plain)) }
+        m.bar(all)
+    }
+    let (ask, ask_at) = if m.mapper.listen is .Some(l) { (l.action, l.at ?? NONE) } else { (NONE, NONE) }
+    for n in 0..ACTIONS {
+        let a = action(n)
+        if a.head.len() > 0 { m.head(a.head, 20.0) }
+        m.map_line(n, a.label, map.lists[n], standard, ask == n, ask_at, listening, m.pads[k].amount(map.lists[n]))
+    }
+    if listening { let end = m.pen; m.draw_ask(std.f64.min(std.f64.max(top, m.sec.y - 2.0), end - block), block); m.pen = end }
+}
+fn Menu.map_line(mut m: Menu, n: u64, label: str, list: [Push], standard: bool, waits: bool, at: u64, listening: bool, amount: f64) {
+    let base = m.base(17.0, 23.796875)
+    let label_w = m.paint.wide(label, plain(17.0))
+    let room = m.cw - label_w - 12.0
+    // The chips of the line: words, what they do, and whether an × belongs to them.
+    let chips: Vec<(str, u64, bool, f64)> = []
+    for i in 0..list.len() { let t = if waits && at == i { "Press it" } else { list[i].name(standard) }; let w = m.paint.wide(t, plain(17.0)) + 22.0; chips.push((move t, i, true, w + 19.0 + m.paint.wide("×", plain(17.0)))) }
+    if waits && at == NONE { chips.push(("Press it", NONE, false, m.paint.wide("Press it", plain(17.0)) + 22.0)) }
+    else if !listening { let t = if list.len() > 0 { "+" } else { "Set" }; let w = m.paint.wide(t, plain(17.0)) + 22.0; chips.push((move t, NONE, false, w)) }
+    let lines: Vec<(u64, f64)> = []
+    let w: f64 = -6.0
+    for i in 0..chips.len() { if w > 0.0 && w + 6.0 + chips[i].3 > room + 0.02 { lines.push((i, w)); w = -6.0 }; w += 6.0 + chips[i].3 }
+    if chips.len() > 0 { lines.push((chips.len(), w)) }
+    let tall = std.f64.max(lines.len().to_f64() * 38.0 - 6.0, 23.796875)
+    let line = box_of(m.cx, m.pen, m.cw, std.f64.max(tall + 9.0, 44.0))
+    let lit = false
+    match m.focus { .Chip { a, .. } | .ChipOff { a, .. } | .Add { a } => { lit = a == n }, _ => {} }
+    if lit { m.lit_line(m.focus, line) }
+    m.paint.area(box_of(line.x, line.y, line.w, 1.0), hairline())
+    let mid = line.y + 1.0 + (line.h - 1.0) / 2.0
+    let _ = m.paint.text(label, line.x, mid - 11.9 + base, plain(17.0), ink(if waits || (!listening && amount > 0.05) { GREEN } else { INK }))
+    if m.gather { m.group = label.clone(); if list.len() == 0 { m.tell("p", "Nothing set") } }
+    let i: u64 = 0
+    for k in 0..lines.len() {
+        let x = line.right() - lines[k].1
+        let y = mid - (lines.len().to_f64() * 38.0 - 6.0) / 2.0 + k.to_f64() * 38.0
+        while i < lines[k].0 {
+            let look = if waits && (chips[i].2 || at == NONE) { Look.Waiting } else { Look.Plain }
+            if chips[i].2 {
+                let xw = 19.0 + m.paint.wide("×", plain(17.0))
+                let left = box_of(x, y, chips[i].3 - xw, 32.0)
+                let right = box_of(left.right(), y, xw, 32.0)
+                let (one, two) = (What.Chip { a: n, i: chips[i].1 }, What.ChipOff { a: n, i: chips[i].1 })
+                m.plate(one, left, look, 2)
+                m.plate_open(two, right, look)
+                m.item(one, .Button, left, line, .Page, false)
+                m.item(two, .Button, right, line, .Page, false)
+                if m.gather { m.thing("button", one, chips[i].0, "", -1, left, false); m.thing("button", two, "Take off ${chips[i].0}", "", -1, right, false) }
+                let _ = m.paint.text(chips[i].0, x + 11.0, y + 4.1 + base, plain(17.0), ink(INK))
+                let _ = m.paint.text("×", right.x + 9.0, y + 4.1 + base, plain(17.0), ink(DIM))
+                m.mark_focus(one, left, 6.0, false)
+                m.mark_focus(two, right, 6.0, false)
+            } else {
+                let what = if at == NONE && waits { What.PressIt } else { What.Add { a: n } }
+                let b = box_of(x, y, chips[i].3, 32.0)
+                m.plate(what, b, look, 0)
+                m.item(what, .Button, b, line, .Page, what == .PressIt)
+                if m.gather { let t = if chips[i].0 == "+" { "Add another" } else { chips[i].0.clone() }; m.thing("button", what, t, "", -1, b, what == .PressIt) }
+                let _ = m.paint.text(chips[i].0, x + 11.0, y + 4.1 + base, plain(17.0), ink(INK))
+                m.mark_focus(what, b, 6.0, false)
+            }
+            x += chips[i].3 + 6.0
+            i += 1
+        }
+    }
+    if m.gather { m.group = "" }
+    if !listening && amount > 0.0 { m.paint.area(box_of(line.x, line.bottom() - 2.0, line.w * amount, 2.0), ink(GREEN)) }
+    m.pen += line.h
+}
+/// The right half of a chip: it has no border on its left.
+fn Menu.plate_open(mut m: Menu, what: What, b: Box, look: Look) {
+    m.paint.round(b, 6.0, 0.0, white(if m.over == what && !m.by_pad { 0.16 } else { 0.08 }), 1)
+    m.paint.clip(box_of(b.x, b.y, b.w, b.h))
+    m.paint.round(box_of(b.x - 8.0, b.y, b.w + 8.0, b.h), 6.0, 1.0, if look == .Waiting { ink(GREEN) } else { hairline() }, 1)
+    m.paint.unclip()
+}
+fn Menu.ask_words(m: Menu) -> str {
+    let .Some(l) = m.mapper.listen else { return "" }
+    if l.told { "Got it. Let go." } else if action(l.action).other != NONE { "Push the stick all the way, or press the button. Then let go." } else { "Press the button, then let go." }
+}
+fn Menu.ask_height(mut m: Menu) -> f64 { let t = m.ask_words(); 68.0 + 32.1875 + m.paint.wrap(t, plain(19.0), std.f64.min(m.cw, 46.0 * 0.504 * 19.0)).len().to_f64() * 26.59375 }
+fn Menu.draw_ask(mut m: Menu, y: f64, h: f64) {
+    m.paint.area(box_of(m.cx, y, m.cw, h), ink(0x151b17))
+    // Nothing under it can be pressed.
+    let keep: Vec<Item> = []
+    for i in m.items { let j = i; if i.area == .Page && i.b.y + i.b.h / 2.0 < y + h && i.b.bottom() > y { j.b = box_of(i.b.x, -9999.0, 0.0, 0.0) }; keep.push(j) }
+    m.items = move keep
+    let (name, words, queued, wait) = if m.mapper.listen is .Some(l) { (action(l.action).label.clone(), m.ask_words(), l.queue.is_some(), if l.pad && l.left >= 0 { "${if queue_skips(l, m.mapper.idle) { "Skips" } else if l.queue.is_some() { "Stops" } else { "Cancels" }} in ${l.left}" } else { "" }) } else { return }
+    m.tell("p", "$name: $words")
+    let b = m.base(23.0, 32.1875)
+    let _ = m.paint.text(name, m.cx, y + 14.0 + b, heavy(23.0), ink(GREEN))
+    let n = m.words(words, m.cx, y + 46.2, std.f64.min(m.cw, 46.0 * 0.504 * 19.0), plain(19.0), 26.59375, 19.0, ink(DIM))
+    let x = m.cx
+    m.pen = y + 54.2 + n
+    if queued { let w = m.button_width("Skip", false, 11.0); m.button(.Skip, "Skip", box_of(x, m.pen, w, 36.0), .Plain, 17.0, .Page, false); x += w + 6.0 }
+    let t = if queued { "Stop" } else { "Cancel" }
+    let w = m.button_width(t, false, 11.0)
+    m.button(.Stop, t, box_of(x, m.pen, w, 36.0), .Plain, 17.0, .Page, false)
+    if wait.len() > 0 { let base = m.base(17.0, 23.796875); let _ = m.paint.text(wait, x + w + 6.0, m.pen + 6.1 + base, plain(17.0), ink(DIM)) }
+}
+fn queue_skips(l: Listen, idle: u64) -> bool { l.queue.is_some() && idle < 2 }
+
+/// What pad_picture shows, in words.
+fn pad_words(layout: str) -> str {
+    if layout == "radio" { "Left stick: drive. Right stick: steer. D-pad: camera. LT: reverse. RT: forward. LB: slower motor. RB: faster motor. Y: low or high gear. B: pick it up. A: change view. X: lights. Back: restart. Start: menu." }
+    else { "Left stick: ${if layout == "triggers" { "steer only" } else { "drive and steer" }}. Right stick: camera, press it to put the camera back. D-pad up and down: motor speed. LT: reverse. RT: forward. RB: pick it up. Y: low or high gear. B: pick it up. A: change view. X: lights. Back: restart. Start: menu." }
+}
+/// A controller that says what everything on it does.
+fn Menu.pad_picture(mut m: Menu, layout: str) {
+    let wide = m.cw + 28.0
+    let k = wide / 560.0
+    let t = m.paint.on_dots(m.cx - 14.0, m.pen, k)
+    m.pen += wide / 2.0
+    if t.f > m.sec.bottom() || m.pen < m.sec.y { return }
+    let (edge, light) = (ink(0x59645c), ink(INK))
+    for d in ["M184 50q0-28 20-30q20 0 22 30z", "M334 50q2-30 22-30q20 2 20 30z", "M172 72q4-18 26-18h38v16z", "M388 72q-4-18-26-18h-38v16z"] { m.paint.svg(d, t, 0.0, false, ink(0x2a312c)); m.paint.svg(d, t, 1.5, false, edge) }
+    let body = "M196 68h168c30 0 44 20 52 58c9 42 18 104-8 112c-22 6-34-20-52-34H204c-18 14-30 40-52 34c-26-8-17-70-8-112c8-38 22-58 52-58z"
+    m.paint.svg(body, t, 0.0, false, ink(0x39423c))
+    m.paint.svg(body, t, 1.5, false, edge)
+    let radio = layout == "radio"
+    let left: [bool; 4] = if layout == "triggers" { [false, true, false, true] } else if radio { [true, false, true, false] } else { [true; 4] }
+    let right: [bool; 4] = if radio { [false, true, false, true] } else { [true; 4] }
+    m.pad_stick(t, 205.0, 118.0, left)
+    m.pad_stick(t, 322.0, 178.0, right)
+    let cross = "M231 160h14v11h11v14h-11v11h-14v-11h-11v-14h11z"
+    m.paint.svg(cross, t, 0.0, false, ink(DARK))
+    m.paint.svg(cross, t, 1.0, false, edge)
+    for x in [250.0f64, 294.0] { let b = box_of(x, 111.0, 16.0, 10.0); m.paint.tile(b, 5.0, t, 0.0, ink(DARK)); m.paint.tile(b, 5.0, t, 1.0, edge) }
+    let keys: [(f64, f64, str, u32); 4] = [(362.0, 98.0, "Y", 0xffd34d), (383.0, 118.0, "B", 0xff7b6b), (362.0, 139.0, "A", 0x8fe36b), (341.0, 118.0, "X", 0x7cb8ff)]
+    for q in keys { m.paint.disc(q.0, q.1, 10.5, t, 0.0, ink(DARK)); m.paint.disc(q.0, q.1, 10.5, t, 1.0, edge); m.pad_text(t, q.0, q.1 + 4.5, q.2, 12.0, true, 0, ink(q.3)) }
+    let marks: [(f64, f64, str); 4] = [(205.0, 44.0, "LT"), (355.0, 44.0, "RT"), (212.0, 66.0, "LB"), (348.0, 66.0, "RB")]
+    for q in marks { m.pad_text(t, q.0, q.1, q.2, 11.0, true, 0, ink(DIM)) }
+    // The lines end at the rim of each part, so that they never cover its letter.
+    let stick = if radio { "Drive" } else if layout == "triggers" { "Steer only" } else { "Drive and steer" }
+    m.lead(t, 186.0, 38.0, false, 22.0, "Reverse", "")
+    if radio { m.lead(t, 178.0, 62.0, false, 58.0, "Slower motor", "") }
+    m.lead(t, 180.0, 118.0, false, 104.0, stick, "")
+    m.lead(t, 228.0, 172.0, false, 218.0, if radio { "Camera" } else { "Motor speed" }, if radio { "" } else { "Up and down" })
+    m.lead(t, 251.0, 119.0, false, 160.0, "Restart", "")
+    m.lead(t, 374.0, 38.0, true, 14.0, "Forward", "")
+    m.lead(t, 382.0, 62.0, true, 46.0, if radio { "Faster motor" } else { "Pick it up" }, "")
+    m.lead(t, 373.0, 96.0, true, 78.0, "Low or high gear", "")
+    m.lead(t, 394.0, 118.0, true, 110.0, "Pick it up", "")
+    m.lead(t, 372.0, 143.0, true, 142.0, "Change view", "")
+    m.lead(t, 346.0, 128.0, true, 174.0, "Lights", "")
+    m.lead(t, 347.0, 182.0, true, 206.0, if radio { "Steer" } else { "Camera" }, if radio { "" } else { "Press: camera back" })
+    m.lead(t, 306.0, 121.0, true, 254.0, "Menu", "")
+    let _ = light
+}
+fn Menu.pad_stick(mut m: Menu, t: Turn, x: f64, y: f64, ways: [bool; 4]) {
+    m.paint.disc(x, y, 25.0, t, 0.0, ink(0x232925))
+    m.paint.disc(x, y, 25.0, t, 1.0, ink(0x59645c))
+    m.paint.disc(x, y, 16.0, t, 0.0, ink(0x4b564e))
+    for i in 0..4u64 { if ways[i] { m.paint.svg("M0 -24l5 7h-10z", t.after(Turn { e: x, f: y, ..Turn.about(i.to_f64() * 90.0, 0.0, 0.0) }), 0.0, false, ink(GREEN)) } }
+}
+/// Words in the drawing; `side` 0 puts their middle at `x`, 1 their beginning and 2 their end.
+fn Menu.pad_text(mut m: Menu, t: Turn, x: f64, y: f64, words: str, size: f64, bold: bool, side: u64, c: Ink) {
+    let ty = Type { size: size * t.a, bold }
+    let w = m.paint.wide(words, ty)
+    let _ = m.paint.text(words, t.e + x * t.a - if side == 0 { w / 2.0 } else if side == 2 { w } else { 0.0 }, t.f + y * t.a, ty, c)
+}
+/// A line from a part to its words, which stand on its left or right.
+fn Menu.lead(mut m: Menu, t: Turn, x: f64, y: f64, right: bool, ty: f64, words: str, more: str) {
+    let (tx, s) = if right { (432.0f64, 1.0f64) } else { (128.0f64, -1.0f64) }
+    m.paint.thread([Pt { x, y }, Pt { x: tx - s * 14.0, y: ty }, Pt { x: tx, y: ty }], t, 1.2, ink_a(DIM, 0.75))
+    m.paint.disc(x, y, 2.6, t, 0.0, ink(INK))
+    let side: u64 = if right { 1 } else { 2 }
+    m.pad_text(t, tx + s * 6.0, ty + 5.0, words, 17.0, true, side, ink(INK))
+    if more.len() > 0 { m.pad_text(t, tx + s * 6.0, ty + 22.0, more, 14.0, false, side, ink(DIM)) }
+}

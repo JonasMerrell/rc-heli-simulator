@@ -1,0 +1,6 @@
+/// Everything you hear, made from nothing but numbers.
+Package {
+    name: "sound"
+    src: "src"
+    entry: "sound.root"
+}

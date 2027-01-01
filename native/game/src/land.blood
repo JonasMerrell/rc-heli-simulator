@@ -1,0 +1,146 @@
+/// What a map is made of when nothing has to be drawn: how high the ground is, what hangs over it, what it is, and how light.
+namespace crawler
+
+pub struct World { pre: str, title: str, about: str, outdoor: bool, box_: [f64; 4], start: [f64; 3], soils: Vec<str>, gains: Vec<f32>, kinds: [str; 8], sky: f64, sea: f64
+    /// Where trees and the wind are heard (x from, to, z from, to, how much), and where frogs live.
+    green: Vec<[f64; 5]>, windy: Vec<[f64; 5]>, bog: Option<[f64; 2]> }
+
+/// What the wheels can stand on, by number.
+pub const KINDS: [str; 10] = ["rock", "sand", "mud", "gravel", "water", "road", "snow", "ice", "dirt", "grass"]
+
+pub struct Land {
+    w: u64, h: u64, w2: u64, h2: u64, kw: u64
+    x: f64, z: f64, cell: f64, unit: f64
+    ground: Vec<i16>, top: Vec<i16>, rooms: Vec<Vec<i16>>, decks: Vec<Vec<i16>>, level: Vec<i16>, flow: Vec<u8>, kind: Vec<u8>
+    nature: [u64; 8]
+    veil: Veil
+    light: Vec<u8>
+    usual: f64
+    /// Outdoors the land goes on past its edge, where it rises like a wall.
+    open: bool
+    /// Where you can stand to look at the truck: x from, to and z from, to.
+    pub walk: [f64; 4]
+    falls: Vec<Fall>
+}
+/// Cubes of the air that buildings, rocks and leaves fill.
+struct Veil { at: [f64; 3], n: [i64; 3], cell: f64, bits: Vec<u8> }
+
+fn kind_number(n: str) -> u64 { for i in 0..10u64 { if KINDS[i] == n { return i } }; 0 }
+
+fn zones(c: std.json.Cursor, key: str) -> Vec<[f64; 5]> fails { std.json.Bad } {
+    let out = Vec.new<[f64; 5]>()
+    let l = c.field(key)?
+    while l.next_elem()? is .Some(e) { let v = numbers(e)?; out.push([v[0], v[1], v[2], v[3], v[4]]) }
+    out
+}
+fn World.read(c: std.json.Cursor) -> World fails { std.json.Bad } {
+    let w = c.field("world")?
+    let kinds: [str; 8] = ["rock", "sand", "mud", "gravel", "water", "road", "grass", "dirt"]
+    if w.opt_field("kinds")? is .Some(k) { for i in 0..8u64 { if k.opt_str("$i")? is .Some(n) { kinds[i] = n } } }
+    let soils = Vec.new<str>()
+    let s = w.field("soils")?
+    while s.next_elem()? is .Some(e) { soils.push(e.field("tex")?.as_str()?) }
+    let gains = Vec.new<f32>()
+    let g = w.field("gains")?
+    while g.next_elem()? is .Some(e) { for v in numbers(e)? { gains.push(v.to_f32()) } }
+    let b = numbers(w.field("box")?)?
+    let at = numbers(w.field("start")?)?
+    let (sea, green, windy, bog): (f64, Vec<[f64; 5]>, Vec<[f64; 5]>, Option<[f64; 2]>) = (0.0, [], [], .None)
+    if w.opt_field("sounds")? is .Some(q) {
+        sea = q.f64_or("sea", 0.0)?
+        green = zones(q, "green")?
+        windy = zones(q, "open")?
+        if q.opt_field("bog")? is .Some(b) { if b.kind()? is .Array { let v = numbers(b)?; bog = .Some([v[0], v[1]]) } }
+    }
+    World { pre: w.field("pre")?.as_str()?, title: w.field("title")?.as_str()?, about: w.field("about")?.as_str()?, outdoor: w.bool_or("outdoor", false)?, box_: [b[0], b[1], b[2], b[3]], start: [at[0], at[1], at[2]], soils, gains, kinds, sky: w.f64_or("sky", 1.0)?, sea, green, windy, bog }
+}
+
+fn Land.read(p: Pack, world: World, move light: Picture) -> Land fails { std.json.Bad } {
+    let c = p.about()
+    let l = c.field("land")?
+    let (w, h, w2, h2) = (l.field("w")?.as_u64()?, l.field("h")?.as_u64()?, l.field("w2")?.as_u64()?, l.field("h2")?.as_u64()?)
+    let ground = rows16(p.bytes(span(l, "ground")?, 2), w2)
+    let top = rows16(p.bytes(span(l, "rest")?, 2), w)
+    // The fine heights are kept as what is left over from the coarse ones.
+    for b in 0..h {
+        let q = (b >> 1) * w2
+        let q1 = if b & 1 == 1 { q + w2 } else { q }
+        for a in 0..w {
+            let i = a >> 1
+            let j = if a & 1 == 1 { i + 1 } else { i }
+            let s = ground[q + i].to_i32() + ground[q + j].to_i32() + ground[q1 + i].to_i32() + ground[q1 + j].to_i32() + 2
+            let mean = if s >= 0 { s / 4 } else { -((3 - s) / 4) }
+            top[b * w + a] = (top[b * w + a].to_i32() + mean).to_i16()
+        }
+    }
+    let (rooms, decks) = (Vec.new<Vec<i16>>(), Vec.new<Vec<i16>>())
+    let r = l.field("room")?
+    while r.next_elem()? is .Some(e) { rooms.push(rows16(p.bytes((e.index(0)?.as_u64()?, e.index(1)?.as_u64()?), 2), w)) }
+    let d = l.field("deck")?
+    while d.next_elem()? is .Some(e) { decks.push(rows16(p.bytes((e.index(0)?.as_u64()?, e.index(1)?.as_u64()?), 2), w)) }
+    let level = Vec.new<i16>()
+    let lb = p.bytes(span(l, "level")?, 2)
+    for i in 0..w2 * h2 { level.push(i16_at(lb, 2 * i).to_i16()) }
+    let v = c.field("veil")?
+    let (va, vn) = (numbers(v.field("at")?)?, numbers(v.field("n")?)?)
+    let nature: [u64; 8] = [0; 8]
+    for i in 0..8u64 { nature[i] = if i == 4 { 3 } else { kind_number(world.kinds[i]) } }
+    let shades = Vec.new<f64>()
+    let i: u64 = 0
+    while i < light.data.len() { let g = light.data[i + 1].to_f64() / 255.0; shades.push(g * g); i += 4 * 97 }
+    shades.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    Land {
+        w, h, w2, h2, kw: l.field("kw")?.as_u64()?, x: l.field("x")?.as_f64()?, z: l.field("z")?.as_f64()?, cell: l.field("cell")?.as_f64()?, unit: l.field("unit")?.as_f64()?,
+        ground, top, rooms, decks, level, flow: std.slice.to_vec(p.bytes(span(l, "flow")?, 1)), kind: std.slice.to_vec(p.bytes(span(l, "kind")?, 1)), nature,
+        veil: Veil { at: [va[0], va[1], va[2]], n: [vn[0].to_i64(), vn[1].to_i64(), vn[2].to_i64()], cell: v.field("cell")?.as_f64()?, bits: std.slice.to_vec(p.bytes(span(v, "bits")?, 1)) },
+        usual: shades[shades.len() / 2], light: move light.data, open: world.outdoor, falls: Vec.new<Fall>(),
+        walk: { let b = world.box_; if world.outdoor { [b[0] - 1.0, b[1] + 1.0, b[2] - 1.0, b[3] + 1.0] } else { [b[0], b[1], b[2], 1.6] } },
+    }
+}
+
+fn round(x: f64) -> i64 { std.f64.floor(x + 0.5).to_i64() }
+/// The square of 1 cm at a spot.
+pub fn Land.at(l: Land, x: f64, z: f64) -> Option<u64> {
+    let (a, b) = (round((x - l.x) / l.cell), round((z - l.z) / l.cell))
+    if a < 0 || b < 0 || a >= l.w.to_i64() || b >= l.h.to_i64() { .None } else { .Some(b.to_u64() * l.w + a.to_u64()) }
+}
+/// How many floors are under something at height `y`: 0 is the ground itself.
+fn Land.floor(l: Land, k: u64, y: f64) -> u64 {
+    let n: u64 = 0
+    while n < l.rooms.len() && l.rooms[n][k] != 0 && y > l.rooms[n][k].to_f64() * l.unit - 0.02 { n += 1 }
+    n
+}
+fn Land.high(l: Land, k: u64, floor: u64) -> f64 { (if floor > 0 { l.decks[floor - 1][k] } else { l.top[k] }).to_f64() * l.unit }
+fn Land.small(l: Land, k: u64) -> u64 { let v = l.kind[(k / l.w / 4) * l.kw + (k % l.w) / 4].to_u64(); if v < 8 { l.nature[v] } else { 0 } }
+pub fn Land.kind_at(l: Land, x: f64, z: f64) -> u64 { if l.at(x, z) is .Some(k) { l.small(k) } else { 0 } }
+/// How high the water stands, or far below everything where there is none.
+pub fn Land.water(l: Land, x: f64, z: f64) -> f64 {
+    let (a, b) = (round((x - l.x) / 0.02), round((z - l.z) / 0.02))
+    if a < 0 || b < 0 || a >= l.w2.to_i64() || b >= l.h2.to_i64() { return -9.0 }
+    let v = l.level[b.to_u64() * l.w2 + a.to_u64()].to_i32()
+    if v == -32768 { -9.0 } else { v.to_f64() * l.unit }
+}
+/// How light it is around a spot, against what is usual.
+pub fn Land.bright(l: Land, x: f64, z: f64) -> f64 {
+    let (a, b) = (round((x - l.x) / 0.02), round((z - l.z) / 0.02))
+    let (s, m) = (0.0f64, 0.0f64)
+    for j in 0..5i64 { for i in 0..5i64 {
+        let (p, q) = (a + i * 3 - 6, b + j * 3 - 6)
+        if p < 0 || q < 0 || p >= l.w2.to_i64() || q >= l.h2.to_i64() { continue }
+        let g = l.light[(q.to_u64() * l.w2 + p.to_u64()) * 4 + 1].to_f64() / 255.0
+        s += g * g
+        m += 1.0
+    } }
+    if m > 0.0 { s / m / l.usual } else { 1.0 }
+}
+/// Height at a spot for something at height `y`: the highest floor that is under it.
+pub fn Land.height(l: Land, x: f64, z: f64, y: f64) -> f64 {
+    let (u, v) = if l.open { (bounded(x, l.x, l.x + (l.w - 1).to_f64() * l.cell), bounded(z, l.z, l.z + (l.h - 1).to_f64() * l.cell)) } else { (x, z) }
+    if l.at(u, v) is .Some(k) { l.high(k, l.floor(k, y)) } else { -0.8 }
+}
+/// Underside of what hangs over that spot, for something below it.
+pub fn Land.ceiling(l: Land, x: f64, z: f64, y: f64) -> f64 {
+    let .Some(k) = l.at(x, z) else { return 9.0 }
+    let n = l.floor(k, y)
+    if n < l.rooms.len() && l.rooms[n][k] != 0 { l.rooms[n][k].to_f64() * l.unit } else { 9.0 }
+}

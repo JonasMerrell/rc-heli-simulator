@@ -1,0 +1,87 @@
+/// Small sums with places, turns and speeds. Everything is written out the way web/net.js has it, so that both
+/// versions of the game see the same thing.
+namespace net
+
+pub const TAU: f64 = 6.283185307179586
+
+pub const ONE: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+
+fn bound(v: f64, a: f64, b: f64) -> f64 { std.f64.max(a, std.f64.min(b, v)) }
+/// Rounds as JavaScript does: halves always go up.
+fn round(x: f64) -> f64 {
+    let f = std.f64.floor(x)
+    if x - f >= 0.5 { f + 1.0 } else { f }
+}
+/// The rest after dividing by a power of two, never negative.
+fn rest(x: f64, by: f64) -> f64 { x - by * std.f64.floor(x / by) }
+fn wrap(a: f64) -> f64 { a - TAU * round(a / TAU) }
+fn turned(a: f64) -> f64 {
+    let v = rest(a, TAU)
+    if v < TAU { v } else { 0.0 }
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn long(a: [f64; 3]) -> f64 { std.f64.sqrt(dot(a, a)) }
+fn plus(a: [f64; 3], b: [f64; 3], k: f64) -> [f64; 3] { [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k] }
+fn times(a: [f64; 3], k: f64) -> [f64; 3] { [a[0] * k, a[1] * k, a[2] * k] }
+fn mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+fn unit(q: [f64; 4]) -> [f64; 4] {
+    let l = std.f64.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
+}
+fn slerp(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
+    let c = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    let s = if c < 0.0 { -1.0f64 } else { 1.0f64 }
+    c = c * s
+    let (p, q) = (1.0 - t, t)
+    if c < 0.9999 {
+        let w = std.f64.acos(c)
+        let d = std.f64.sin(w)
+        p = std.f64.sin(p * w) / d
+        q = std.f64.sin(q * w) / d
+    }
+    let k = q * s
+    unit([a[0] * p + b[0] * k, a[1] * p + b[1] * k, a[2] * p + b[2] * k, a[3] * p + b[3] * k])
+}
+/// Turned on for `s` seconds at `w` rad/s around its own axes.
+fn spun(q: [f64; 4], w: [f64; 3], s: f64) -> [f64; 4] {
+    let l = long(w)
+    let h = l * s / 2.0
+    if h < 1e-6 { return q }
+    let k = std.f64.sin(h) / l
+    mul(q, [w[0] * k, w[1] * k, w[2] * k, std.f64.cos(h)])
+}
+/// Turns an arrow.
+pub fn turn_by(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let t = [2.0 * (q[1] * v[2] - q[2] * v[1]), 2.0 * (q[2] * v[0] - q[0] * v[2]), 2.0 * (q[0] * v[1] - q[1] * v[0])]
+    [
+        v[0] + q[3] * t[0] + q[1] * t[2] - q[2] * t[1],
+        v[1] + q[3] * t[1] + q[2] * t[0] - q[0] * t[2],
+        v[2] + q[3] * t[2] + q[0] * t[1] - q[1] * t[0],
+    ]
+}
+/// Which way something faces, seen from above.
+pub fn heading(q: [f64; 4]) -> f64 { std.f64.atan2(2.0 * (q[0] * q[2] + q[3] * q[1]), 1.0 - 2.0 * (q[0] * q[0] + q[1] * q[1])) }
+
+/// Chance that is handed in from outside, so that this package needs nothing from the system.
+@derive(Copy)
+pub struct Dice { state: u64 }
+pub fn Dice.new(seed: u64) -> Dice { Dice { state: seed } }
+/// From 0 up to 1.
+@overflow(wrap)
+pub fn Dice.roll(mut d: Dice) -> f64 {
+    d.state = d.state + 0x9E3779B97F4A7C15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z = z ^ (z >> 31)
+    (z >> 11).to_f64() / 9007199254740992.0
+}
+fn Dice.between(mut d: Dice, a: f64, b: f64) -> f64 { a + d.roll() * (b - a) }

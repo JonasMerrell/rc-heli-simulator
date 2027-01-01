@@ -1,0 +1,241 @@
+/// The shaders of water: what the surface looks like, falls, drops and mist. They are those of the browser version (web/water.js).
+namespace crawler
+
+/// Waves that stand still in fast water, with their crests across the flow and as long as the speed asks for.
+const WATER_STAND: str = r#"
+uniform sampler2D wRidge;
+  float wHash(vec2 p){ uvec2 q = uvec2(ivec2(p)); uint h = q.x * 374761393u + q.y * 668265263u; h = (h ^ (h >> 13)) * 1274126177u; return float((h ^ (h >> 16)) & 65535u) / 65535.; }
+  const float SQ = .11;
+  void wCell(vec2 p, vec2 o, out vec2 dir, out float v, out float part, out vec2 c){ vec2 q = p / SQ - .5, f = fract(q); c = floor(q) + o; vec4 g = textureLod(wGrid, wAt((c + .5) * SQ), 0.); v = length(g.zw); dir = v > 1e-4 ? g.zw / v : vec2(1., 0.); f = smoothstep(.1, .9, f); vec2 k = mix(1. - f, f, o); part = k.x * k.y; }
+  float wSteep(float v){ return smoothstep(.24, .75, v) * .36; }
+  float wLong(float v){ return clamp(.64 * v * v, .045, .2); }
+"#
+const WATER_LIFT: str = r#"
+float wLift(vec2 p){ float h = wSwell(p);
+    #ifdef TANK
+      // The mesh is coarser than the tank: only what it can follow lifts it, the slopes below show the rest.
+      vec2 u = (p - wPool.xy) * wPool.z; float in1 = wIn(u); if (in1 > 0.) { float s = 0.; for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) s += textureLod(wRaw, u + vec2(i, j) * .0036, 0.).r * (3. - abs(float(i))) * (3. - abs(float(j))); h += s / 81. * in1; }
+    #endif
+    #ifdef FINE
+      vec4 g = textureLod(wGrid, wAt(p), 0.); if (dot(g.zw, g.zw) > .05) for (int i = 0; i < 4; i++) { vec2 d, c; float v, k; wCell(p, vec2(i & 1, i >> 1), d, v, k, c); float L = wLong(v) * 4.; vec2 q = vec2(dot(p, d), dot(p, vec2(-d.y, d.x))) / L; q.x += .06 * sin(wTime * 1.7 + 6.28 * wHash(c)); h += textureLod(wRidge, q, 1.).b * L * wSteep(v) * k * smoothstep(.2, .6, L); }
+      h *= smoothstep(0., .02, g.y);
+    #endif
+    return h; }
+"#
+const SURFACE_DECL: str = r#"
+in vec3 vAt; in vec2 vLean; in float vCut;  
+  uniform sampler2D wTint, wMark, wRipple, wFoam, wWave, wSilt; uniform highp sampler2D wColor, wDepth; uniform mat4 truckInverse;
+  #define wUnproj truckInverse
+  #define wProj projectionMatrix
+  #define wPx screen.xy
+  const vec3 wDeepTone = vec3(.012, .031, .024), wMudTone = vec3(.095, .076, .044);
+  float wFoamy, wSoft, wBlur, wBusy = 0.; vec3 wT, wUnder, wUp, wScatter, wFoamTone; vec2 wLean2; float wFade;
+  vec3 wWorld(vec2 u, float d){ vec4 q = wUnproj * vec4(vec3(u, d) * 2. - 1., 1.); return q.xyz / q.w; }
+  // Metres from the camera, along its axis.
+  float wFar(float d){ return wProj[3][2] / (d * 2. - 1. + wProj[2][2]); }
+  // Two copies of a tile ride the flow in turns: one fades out and jumps back while the other is in full view.
+  void wRide(sampler2D t, vec2 p, vec2 v, float scale, float turn, float off, out vec4 a, out vec4 b, out float k){
+    float s = wTime / turn + off, f = fract(s), g = fract(s + .5); vec2 dx = dFdx(p) * scale, dy = dFdy(p) * scale;
+    a = textureGrad(t, (p - v * (f - .5) * turn) * scale + floor(s) * vec2(.37, .61), dx, dy); b = textureGrad(t, (p - v * (g - .5) * turn) * scale + floor(s + .5) * vec2(.37, .61) + .5, dx, dy); k = abs(2. * f - 1.); }
+  void wAdd(vec4 t, float a, inout vec2 s, inout float rest){ s += t.xy * a; rest += a * a * max(t.a - dot(t.xy, t.xy), 0.); }
+  // Foam shows where there is more of it than the lace asks for: a little gives thin threads, a lot closes the holes.
+  float wLace(float t, float much){ float w = .07 + fwidth(t) * .7; return smoothstep(t - w, t + w, much) * smoothstep(.0, .12, much); }
+  #ifdef COPY
+  // Follows a mirrored ray through this frame's picture of the ground.
+  vec4 wMirror(vec3 p, vec3 r, out float at){ at = 0.;
+    float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715)))), s = .006 - .006 * p.z, was = 0., t = s * (.35 + .65 * n); vec4 P = wProj * vec4(p, 1.), R = wProj * vec4(r, 0.);
+    for (int i = 0; i < 18; i++) { vec4 c = P + R * t; if (c.w <= 0.) break; vec2 u = c.xy / c.w * .5 + .5; if (u.x < 0. || u.y < 0. || u.x > 1. || u.y > 1.) break;
+      float gap = c.w - wFar(textureLod(wDepth, u, 0.).r);
+      if (gap > 0. && gap < s * 1.2 + .03) { float a = was, b = t; for (int j = 0; j < 5; j++) { float m = .5 * (a + b); vec4 h = P + R * m; vec2 w = h.xy / h.w * .5 + .5; if (h.w > wFar(textureLod(wDepth, w, 0.).r)) b = m; else a = m; u = mix(u, w, .999); }
+        vec2 e = smoothstep(vec2(0.), vec2(.1), u) * smoothstep(vec2(0.), vec2(.1), 1. - u); at = b; return vec4(min(textureLod(wColor, u, 0.).rgb, vec3(12.)), e.x * e.y); }
+      was = t; s *= 1.31; t += s; }
+    return vec4(0.); }
+  // Is there something just as far along a ray right beside it?
+  vec4 wBeside(vec3 p, vec3 r, float at, float edge){ vec3 q = p + r * at; vec4 c = wProj * vec4(q, 1.); vec2 u = c.xy / c.w * .5 + .5; float gap = -q.z - wFar(textureLod(wDepth, u, 0.).r); return abs(gap) < .025 + .08 * at ? vec4(min(textureLod(wColor, u, 0.).rgb, vec3(12.)), 1.) * edge : vec4(0.); }
+  #endif
+"#
+const SURFACE_MAIN: str = r#"
+if (vCut > 0.) discard;
+  vec2 wp = vAt.xz, wg = wAt(wp); vec3 wV = cameraPosition - vAt; float wAway = length(wV); wV /= wAway;
+  vec4 wq = texture(wGrid, wg), wt = texture(wTint, wg), wm = texture(wMark, wg); vec2 wf = wq.zw; float wSpeed = length(wf), wd = max(wq.y, 0.), wild = wm.g, wn = wm.r;
+  vec2 ws = vec2(0.); float wRest = 0., wBrim = 0., wStreak = 0., wQuick = smoothstep(.25, .45, wSpeed);
+  // Slow swell, ripples on their way, and small chop where the water is in a hurry.
+  float wCalm = .35 + .65 * smoothstep(0., .02, wd);
+  vec4 ta, tb; float tk;
+  #ifdef FINE
+    wAdd(texture(wRipple, wp * 2.1 + vec2(.021, .013) * wTime), (.022 + .05 * wild + .03 * wm.b) * wCalm, ws, wRest);
+    wAdd(texture(wRipple, mat2(.8, .6, -.6, .8) * wp * 3.3 - vec2(.034, -.019) * wTime), (.02 + .05 * wild + .05 * wm.b) * wCalm, ws, wRest);
+    wRide(wRipple, wp, wf, 5.7, .9, wn, ta, tb, tk); { float a = .012 + .11 * smoothstep(.03, .45, wSpeed) + .16 * wild + .10 * wm.b, k = inversesqrt(tk * tk + (1. - tk) * (1. - tk)); wAdd(ta, a * (1. - tk) * k * wCalm, ws, wRest); wAdd(tb, a * tk * k * wCalm, ws, wRest); }
+    wRide(wRipple, wp.yx + 3.1, wf.yx * .9, 14.3, .5, wn * 1.7, ta, tb, tk); { float a = .004 + .07 * smoothstep(.08, .6, wSpeed) + .20 * wild + .10 * wm.b, k = inversesqrt(tk * tk + (1. - tk) * (1. - tk)); wAdd(ta.yxzw, a * (1. - tk) * k * wCalm, ws, wRest); wAdd(tb.yxzw, a * tk * k * wCalm, ws, wRest); }
+  #else
+    wRide(wRipple, wp, wf, 5., .9, 0., ta, tb, tk); { float a = .03 + .13 * smoothstep(.03, .45, wSpeed) + .22 * wild + .12 * wm.b; wAdd(ta, a * (1. - tk) * wCalm, ws, wRest); wAdd(tb, a * tk * wCalm, ws, wRest); }
+  #endif
+  float wMuch = wt.a;
+  #ifndef PLAIN
+  if (wQuick > 0.) { vec2 dx = dFdx(wp), dy = dFdy(wp), sum = vec2(0.); float high = 0., var = 0.;
+    for (int i = 0; i < 4; i++) { vec2 d, c; float v, k; wCell(wp, vec2(i & 1, i >> 1), d, v, k, c); if (k < .002) continue; vec2 e = vec2(-d.y, d.x); float L = wLong(v) * 4., st = wSteep(v), r = wHash(c); mat2 R = mat2(d.x, e.x, d.y, e.y);
+      vec2 q = R * wp / L; q.x += .06 * sin(wTime * 1.7 + 6.28 * r); vec4 t = textureGrad(wRidge, q, R * dx / L, R * dy / L); t.xy *= st; sum += k * (d * t.x + e * t.y); var += k * st * st * max(t.a - dot(t.xy, t.xy) / max(st * st, 1e-4), 0.); high += k * t.b * smoothstep(.3, .8, v);
+      vec2 S = vec2(2.6, 6.2); q = R * wp * S - vec2(wTime * v * S.x, r); wStreak += k * textureGrad(wFoam, q, R * dx * S, R * dy * S).r; }
+    ws += sum * smoothstep(0., .02, wd); wRest += var; wBrim = high; wMuch *= .75 + .9 * clamp(high * 14., -.5, 1.); wMuch += .8 * wQuick * smoothstep(.035, .09, high) * smoothstep(.4, .75, wSpeed + .4 * wild); }
+  #endif
+  #ifdef TANK
+    vec2 wu = (wp - wPool.xy) * wPool.z; vec4 tank = texture(wWave, wu) * wIn(wu); tank.xy /= 1. + 1.3 * length(tank.xy);
+    // A wave that a wheel makes is never as smooth as glass: small ripples ride on it and break up what it mirrors.
+    float wRough = min(length(tank.xy), .6) + .3 * min(tank.a, 1.); if (wRough > .01) { wAdd(texture(wRipple, wp * 8.7 + vec2(.05, -.07) * wTime), .3 * wRough, ws, wRest); wAdd(texture(wRipple, wp.yx * 23.1 - vec2(.09, .06) * wTime).yxzw, .42 * wRough, ws, wRest); }
+    ws += tank.xy; wMuch += tank.a; wRest += .02 * tank.a; wBusy = smoothstep(0., .3, wRough);
+    float wCloud = texture(wSilt, wu).r * wIn(wu);
+  #else
+    float wCloud = 0.;
+  #endif
+  if (wSea > 0.) { vec2 m = texture(wTide, wg).rg; if (m.g > 0.) { const float e = .012; float h0 = wSwell(wp); ws += vec2(wSwell(wp + vec2(e, 0.)) - h0, wSwell(wp + vec2(0., e)) - h0) / e;
+    // The crest breaks where it gets shallow and leaves a net of foam behind it.
+    float since = fract(wPhase(wp, m.r) / 6.2831853 - .25), thin = smoothstep(.034, .004, wd) * m.g; wMuch += thin * (1.05 * smoothstep(.91, 1., since) + .62 * exp(-since * 3.8)); } }
+  // How deep it is here: from the picture of the ground where there is one, else from the map.
+  float wDeepHere = wd; vec2 wSuv = gl_FragCoord.xy * wPx; wSoft = 1.;
+  #ifdef COPY
+    vec3 wb0 = wWorld(wSuv, texture(wDepth, wSuv).r); wDeepHere = max(vAt.y - wb0.y, 0.); float wPixel = wAway * wPx.y * .6;
+    wSoft = smoothstep(0., .0012 + wPixel * .8, wDeepHere);
+  #else
+    wSoft = smoothstep(-.0005, .004, wq.y + wSwell(wp));
+  #endif
+  // The skin of the water climbs a millimetre or two where it touches something.
+  float wSkin = exp(-wDeepHere / .0011); if (wSkin > .02) { vec2 wShore = vec2(textureLod(wGrid, wg + vec2(wBox.z * .02, 0.), 0.).y - textureLod(wGrid, wg - vec2(wBox.z * .02, 0.), 0.).y, textureLod(wGrid, wg + vec2(0., wBox.w * .02), 0.).y - textureLod(wGrid, wg - vec2(0., wBox.w * .02), 0.).y); wShore /= length(wShore) + .002;
+  ws -= wShore * wSkin * .45; }
+  // Foam: carried by the flow, held up along the shore and around stones.
+  float wEdge = exp(-pow(max(wDeepHere - .0015, 0.) / .0045, 1.5)) * smoothstep(.015, .25, wSpeed + .5 * wm.b); wMuch += wEdge * .36;
+  vec4 wPatch = texture(wFoam, wp * 1.7 + vec2(.004, .007) * wTime); wMuch *= .5 + 1. * wPatch.b; wMuch = .92 * (1. - exp(-wMuch * 1.25));
+  float wLook = 1.;
+  #ifdef PLAIN
+    wRide(wFoam, wp, wf, 7.6, .45, 0., ta, tb, tk); wMuch *= .8;
+  #else
+    wRide(wFoam, wp, wf, 7.6, 1.3, wn, ta, tb, tk);
+  #endif
+  { float fine = mix(ta.g, tb.g, tk), l = wLace(ta.r, wMuch) * (1. - tk) + wLace(tb.r, wMuch) * tk;
+    #ifndef PLAIN
+      l = mix(l, wLace(wStreak, wMuch), wQuick * .8);
+    #endif
+    wFoamy = clamp(l, 0., 1.) * wSoft; wLook = .62 + .42 * fine; }
+  float wThick = wFoamy * mix(.42, .96, smoothstep(.15, .9, wMuch));
+  wLean2 = vLean + ws; vec2 wdx = dFdx(ws), wdy = dFdy(ws); wRest += min(.18 * (dot(wdx, wdx) + dot(wdy, wdy)), .08);
+  wUp = normalize(vec3(-wLean2.x, 1., -wLean2.y)); { float c = dot(wUp, wV); if (c < .03) wUp = normalize(wUp + wV * (.04 - c)); }
+  // Light that goes in, and what is left of it when it comes back out.
+  float wMurk = clamp(wm.r + wCloud * 1.6, 0., 1.); vec3 wSigma = mix(vec3(12.5, 6.6, 8.), vec3(12., 14.5, 25.), wMurk) + wCloud * vec3(48., 58., 76.); vec3 wBend = refract(-wV, normalize(vec3(-wLean2.x * .7, 1., -wLean2.y * .7)), .7502);
+  #ifdef COPY
+    // Looking along the water, the straight line of sight ends much farther out than the bent one, so how far the
+    // bent one goes comes from the map: the depth right here, corrected by the depth where it would end.
+    { float by = max(-wBend.y, .25), len = min(wDeepHere, wd + .003) / by; len = clamp(min(mix(len, max(textureLod(wGrid, wAt(vAt.xz + wBend.xz * len), 0.).y, 0.) / by, .6), wDeepHere / by), 0., .5);
+      vec4 c = wProj * viewMatrix * vec4(vAt + wBend * len, 1.); vec2 u = c.xy / c.w * .5 + .5; u = mix(wSuv, u, smoothstep(vec2(0.), vec2(.03), u) * smoothstep(vec2(0.), vec2(.03), 1. - u));
+      // Something that stands in front of the water, or out of it, is not what the bent ray sees.
+      float d = texture(wDepth, u).r, path = len; vec3 b = wWorld(u, d); if (b.y > vAt.y || wFar(d) < vViewPosition.z - .001) u = wSuv; else path = min(len, length(b - vAt));
+      wT = exp(-wSigma * path * (1. + .8 * by)); wUnder = texture(wColor, u).rgb; }
+  #else
+    wT = exp(-wSigma * wDeepHere * (1. / max(-wBend.y, .3) + .8)); wUnder = vec3(0.);
+  #endif
+  wScatter = mix(wDeepTone, wMudTone, wMurk); wFoamTone = vec3(.80, .81, .79) * wLook; wBlur = sqrt(sqrt(.00035 + min(wRest * 2., .25))); wFoamy = wThick;
+  diffuseColor = vec4(1.);
+"#
+const SURFACE_END: str = r#"
+float wNV = clamp(dot(wUp, wV), 0., 1.), wF = .02 + .98 * pow(1. - wNV, 5.) * (1. - .6 * wBlur);
+  vec3 wAll = totalDiffuse, wShine = reflectedLight.directSpecular; wShine *= 1. / (1. + max(wShine.r, max(wShine.g, wShine.b)) / 9.); wShine *= 1. - .72 * wBusy;
+  #ifdef PLAIN
+    wShine = min(wShine, vec3(1.5)); wFoamTone *= .7;
+  #endif
+  // In a cave there is little to mirror.
+  float wOpen = clamp(dot(vBaked * vBaked, vec3(.3, .6, .1)) * bakedPeak * .7 + .04, .08, 1.); vec3 wSky = radiance * wOpen;
+  #ifdef COPY
+    // One ray, and four looks right beside where it ended, so that the edges of what is mirrored don't crawl.
+    // Seen from above there is next to nothing to mirror.
+    if (wF > .03) { vec2 o1 = dFdx(wLean2), o2 = dFdy(wLean2); mat3 M = mat3(viewMatrix); vec3 r = reflect(-wV, wUp); r.y = max(abs(r.y), .02); float at; vec4 m = wMirror(-vViewPosition, normalize(M * r), at);
+      if (at > 0.) { float e = m.a; m = vec4(m.rgb, 1.) * e * .2; for (int i = 0; i < 4; i++) { vec2 o = (i < 2 ? o1 : o2) * (float(i & 1) - .5) * 1.5; r = reflect(-wV, normalize(wUp - vec3(o.x, 0., o.y))); r.y = max(abs(r.y), .02); m += .2 * wBeside(-vViewPosition, normalize(M * r), at, e); } } wSky = wSky * (1. - m.a) + m.rgb; wSky = mix(radiance * wOpen, wSky, smoothstep(.03, .04, wF)); }
+  #endif
+  vec3 wOver = wSky * wF + wShine + wAll * (1. - wF) * wScatter * (1. - wT); wOver += (wSky * .12 + wAll * .05) * wSkin * wSoft * smoothstep(0., .0012, wDeepHere);
+  #ifdef COPY
+    vec3 wOut = mix(wUnder * wT * (1. - wF) + wOver, wAll * wFoamTone + wShine * .15, wFoamy); pc_fragColor = vec4(mix(texture(wColor, wSuv).rgb, wOut, wSoft), 1.);
+  #else
+    float wA = 1. - dot(wT, vec3(.3, .5, .2)) * (1. - wF); pc_fragColor = vec4(mix(wOver, wAll * wFoamTone, wFoamy), mix(wA, 1., wFoamy)) * wSoft;
+  #endif
+"#
+const SHEET_MAIN: str = r#"
+float fs = vRun.x, down = clamp(vRun.z, 0., 1.), born = vRun.y - wTime, ly = vRun.w * .37; vec2 fx = vec2(dFdx(fs), dFdy(fs)), fy = vec2(dFdx(vRun.y), dFdy(vRun.y));
+      #define FALL(kx, ky, o) textureGrad(wRipple, vec2(fs * kx, born * ky) + o, vec2(fx.x * kx, fy.x * ky), vec2(fx.y * kx, fy.y * ky))
+      vec4 a = FALL(6.1, .6, ly), b = FALL(17., 1.3, ly * 1.7 + .3), c = FALL(43., 2.9, ly * 2.3 + .7); float rope = texture(wRipple, vec2(fs * 2.3 + ly, wTime * .013)).b * 34. + texture(wRipple, vec2(fs * 5.9 - ly, .4 - wTime * .021)).b * 26., strands = a.b * 24. + b.b * 24. * (.4 + down) + rope * (.35 + .5 * down), threads = c.b * 40., edge = smoothstep(0., .012, fs) * smoothstep(0., .012, vWide - fs);
+      float fine = b.x * .5 + a.x * .3 + c.x * .3, gone = mix(-1.6, .62, pow(down, .5)) - (vStrong - .6) * .8 THIN, cover = smoothstep(gone - .1, gone + .7 + .5 * down, strands * (1. - .2 * down) + threads * (.15 + .5 * down) + (edge - 1.) * 2.5) * smoothstep(0., .35, edge);
+      float lace = smoothstep(-.6, 1.6, strands * .5 + threads * .8 + down * .4); float milk = clamp(.05 + .46 * down, 0., 1.) * (.10 + 1.1 * lace); float start = smoothstep(-.09, .01, vRun.y), last = 1. - smoothstep(.97, 1.02, vRun.z); cover *= start * last; diffuseColor = vec4(1.);
+"#
+const SHEET_END: str = r#"
+{ vec3 v = normalize(vViewPosition); float nv = abs(dot(normal, v)), F = .02 + .98 * pow(1. - nv, 5.); float open = clamp(dot(vBaked * vBaked, vec3(.3, .6, .1)) * bakedPeak * .7 + .04, .08, 1.);
+        vec3 white = totalDiffuse * vec3(.80, .84, .86) * milk, over = (radiance * open * (F + .05) + min(reflectedLight.directSpecular, vec3(14.))) * (1. - .5 * milk); float al = clamp(milk * .85 + F * .6 + .06, 0., 1.);
+        #ifdef PLAIN
+          white *= .7; over = min(over, vec3(.5));
+        #endif
+        pc_fragColor = vec4(white + over, al) * cover; }
+"#
+const SHEET_DECL: str = r#"
+in float vWide; in vec4 vRun; in vec3 vSide; in float vStrong; uniform sampler2D wRipple;
+      #ifdef PLAIN
+        #define THIN - 1.1
+      #else
+        #define THIN
+      #endif
+"#
+const SHEET_VERT: str = r#"
+vRun = run; vSide = vec3(away.z, 0., -away.y); vWide = away.x; vStrong = strong; vec3 transformed = position; { float d = clamp(run.z, 0., 1.); vec4 t = textureLod(wRipple, vec2(run.x * 3.1, (run.y - wTime) * 1.2) + run.w * .37, 2.); vec3 o = vec3(away.y, 0., away.z); transformed += o * (t.b * 42. * .009 * d + .0015 * sin(run.x * 90. + run.w)); transformed += vec3(-o.z, 0., o.x) * t.x * .003 * d; }
+"#
+/// lip: a corner of the lip and its direction. fall: how long, speed, time to fall, amount. more_: top, bottom, kind, size.
+const DROP_PATH: str = r#"
+layout(location = 6) in vec4 lip; layout(location = 7) in vec4 fall; layout(location = 8) in vec4 dice; layout(location = 9) in vec4 more_; out vec2 vSpot; out float vFade; out float vDice;
+    float r1(float a){ return fract(sin(a * 91.17 + dice.w * 47.3) * 4375.85); }
+"#
+const SPRAY_END: str = r#"
+{ float a = (1. - dd) * vFade; vec3 c = totalDiffuse * .62 + min(reflectedLight.directSpecular, vec3(10.)) * .8 + totalDiffuse * .5 * smoothstep(.45, .0, length(vSpot - vec2(-.25, .35))); pc_fragColor = vec4(c, .75) * a; }
+"#
+const SPRAY_VERT: str = r#"
+vec3 transformed = vec3(0.); vec3 vel; vSpot = position.xy; vDice = dice.w; vec3 along = vec3(lip.z, 0., lip.w), out1 = vec3(-lip.w, 0., lip.z), p; float g = 9.81;
+      if (more_.z < .5) { float T = fall.z, s = wTime / T / 1.02 + dice.x, k = floor(s), t = fract(s) * T * 1.02; float u = r1(k), q = r1(k + .37) - .5; vel = out1 * fall.y * (1. + q * .7) + along * (r1(k + .7) - .5) * .1; p = vec3(lip.x, more_.x, lip.y) + along * u * fall.x + vel * t; p.y -= .5 * g * t * t; vel.y = -g * t; vFade = smoothstep(.3, .75, t / T) * step(p.y, more_.x); }
+      else { float up = (.35 + .95 * dice.y * dice.y) * (.6 + .5 * fall.w), T = 2. * up / g, s = wTime / (T + .05) + dice.x, k = floor(s), t = fract(s) * (T + .05); float a = 6.2832 * r1(k), q = .06 + .26 * r1(k + .21); vel = vec3(cos(a) * q, up, sin(a) * q) + out1 * .06; p = vec3(lip.x, more_.y, lip.y) + along * r1(k + .5) * fall.x + out1 * (fall.y * fall.z + (r1(k + .83) - .5) * .04) + vel * t; p.y -= .5 * g * t * t; vel.y -= g * t; vFade = step(t, T); }
+      { vec3 v = mat3(viewMatrix) * vel; vec4 m = viewMatrix * vec4(p, 1.); float px = 1.1 * -m.z / (projectionMatrix[1][1] * screen.w), wide = max(more_.w, px), len = length(v.xy) * .007 + wide; vFade *= min(1., more_.w / px) * min(1., more_.w / px + .3); vec2 d = length(v.xy) > .01 ? normalize(v.xy) : vec2(0., 1.); vec2 o = d * position.y * len + vec2(d.y, -d.x) * position.x * wide; transformed = p + (vec4(o, 0., 0.) * viewMatrix).xyz; }
+"#
+const MIST_MAIN: str = r#"
+float dd = dot(vSpot, vSpot); if (dd > 1.) discard; float puff = textureLod(wFoam, vSpot * .09 + vDice * 7. + vec2(0., -wTime * .02), 3.).b * .6 + textureLod(wFoam, vSpot * .19 + vDice * 3., 2.).b * .4; float thick = (1. - dd) * (1. - dd) * smoothstep(.15, .8, puff) * vFade; diffuseColor = vec4(1.);
+"#
+const MIST_END: str = r#"
+#ifdef COPY
+        thick *= smoothstep(0., .05, wFar(texture(wDepth, gl_FragCoord.xy * wPx).r) - vViewPosition.z);
+      #endif
+      pc_fragColor = vec4(totalDiffuse * .9, 1.) * thick;
+"#
+const MIST_VERT: str = r#"
+vec3 transformed; vSpot = position.xy; { vec3 along = vec3(lip.z, 0., lip.w), out1 = vec3(-lip.w, 0., lip.z); float T = 1.6 + 1.6 * dice.y, s = wTime / T + dice.x, k = floor(s), t = fract(s); vDice = fract(dice.w + k * .37); float wide = more_.w * (.45 + 1.3 * t); vec3 p = vec3(lip.x, more_.y, lip.y) + along * r1(k + .5) * fall.x + out1 * (fall.y * fall.z + (r1(k + .2) - .35) * .07 + .10 * t) + along * (r1(k + .9) - .5) * .12 * t; p.y += .012 + .10 * t * (.5 + dice.z); vFade = smoothstep(0., .18, t) * (1. - t) * .30 * fall.w; transformed = p + (vec4(position.xy * wide, 0., 0.) * viewMatrix).xyz; }
+"#
+/// One step of the wave tank around the truck: how high (r), how fast (g), foam (b), how long ago it was wet (a). look: how far the tank moved. extra: where it is.
+const TANK_STEP: str = r#"
+//@read
+layout(location = 0) out vec4 pc_fragColor; in vec2 uv0; uniform sampler2D src; uniform vec4 look, extra; uniform vec4 knock[16], from[16]; 
+    void main(){ const float e = 1. / 512., dx = .0046875, dt = .0083333; vec2 p = extra.xy + uv0 * 2.4, g = wAt(p), s = uv0 + look.xy; vec4 m = textureLod(wGrid, g, 0.); float d = m.y, sea = step(0., g.x) * step(0., g.y) * step(g.x, 1.) * step(g.y, 1.) * step(-.4, d);
+      vec2 a = s - m.zw * smoothstep(.02, .06, length(m.zw)) * dt / 2.4; vec4 c = textureLod(src, a, 0.); float wet = textureLod(src, s, 0.).a; if (s.x < 0. || s.y < 0. || s.x > 1. || s.y > 1.) { c = vec4(0.); wet = 0.; }
+      vec2 n = (textureLod(src, a + vec2(e, 0.), 0.).rg + textureLod(src, a - vec2(e, 0.), 0.).rg + textureLod(src, a + vec2(0., e), 0.).rg + textureLod(src, a - vec2(0., e), 0.).rg) * 4. + textureLod(src, a + e, 0.).rg + textureLod(src, a - e, 0.).rg + textureLod(src, a + vec2(e, -e), 0.).rg + textureLod(src, a + vec2(-e, e), 0.).rg; vec2 lap = (n - 20. * c.rg) / 6. / (dx * dx);
+      vec2 r = min(uv0, 1. - uv0); float rim = 1. - smoothstep(0., .08, min(r.x, r.y)), shoal = 1. - smoothstep(0., .008, d);
+      float v = c.g + (min(9.81 * max(d, 0.), .1) * lap.x + 3e-5 * lap.y) * dt; v *= exp(-dt * (.55 + 26. * shoal + 18. * rim)); float h = (c.r + v * dt) * exp(-dt * (.2 + 22. * shoal)), foam = c.b * exp(-dt * .9);
+      for (int i = 0; i < 16; i++) { if (knock[i].w == 0.) continue; vec2 q = p - knock[i].xy, o = p - from[i].xy; float R = knock[i].z * knock[i].z, k = exp(-dot(q, q) / R); h += knock[i].w * (k - from[i].z * exp(-dot(o, o) / R)); foam += from[i].w * exp(-dot(q, q) / R * .8) * step(0., d); }
+      if (sea < .5) { h = v = 0.; } h = clamp(h, -.02, .02); foam = min(foam, 1.2) * step(-.03, d); wet = max(wet * exp(-dt / 9.), smoothstep(-.001, .001, d + h) * step(-.05, d)); pc_fragColor = vec4(h, clamp(v, -3., 3.), foam, wet); }
+"#
+/// Silt that the wheels stir up drifts with the water and settles. look.z: seconds.
+const SILT_STEP: str = r#"
+layout(location = 0) out vec4 pc_fragColor; in vec2 uv0; uniform sampler2D src; uniform vec4 look, extra; uniform vec4 stir[4];   float at(vec2 u){ return u.x < 0. || u.y < 0. || u.x > 1. || u.y > 1. ? 0. : textureLod(src, u, 0.).r; }
+    void main(){ const float e = .7 / 256.; vec2 p = extra.xy + uv0 * 2.4; vec4 m = textureLod(wGrid, wAt(p), 0.); vec2 a = uv0 + look.xy - m.zw * look.z / 2.4; float s = at(a), n = (at(a + vec2(e, e)) + at(a + vec2(-e, e)) + at(a + vec2(e, -e)) + at(a - e)) * .25; s = mix(s, n, min(look.z * 5., .5)) * exp(-look.z / 9.);
+      for (int i = 0; i < 4; i++) { vec2 q = p - stir[i].xy; s += stir[i].w * exp(-dot(q, q) / (stir[i].z * stir[i].z)); } pc_fragColor = vec4(min(s, 1.) * step(-.01, m.y), 0., 0., 1.); }
+"#
+const TANK_SLOPES: str = r#"
+layout(location = 0) out vec4 pc_fragColor; in vec2 uv0; uniform sampler2D src; vec4 at(float x, float y){ return textureLod(src, uv0 + vec2(x, y) / 512., 0.); }
+    void main(){ vec4 a = at(-1., -1.), b = at(0., -1.), c = at(1., -1.), d = at(-1., 0.), e = at(1., 0.), f = at(-1., 1.), g = at(0., 1.), h = at(1., 1.), o = at(0., 0.); const float k = 26.66667;
+      pc_fragColor = vec4((c.r + 2. * e.r + h.r - a.r - 2. * d.r - f.r) * k, (f.r + 2. * g.r + h.r - a.r - 2. * b.r - c.r) * k, o.r, o.b); }
+"#
+/// Foam: a net of threads (r), fine grain (g), patches (b).
+const LACE: str = r#"
+float hw(vec2 p, float n){ return h1(mod(p, n) + n * 7.); } float tn(vec2 p, float n){ vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f); return mix(mix(hw(i, n), hw(i + vec2(1., 0.), n), f.x), mix(hw(i + vec2(0., 1.), n), hw(i + 1., n), f.x), f.y); }
+    // Distance to the walls between bubbles.
+    float wall(vec2 p, float n){ vec2 c = floor(p), f = fract(p); float a = 9., b = 9.; for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { vec2 o = vec2(i, j), q = c + o; vec2 r = o + .1 + .8 * vec2(hw(q, n), hw(q + 31., n)) - f; float d = length(r); if (d < a) { b = a; a = d; } else b = min(b, d); } return b - a; }
+    void main(){ vec2 p = uv0, m = vec2(tn(p * 9., 9.), tn(p * 9. + 4.5, 9.)) - .5, k = vec2(tn(p * 27., 27.), tn(p * 27. + 13.5, 27.)) - .5; p += m * .055 + k * .014;
+      float a = wall(p * 6., 6.), b = wall(p * 14., 14.), c = wall(p * 33., 33.), s = tn(uv0 * 5., 5.) * .5 + tn(uv0 * 11., 11.) * .3 + tn(uv0 * 23., 23.) * .2;
+      float t = a * .62 + b * .52 + c * .36 + (s - .5) * .75; float web = min(min(a * 1.15, .16 + b * .95 + .35 * a), .34 + c * .9 + .45 * a) * .95 + (s - .5) * .55 + .04; t = mix(t * .78 + .02, web, .55); pc_fragColor = vec4(clamp(t, 0., 1.), 1. - clamp(c * 1.3, 0., 1.), clamp((s - .5) * 1.7 + .5, 0., 1.), 1.); }
+"#

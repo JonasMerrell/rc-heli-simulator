@@ -1,0 +1,165 @@
+/// A finished vehicle: parts that hang on each other, what they are made of, and handles to what moves. Plain numbers in
+/// the order in which the browser version draws them. The root stands at the balance point, x right, y up, z to the rear, in
+/// metres; everything below it is in millimetres.
+namespace craft
+
+/// A part or a joint. `shape` -1: only a joint that others hang on. `coat`: what it is made of.
+@derive(Copy)
+pub struct Node { up: i64, at: [f64; 3], turn: [f64; 4], scale: [f64; 3], shape: i64, coat: u64, casts: bool, shown: bool }
+/// Lines of a 3D print, stacked up along an axis of the part.
+@derive(Copy, Eq)
+pub enum Layers { None, X, Y }
+/// What a part is made of. Colours are linear. `varnish`: a clear coat on top (0 or 1) and how rough it is.
+/// `glow`: how strong `shine` is; the glass of the headlights waits at 0 for its switch. `mixed`: colour, roughness and metal
+/// come from the corners of the shape (`color` and `surf`). `worn`: chipped paint, `printed`: fine lines of a 3D print along the
+/// truck, `layers`: those of the tank's parts, `belt`: runs around the wheels, see BELT.
+@derive(Copy)
+pub struct Coat {
+    color: [f64; 3], rough: f64 = 1.0, metal: f64 = 0.0, opacity: f64 = 1.0, clear: bool = false, shine: [f64; 3] = [0.0, 0.0, 0.0], glow: f64 = 1.0, sky: f64 = 1.0
+    varnish: f64 = 0.0, varnish_rough: f64 = 0.0, offset: f64 = 0.0, painted: bool = false, both_sides: bool = false, map: i64 = -1, normal_map: i64 = -1
+    mixed: bool = false, worn: bool = false, printed: bool = false, layers: Layers = .None, belt: bool = false
+}
+/// Corners, three numbers each for place and side. The others are empty where a shape has none: `uv` two numbers, `color` three,
+/// `surf` two (roughness, metal), `link` one (only the belts: the place along the belt that a corner turns with).
+pub struct Shape { p: Vec<f32>, n: Vec<f32>, uv: Vec<f32>, color: Vec<f32>, surf: Vec<f32>, link: Vec<f32>, idx: Vec<u32> }
+/// Red, green, blue (sRGB) and alpha, row by row from the top; the top row belongs to v = 1.
+pub struct Picture { w: u64, h: u64, data: Vec<u8> }
+
+/// How the vehicle moves on its wheels: the simulation's own numbers. Metres and radians.
+@derive(Copy)
+pub struct Pose {
+    front_y: f64 = 0.0, rear_y: f64 = 0.0, front_tilt: f64 = 0.0, rear_tilt: f64 = 0.0, steer: f64 = 0.0, rear_steer: f64 = 0.0, wheel: f64 = 0.0
+    /// The tank: how far its drive wheels have turned, forward is positive, and its turret, to the left.
+    left: f64 = 0.0, right: f64 = 0.0, turret: f64 = 0.0
+}
+/// A bar between a point of an axle and one of the body. `turned`: it starts at the body.
+@derive(Copy)
+struct Strut { node: u64, mount: [f64; 3], body: [f64; 3], rear: bool, turned: bool }
+/// A steering servo's arm, the bar from it to a wheel, and the bar between the wheels.
+@derive(Copy)
+struct Servo { rear: bool, horn: u64, tie: u64, drag: u64 }
+/// The nodes that move. Axles and steered knuckles only where there are any.
+struct Gear { axles: Vec<u64>, height: f64, knuckles: [Vec<u64>; 2], struts: Vec<Strut>, servos: Vec<Servo>, tank: bool, tower: i64 }
+
+pub struct Model {
+    nodes: Vec<Node>
+    coats: Vec<Coat>
+    shapes: Vec<Shape>
+    pictures: Vec<Picture>
+    /// The wheels' nodes: front left, front right, rear left, rear right; those of the tank: right before left.
+    wheels: Vec<u64>
+    /// Where the headlights shine from and where the camera on board sits, in metres from the balance point, and how bright they are.
+    lamp: [f64; 3]
+    mount: [f64; 3]
+    bright: f64
+    /// The coat of the headlights' glass: light it with `glow`.
+    lens: i64
+    /// The end of the tank's barrel, looking the way it shoots; -1 where there is none.
+    muzzle: i64
+    /// How far the belts have run, right-hand one second.
+    belts: [f64; 2]
+    gear: Gear
+}
+
+fn Model.new() -> Model {
+    Model { nodes: Vec.new<Node>(), coats: Vec.new<Coat>(), shapes: Vec.new<Shape>(), pictures: Vec.new<Picture>(), wheels: Vec.new<u64>(), lamp: [0.0; 3], mount: [0.0; 3], bright: 1.0, lens: -1, muzzle: -1, belts: [0.0, 0.0], gear: Gear { axles: Vec.new<u64>(), height: 0.0, knuckles: [Vec.new<u64>(), Vec.new<u64>()], struts: Vec.new<Strut>(), servos: Vec.new<Servo>(), tank: false, tower: -1 } }
+}
+fn Model.joint(mut m: Model, up: i64, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0) -> u64 { m.nodes.push(Node { up, at: [x, y, z], turn: STILL, scale: ONES, shape: -1, coat: 0, casts: false, shown: true }); m.nodes.len() - 1 }
+fn Model.coat(mut m: Model, c: Coat) -> Mat { m.coats.push(c); .Coat { id: m.coats.len() - 1, map: c.map >= 0 } }
+fn Model.shape(mut m: Model, move s: Shape) -> u64 { m.shapes.push(s); m.shapes.len() - 1 }
+fn Model.part(mut m: Model, up: u64, shape: u64, coat: u64, casts: bool) -> u64 { let n = m.joint(up.to_i64()); m.nodes[n].shape = shape.to_i64(); m.nodes[n].coat = coat; m.nodes[n].casts = casts; n }
+
+fn swapped(list: [u64], new: [u64]) -> Vec<u64> { [new[i] for i in list] }
+/// Puts everything into the order in which the tree is walked, and drops what nothing uses.
+fn Model.sorted(move m: Model) -> Model {
+    let o = m
+    let n = o.nodes.len()
+    let below = Vec.filled<Vec<u64>>(n, Vec.new<u64>())
+    for i in 0..n { if o.nodes[i].up >= 0 { below[o.nodes[i].up.to_u64()].push(i) } }
+    let (order, todo): (Vec<u64>, Vec<u64>) = ([], [0])
+    while todo.len() > 0 {
+        let i = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        order.push(i)
+        for k in 0..below[i].len() { todo.push(below[i][below[i].len() - 1 - k]) }
+    }
+    let none = std.u64.MAX
+    let (place, shape, coat, pic) = (Vec.filled<u64>(n, 0), Vec.filled<u64>(o.shapes.len(), none), Vec.filled<u64>(o.coats.len(), none), Vec.filled<u64>(o.pictures.len(), none))
+    let (nodes, shapes, coats, pictures) = (Vec.with_capacity<Node>(n), Vec.new<Shape>(), Vec.new<Coat>(), Vec.new<Picture>())
+    for i in order {
+        let q = o.nodes[i]
+        place[i] = nodes.len()
+        if q.up >= 0 { q.up = place[q.up.to_u64()].to_i64() }
+        if q.shape >= 0 {
+            let s = q.shape.to_u64()
+            if shape[s] == none { shape[s] = shapes.len(); shapes.push(std.mem.replace(mut o.shapes[s], Shape { p: [], n: [], uv: [], color: [], surf: [], link: [], idx: [] })) }
+            q.shape = shape[s].to_i64()
+            if coat[q.coat] == none {
+                coat[q.coat] = coats.len()
+                let c = o.coats[q.coat]
+                if c.map >= 0 {
+                    let t = c.map.to_u64()
+                    if pic[t] == none { pic[t] = pictures.len(); pictures.push(std.mem.replace(mut o.pictures[t], Picture { w: 0, h: 0, data: [] })) }
+                    c.map = pic[t].to_i64()
+                }
+                coats.push(c)
+            }
+            q.coat = coat[q.coat]
+        }
+        nodes.push(q)
+    }
+    o.nodes = nodes
+    o.shapes = shapes
+    o.coats = coats
+    o.pictures = pictures
+    o.wheels = swapped(o.wheels, place)
+    if o.lens >= 0 { let l = coat[o.lens.to_u64()]; o.lens = if l == none { -1 } else { l.to_i64() } }
+    if o.muzzle >= 0 { o.muzzle = place[o.muzzle.to_u64()].to_i64() }
+    if o.gear.tower >= 0 { o.gear.tower = place[o.gear.tower.to_u64()].to_i64() }
+    o.gear.axles = swapped(o.gear.axles, place)
+    for i in 0..2u64 { o.gear.knuckles[i] = swapped(o.gear.knuckles[i], place) }
+    for i in 0..o.gear.struts.len() { o.gear.struts[i].node = place[o.gear.struts[i].node] }
+    for i in 0..o.gear.servos.len() { let s = o.gear.servos[i]; o.gear.servos[i] = Servo { rear: s.rear, horn: place[s.horn], tie: place[s.tie], drag: place[s.drag] } }
+    o
+}
+
+fn Model.own(m: Model, i: u64) -> Mat4 { let n = m.nodes[i]; compose(n.at, n.turn, n.scale) }
+/// Puts a bar of length 1 along y from `a` to `b`.
+fn Model.stretch(mut m: Model, i: u64, a: [f64; 3], b: [f64; 3]) { let d = less(b, a); m.nodes[i].at = a; m.nodes[i].scale = [1.0, long(d), 1.0]; m.nodes[i].turn = from_up(unit(d)) }
+
+/// Moves wheels, axles, steering, springs and shafts to where the simulation has them; of the tank the wheels, the belts and the turret.
+pub fn Model.pose(mut m: Model, s: Pose) {
+    if m.gear.tank {
+        for i in 0..m.wheels.len() { m.nodes[m.wheels[i]].turn = quat_x(-(if i % 2 == 1 { s.left } else { s.right })) }
+        m.belts = [belt_run(s.left), belt_run(s.right)]
+        if m.gear.tower >= 0 { m.nodes[m.gear.tower.to_u64()].turn = quat_y(s.turret) }
+        return
+    }
+    if m.gear.axles.len() < 2 { return }
+    let (front, rear) = (m.gear.axles[0], m.gear.axles[1])
+    m.nodes[front].at[1] = m.gear.height + s.front_y * 1000.0
+    m.nodes[front].turn = quat_z(s.front_tilt)
+    m.nodes[rear].at[1] = m.gear.height + s.rear_y * 1000.0
+    m.nodes[rear].turn = quat_z(s.rear_tilt)
+    let turn: [f64; 2] = [s.steer, s.steer * s.rear_steer]
+    for i in 0..2u64 { for k in 0..m.gear.knuckles[i].len() { m.nodes[m.gear.knuckles[i][k]].turn = quat_y(-turn[i]) } }
+    for i in 0..m.wheels.len() { m.nodes[m.wheels[i]].turn = quat_x(-s.wheel) }
+    let axles: [Mat4; 2] = [m.own(front), m.own(rear)]
+    for i in 0..m.gear.struts.len() {
+        let q = m.gear.struts[i]
+        let a = axles[if q.rear { 1 } else { 0 }].at(q.mount)
+        if q.turned { m.stretch(q.node, q.body, a) } else { m.stretch(q.node, a, q.body) }
+    }
+    for i in 0..m.gear.servos.len() {
+        let q = m.gear.servos[i]
+        let (side, f): (u64, f64) = if q.rear { (1, 1.0) } else { (0, -1.0) }
+        m.nodes[q.horn].turn = quat_z(turn[i] * 0.9 * f)
+        let (l, r) = (m.gear.knuckles[side][0], m.gear.knuckles[side][1])
+        m.stretch(q.tie, m.arm(l, -3.0, f, axles[side]), m.arm(r, -3.0, f, axles[side]))
+        m.stretch(q.drag, m.own(q.horn).at([0.0, -13.0, f]), m.arm(if q.rear { r } else { l }, 2.0, f, axles[side]))
+    }
+}
+/// The end of a knuckle's arm, `y` above its middle.
+fn Model.arm(m: Model, knuckle: u64, y: f64, f: f64, axle: Mat4) -> [f64; 3] { axle.at(m.own(knuckle).at([-sign(m.nodes[knuckle].at[0]), y, f * 14.0])) }
+/// How a vehicle is built up: node `i` in the space of the root's parent.
+pub fn Model.world(m: Model, i: u64) -> [f64; 16] { let a = m.own(i); let up = m.nodes[i].up; while up >= 0 { a = m.own(up.to_u64()).mul(a); up = m.nodes[up.to_u64()].up }; a.m }

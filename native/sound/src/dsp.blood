@@ -1,0 +1,260 @@
+/// The building blocks of the mixer. They follow the Web Audio standard, and where it leaves room, Chromium.
+namespace sound
+
+/// So many samples are worked out at once. Between two such steps every loudness changes evenly.
+const STEP: u64 = 128
+
+/// A value that glides to where it should be, as setTargetAtTime does.
+@derive(Copy)
+struct Glide { now: f64 = 0.0, to: f64 = 0.0, slow: f64 = 0.03 }
+fn Glide.at(v: f64) -> Glide { Glide { now: v, to: v } }
+fn Glide.aim(mut g: Glide, to: f64, slow: f64) { g.to = to; g.slow = slow }
+/// Goes on by one step. The value was `now` before and is `now` afterwards.
+@inline
+fn Glide.step(mut g: Glide) {
+    if g.now == g.to { return }
+    let v = g.to + (g.now - g.to) * std.f64.exp(-128.0 / RATE / g.slow)
+    g.now = if std.f64.abs(v - g.to) < 1e-7 { g.to } else { v }
+}
+fn Glide.still(g: Glide) -> bool { g.now == 0.0 && g.to == 0.0 }
+
+/// The five numbers of a filter with two poles.
+@derive(Copy, Eq)
+struct Coefs { b0: f64 = 1.0, b1: f64 = 0.0, b2: f64 = 0.0, a1: f64 = 0.0, a2: f64 = 0.0 }
+fn Coefs.of(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Coefs { Coefs { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 } }
+/// For low and high pass the standard gives the resonance in decibels.
+fn Coefs.low(hz: f64, db: f64) -> Coefs {
+    if hz >= RATE / 2.0 { return Coefs {} }
+    let w = TAU * hz / RATE
+    let (c, al) = (std.f64.cos(w), std.f64.sin(w) / 2.0 / std.f64.pow(10.0, db / 20.0))
+    Coefs.of((1.0 - c) / 2.0, 1.0 - c, (1.0 - c) / 2.0, 1.0 + al, -2.0 * c, 1.0 - al)
+}
+fn Coefs.high(hz: f64, db: f64) -> Coefs {
+    let w = TAU * hz / RATE
+    let (c, al) = (std.f64.cos(w), std.f64.sin(w) / 2.0 / std.f64.pow(10.0, db / 20.0))
+    Coefs.of((1.0 + c) / 2.0, -1.0 - c, (1.0 + c) / 2.0, 1.0 + al, -2.0 * c, 1.0 - al)
+}
+fn Coefs.peak(hz: f64, q: f64, db: f64) -> Coefs {
+    let w = TAU * hz / RATE
+    let (c, al, k) = (std.f64.cos(w), std.f64.sin(w) / 2.0 / q, std.f64.pow(10.0, db / 40.0))
+    Coefs.of(1.0 + al * k, -2.0 * c, 1.0 - al * k, 1.0 + al / k, -2.0 * c, 1.0 - al / k)
+}
+
+/// A filter for two ears at once. `c` is what it does now; a step may end with other numbers, which it slides to. A
+/// stable filter that slides to another stable one stays stable on the way.
+@derive(Copy)
+struct Filter { c: Coefs = Coefs {}, x1: [f64; 2] = [0.0; 2], x2: [f64; 2] = [0.0; 2], y1: [f64; 2] = [0.0; 2], y2: [f64; 2] = [0.0; 2] }
+fn Filter.new(c: Coefs) -> Filter { Filter { c } }
+/// Sounds that die away would leave ever smaller numbers behind, which are slow to work with.
+fn hush(v: f64) -> f64 { if std.f64.abs(v) < 1e-20 { 0.0 } else { v } }
+@overflow(wrap)
+fn Filter.one(mut f: Filter, mut x: [f32; 128], to: Coefs) {
+    let c = f.c
+    let (b0, b1, b2, a1, a2) = (c.b0, c.b1, c.b2, c.a1, c.a2)
+    let n: f64 = 1.0 / 128.0
+    let (d0, d1, d2, e1, e2) = ((to.b0 - b0) * n, (to.b1 - b1) * n, (to.b2 - b2) * n, (to.a1 - a1) * n, (to.a2 - a2) * n)
+    let (x1, x2, y1, y2) = (f.x1[0], f.x2[0], f.y1[0], f.y2[0])
+    for i in 0..STEP {
+        let v = x[i].to_f64()
+        let y = b0 * v + b1 * x1 + b2 * x2 - a2 * y2 - a1 * y1
+        x2 = x1
+        x1 = v
+        y2 = y1
+        y1 = y
+        x[i] = y.to_f32()
+        b0 += d0
+        b1 += d1
+        b2 += d2
+        a1 += e1
+        a2 += e2
+    }
+    f.x1[0] = hush(x1)
+    f.x2[0] = hush(x2)
+    f.y1[0] = hush(y1)
+    f.y2[0] = hush(y2)
+    f.c = to
+}
+fn two(v: f64) -> simd<f64, 2> { std.simd.f64x2.splat(v) }
+@overflow(wrap)
+fn Filter.pair(mut f: Filter, mut l: [f32; 128], mut r: [f32; 128], to: Coefs) {
+    let c = f.c
+    let n: f64 = 1.0 / 128.0
+    let (b0, b1, b2, a1, a2) = (two(c.b0), two(c.b1), two(c.b2), two(c.a1), two(c.a2))
+    let (d0, d1, d2, e1, e2) = (two((to.b0 - c.b0) * n), two((to.b1 - c.b1) * n), two((to.b2 - c.b2) * n), two((to.a1 - c.a1) * n), two((to.a2 - c.a2) * n))
+    let (x1, x2, y1, y2) = (std.simd.f64x2.from_array(f.x1), std.simd.f64x2.from_array(f.x2), std.simd.f64x2.from_array(f.y1), std.simd.f64x2.from_array(f.y2))
+    for i in 0..STEP {
+        let v = std.simd.f64x2.from_array([l[i].to_f64(), r[i].to_f64()])
+        let y = b0 * v + b1 * x1 + b2 * x2 - a2 * y2 - a1 * y1
+        x2 = x1
+        x1 = v
+        y2 = y1
+        y1 = y
+        l[i] = std.simd.f64x2.lane(y, 0).to_f32()
+        r[i] = std.simd.f64x2.lane(y, 1).to_f32()
+        b0 = b0 + d0
+        b1 = b1 + d1
+        b2 = b2 + d2
+        a1 = a1 + e1
+        a2 = a2 + e2
+    }
+    f.x1 = std.simd.f64x2.to_array(x1)
+    f.x2 = std.simd.f64x2.to_array(x2)
+    f.y1 = std.simd.f64x2.to_array(y1)
+    f.y2 = std.simd.f64x2.to_array(y2)
+    for e in 0..2u64 { f.x1[e] = hush(f.x1[e]); f.x2[e] = hush(f.x2[e]); f.y1[e] = hush(f.y1[e]); f.y2[e] = hush(f.y2[e]) }
+    f.c = to
+}
+
+const EVEN: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+/// Adds `x` to `to`, while its loudness goes evenly from `a` to `b`.
+fn add(mut to: [f32; 128], x: [f32; 128], a: f64, b: f64) {
+    let d = ((b - a) / 128.0).to_f32()
+    let g = std.simd.f32x8.splat(a.to_f32()) + std.simd.f32x8.from_array(EVEN) * std.simd.f32x8.splat(d)
+    let more = std.simd.f32x8.splat(d * 8.0)
+    for k in 0..16u64 {
+        let i = k * 8
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(to, i) + std.simd.f32x8.load_slice(x, i) * g, mut to, i)
+        g = g + more
+    }
+}
+fn scale(mut x: [f32; 128], a: f64, b: f64) {
+    let d = ((b - a) / 128.0).to_f32()
+    let g = std.simd.f32x8.splat(a.to_f32()) + std.simd.f32x8.from_array(EVEN) * std.simd.f32x8.splat(d)
+    let more = std.simd.f32x8.splat(d * 8.0)
+    for k in 0..16u64 {
+        let i = k * 8
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(x, i) * g, mut x, i)
+        g = g + more
+    }
+}
+fn clear(mut x: [f32; 128]) { for v in mut x { v = 0.0 } }
+
+/// What a stereo panner does: how much of the left and right that go in comes out on the left, then on the right. For a
+/// sound with one channel only the first and the last count.
+fn pan_of(p: f64, wide: bool) -> [f64; 4] {
+    if !wide { let a = (p + 1.0) * PI / 4.0; return [std.f64.cos(a), 0.0, 0.0, std.f64.sin(a)] }
+    let a = (if p <= 0.0 { p + 1.0 } else { p }) * PI / 2.0
+    if p <= 0.0 { [1.0, std.f64.cos(a), 0.0, std.f64.sin(a)] } else { [std.f64.cos(a), 0.0, std.f64.sin(a), 1.0] }
+}
+
+/// The last thing before the speakers: holds back what is too loud. This is Chromium's DynamicsCompressorNode with the
+/// numbers of the browser version: threshold -9 dB, knee 6 dB, ratio 14, attack 2 ms, release 140 ms.
+struct Limit { late: Vec<f32>, at: u64 = 0, seen: f64 = 0.0, gain: f64 = 1.0, worst: f64 = -1.0, k: f64, knee_out: f64, make_up: f64, free: [f64; 5] }
+const THRESHOLD: f64 = -9.0
+const KNEE: f64 = 6.0
+const SLOPE: f64 = 0.07142857142857142
+/// It looks this many samples ahead.
+const AHEAD: u64 = 264
+fn db(v: f64) -> f64 { 20.0 * std.f64.log10(v) }
+fn from_db(v: f64) -> f64 { std.f64.pow(10.0, v / 20.0) }
+fn knee_curve(x: f64, k: f64) -> f64 { let t = from_db(THRESHOLD); if x < t { x } else { t + (1.0 - std.f64.exp(-k * (x - t))) / k } }
+fn Limit.new() -> Limit {
+    // How sharp the knee has to be so that it ends with the right slope.
+    let x = from_db(THRESHOLD + KNEE)
+    let (lo, hi, k) = (0.1f64, 10000.0f64, 5.0f64)
+    for _ in 0..15u64 {
+        let slope = (db(knee_curve(x * 1.001, k)) - db(knee_curve(x, k))) / (db(x * 1.001) - db(x))
+        if slope < SLOPE { hi = k } else { lo = k }
+        k = std.f64.sqrt(lo * hi)
+    }
+    let f = RATE * 0.14
+    let y = [f * 0.09, f * 0.16, f * 0.42, f * 0.98]
+    let free: [f64; 5] = [
+        y[0],
+        -1.5788320352845888 * y[0] + 2.3305837032074286 * y[1] - 0.9141194204840429 * y[2] + 0.1623677525612032 * y[3],
+        0.5334142869106424 * y[0] - 1.272736789213631 * y[1] + 0.9258856042207512 * y[2] - 0.18656310191776226 * y[3],
+        0.08783463138207234 * y[0] - 0.1694162967925622 * y[1] + 0.08588057951595272 * y[2] - 0.00429891410546283 * y[3],
+        -0.042416883008123074 * y[0] + 0.1115693827987602 * y[1] - 0.09764676325265872 * y[2] + 0.028494263462021576 * y[3],
+    ]
+    let c = Limit { late: Vec.filled<f32>(1024, 0.0), k, knee_out: db(knee_curve(x, k)), make_up: 1.0, free }
+    c.make_up = std.f64.pow(1.0 / c.curve(1.0), 0.6)
+    c
+}
+fn Limit.curve(c: Limit, x: f64) -> f64 {
+    let hz = db(x)
+    if hz < THRESHOLD + KNEE { knee_curve(x, c.k) } else { from_db(c.knee_out + SLOPE * (hz - THRESHOLD - KNEE)) }
+}
+/// How much is let through at a loudness, and how quickly it recovers from it.
+@cold
+fn Limit.hold(c: Limit, x: f64) -> [f64; 2] {
+    let less = c.curve(x) / x
+    [less, from_db(std.f64.max(2.0, -db(less)) / (0.0025 * RATE)) - 1.0]
+}
+/// `out` takes left and right in turns.
+fn Limit.pass(mut c: Limit, l: [f32; 128], r: [f32; 128], mut out: [f32]) {
+    let calm = from_db(THRESHOLD)
+    let calm_rate = from_db(2.0 / (0.0025 * RATE)) - 1.0
+    for part in 0..4u64 {
+        let want = std.f64.asin(std.f64.min(c.seen, 1.0)) / (PI / 2.0)
+        let freeing = want > c.gain
+        let diff = if want == 0.0 { if freeing { -1.0 } else { 1.0 } } else { db(c.gain / want) }
+        let rate: f64 = 0.0
+        if freeing {
+            c.worst = -1.0
+            let x = 0.25 * (std.f64.clamp(if diff == diff { diff } else { -1.0 }, -12.0, 0.0) + 12.0)
+            rate = from_db(5.0 / (c.free[0] + x * (c.free[1] + x * (c.free[2] + x * (c.free[3] + x * c.free[4])))))
+        } else {
+            if c.worst == -1.0 || c.worst < diff { c.worst = diff }
+            rate = 1.0 - std.f64.pow(0.25 / std.f64.max(0.5, c.worst), 1.0 / (0.002 * RATE))
+        }
+        let (seen, gain) = (c.seen, c.gain)
+        for j in 0..32u64 {
+            let i = part * 32 + j
+            c.late[2 * c.at] = l[i]
+            c.late[2 * c.at + 1] = r[i]
+            let x = std.f64.max(std.f64.abs(l[i].to_f64()), std.f64.abs(r[i].to_f64()))
+            let (less, back) = (1.0f64, calm_rate)
+            if x >= calm { let h = c.hold(x); less = h[0]; back = h[1] }
+            seen = std.f64.min(1.0, if less > seen { seen + (less - seen) * back } else { less })
+            gain = if rate < 1.0 { gain + (want - gain) * rate } else { std.f64.min(1.0, gain * rate) }
+            let g = (c.make_up * (if gain == 1.0 { 1.0 } else { std.f64.sin(PI / 2.0 * gain) })).to_f32()
+            let from = (c.at + 512 - AHEAD) % 512
+            out[2 * i] = c.late[2 * from] * g
+            out[2 * i + 1] = c.late[2 * from + 1] * g
+            c.at = (c.at + 1) % 512
+        }
+        c.seen = seen
+        c.gain = gain
+    }
+}
+
+/// Brings the finished sound to the speed of the speakers, as the browser does for a page that mixes at its own speed: a
+/// windowed sinc of 32 samples, read from a table of 256 places between two samples.
+struct Stretch { each: f64, at: f64 = 128.0, table: Vec<f32>, l: Vec<f32>, r: Vec<f32> }
+const TAPS: u64 = 32
+const PLACES: u64 = 256
+fn Stretch.new(rate: f64) -> Stretch {
+    let each = RATE / rate
+    // Going down in speed, what the slower one can't hold is taken out first.
+    let cut = std.f64.min(1.0, 1.0 / each) * 0.95
+    let table = Vec.with_capacity<f32>((PLACES + 1) * TAPS)
+    for p in 0..PLACES + 1 {
+        for k in 0..TAPS {
+            let t = k.to_f64() - 15.0 - p.to_f64() / PLACES.to_f64()
+            let u = std.f64.clamp(t / 16.0, -1.0, 1.0)
+            let window = 0.42 + 0.5 * std.f64.cos(PI * u) + 0.08 * std.f64.cos(TAU * u)
+            let s = if std.f64.abs(t) < 1e-9 { cut } else { std.f64.sin(PI * t * cut) / (PI * t) }
+            table.push((s * window).to_f32())
+        }
+    }
+    Stretch { each, table, l: Vec.filled<f32>(TAPS + STEP, 0.0), r: Vec.filled<f32>(TAPS + STEP, 0.0) }
+}
+/// Takes the next step in, behind the last 32 samples of the one before.
+fn Stretch.push(mut s: Stretch, x: [f32; 256]) {
+    for i in 0..TAPS { s.l[i] = s.l[STEP + i]; s.r[i] = s.r[STEP + i] }
+    for i in 0..STEP { s.l[TAPS + i] = x[2 * i]; s.r[TAPS + i] = x[2 * i + 1] }
+}
+/// One sample for each ear, `between` 0 and 1 past the middle of the 32 from `from` on.
+fn Stretch.read(s: Stretch, from: u64, between: f64) -> [f32; 2] {
+    let p = between * PLACES.to_f64()
+    let i = std.f64.floor(p).to_u64()
+    let f = std.simd.f32x8.splat((p - i.to_f64()).to_f32())
+    let (l, r) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(0.0))
+    for k in 0..4u64 {
+        let a = std.simd.f32x8.load_slice(s.table, i * TAPS + k * 8)
+        let w = a + (std.simd.f32x8.load_slice(s.table, (i + 1) * TAPS + k * 8) - a) * f
+        l = l + w * std.simd.f32x8.load_slice(s.l, from + k * 8)
+        r = r + w * std.simd.f32x8.load_slice(s.r, from + k * 8)
+    }
+    [std.simd.f32x8.reduce_add(l), std.simd.f32x8.reduce_add(r)]
+}

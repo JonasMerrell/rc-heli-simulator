@@ -1,0 +1,353 @@
+/// The echo of a room: what goes in is folded with how the room answers, without any delay. The later a piece of the
+/// answer comes, the longer the blocks it works in, which costs a fraction of doing it all in one way. Both ears go
+/// through one transform, as the real and the imaginary half of it. Everything is kept in eights.
+namespace sound
+
+/// The turns a transform of up to 8192 needs. Those of a butterfly `2 h` eights wide start at `h`: once, and for its last
+/// quarter three times over (`far`).
+struct Turns { re: Vec<simd<f32, 8>>, im: Vec<simd<f32, 8>>, far_re: Vec<simd<f32, 8>>, far_im: Vec<simd<f32, 8>> }
+const LONG: u64 = 1024
+fn none(n: u64) -> Vec<simd<f32, 8>> { Vec.filled<simd<f32, 8>>(n, std.simd.f32x8.splat(0.0)) }
+fn Turns.new() -> Turns {
+    let t = Turns { re: none(LONG), im: none(LONG), far_re: none(LONG), far_im: none(LONG) }
+    let h: u64 = 1
+    while h < LONG {
+        for j in 0..h {
+            let (a, b, c, d): ([f32; 8], [f32; 8], [f32; 8], [f32; 8]) = ([0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8])
+            for k in 0..8u64 {
+                let w = PI * (8 * j + k).to_f64() / (8 * h).to_f64()
+                a[k] = std.f64.cos(w).to_f32()
+                b[k] = (-std.f64.sin(w)).to_f32()
+                c[k] = std.f64.cos(3.0 * w).to_f32()
+                d[k] = (-std.f64.sin(3.0 * w)).to_f32()
+            }
+            t.re[h + j] = std.simd.f32x8.from_array(a)
+            t.im[h + j] = std.simd.f32x8.from_array(b)
+            t.far_re[h + j] = std.simd.f32x8.from_array(c)
+            t.far_im[h + j] = std.simd.f32x8.from_array(d)
+        }
+        h = h * 2
+    }
+    t
+}
+
+/// Within an eight: every fourth, second or single one twice.
+@inline(always)
+fn low4(v: simd<f32, 8>) -> simd<f32, 8> { let a = std.simd.f32x8.to_array(v); std.simd.f32x8.from_array([a[0], a[1], a[2], a[3], a[0], a[1], a[2], a[3]]) }
+@inline(always)
+fn high4(v: simd<f32, 8>) -> simd<f32, 8> { let a = std.simd.f32x8.to_array(v); std.simd.f32x8.from_array([a[4], a[5], a[6], a[7], a[4], a[5], a[6], a[7]]) }
+@inline(always)
+fn low2(v: simd<f32, 8>) -> simd<f32, 8> { let a = std.simd.f32x8.to_array(v); std.simd.f32x8.from_array([a[0], a[1], a[0], a[1], a[4], a[5], a[4], a[5]]) }
+@inline(always)
+fn high2(v: simd<f32, 8>) -> simd<f32, 8> { let a = std.simd.f32x8.to_array(v); std.simd.f32x8.from_array([a[2], a[3], a[2], a[3], a[6], a[7], a[6], a[7]]) }
+@inline(always)
+fn low1(v: simd<f32, 8>) -> simd<f32, 8> { let a = std.simd.f32x8.to_array(v); std.simd.f32x8.from_array([a[0], a[0], a[2], a[2], a[4], a[4], a[6], a[6]]) }
+@inline(always)
+fn high1(v: simd<f32, 8>) -> simd<f32, 8> { let a = std.simd.f32x8.to_array(v); std.simd.f32x8.from_array([a[1], a[1], a[3], a[3], a[5], a[5], a[7], a[7]]) }
+@inline(always)
+fn turned(v: simd<f32, 8>) -> simd<f32, 8> { let a = std.simd.f32x8.to_array(v); std.simd.f32x8.from_array([a[7], a[6], a[5], a[4], a[3], a[2], a[1], a[0]]) }
+/// The first eight mirrors itself in its own way.
+fn first_turned(v: simd<f32, 8>) -> simd<f32, 8> { let a = std.simd.f32x8.to_array(v); std.simd.f32x8.from_array([a[0], a[1], a[3], a[2], a[7], a[6], a[5], a[4]]) }
+
+const S4: [f32; 8] = [1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0]
+const S2: [f32; 8] = [1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0]
+const S1: [f32; 8] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
+const C4: [f32; 8] = [1.0, 1.0, 1.0, 1.0, 1.0, 0.70710678, 0.0, -0.70710678]
+const D4: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, -0.70710678, -1.0, -0.70710678]
+/// Which ones keep their half, and which take the other one's: a quarter of a turn.
+const KEEP: [f32; 8] = [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0]
+const SWAP: [f32; 8] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+/// Forwards. The result stands in the order the butterflies leave it in, which `unfold` takes as it is.
+@overflow(wrap)
+fn fold(mut re: [simd<f32, 8>], mut im: [simd<f32, 8>], t: Turns) {
+    let n = re.len()
+    let h = n / 2
+    while h >= 2 {
+        let q = h / 2
+        let base: u64 = 0
+        while base < n {
+            for j in 0..q {
+                let i = base + j
+                let (ar, ai, br, bi) = (re[i], im[i], re[i + q], im[i + q])
+                let (cr, ci, dr, di) = (re[i + h], im[i + h], re[i + h + q], im[i + h + q])
+                let (sr, si, tr, ti) = (ar + cr, ai + ci, br + dr, bi + di)
+                let (ur, ui, vr, vi) = (ar - cr, ai - ci, br - dr, bi - di)
+                let (w1, x1, w2, x2, w3, x3) = (t.re[h + j], t.im[h + j], t.re[q + j], t.im[q + j], t.far_re[h + j], t.far_im[h + j])
+                re[i] = sr + tr
+                im[i] = si + ti
+                let (pr, pi) = (sr - tr, si - ti)
+                re[i + q] = pr * w2 - pi * x2
+                im[i + q] = pr * x2 + pi * w2
+                let (er, ei, fr, fi) = (ur + vi, ui - vr, ur - vi, ui + vr)
+                re[i + h] = er * w1 - ei * x1
+                im[i + h] = er * x1 + ei * w1
+                re[i + h + q] = fr * w3 - fi * x3
+                im[i + h + q] = fr * x3 + fi * w3
+            }
+            base += 2 * h
+        }
+        h = h / 4
+    }
+    if h == 1 {
+        let i: u64 = 0
+        let (wr, wi) = (t.re[1], t.im[1])
+        while i < n {
+            let (ar, ai, br, bi) = (re[i], im[i], re[i + 1], im[i + 1])
+            let (dr, di) = (ar - br, ai - bi)
+            re[i] = ar + br
+            im[i] = ai + bi
+            re[i + 1] = dr * wr - di * wi
+            im[i + 1] = dr * wi + di * wr
+            i += 2
+        }
+    }
+    let (s4, s2, s1, c4, d4, keep, swap) = (eight(S4), eight(S2), eight(S1), eight(C4), eight(D4), eight(KEEP), eight(SWAP))
+    if im.len() < n { return }
+    for i in 0..n {
+        let (a, b) = (re[i], im[i])
+        let (cr, ci) = (low4(a) + high4(a) * s4, low4(b) + high4(b) * s4)
+        a = cr * c4 - ci * d4
+        b = cr * d4 + ci * c4
+        cr = low2(a) + high2(a) * s2
+        ci = low2(b) + high2(b) * s2
+        a = cr * keep + ci * swap
+        b = ci * keep - cr * swap
+        re[i] = low1(a) + high1(a) * s1
+        im[i] = low1(b) + high1(b) * s1
+    }
+}
+fn eight(a: [f32; 8]) -> simd<f32, 8> { std.simd.f32x8.from_array(a) }
+/// And back, as many times too large as there are samples.
+@overflow(wrap)
+fn unfold(mut re: [simd<f32, 8>], mut im: [simd<f32, 8>], t: Turns) {
+    let n = re.len()
+    if im.len() < n { return }
+    let (s4, s2, s1, c4, d4, keep, swap) = (eight(S4), eight(S2), eight(S1), eight(C4), eight(D4), eight(KEEP), eight(SWAP))
+    for i in 0..n {
+        let (a, b) = (re[i], im[i])
+        let (cr, ci) = (low1(a) + high1(a) * s1, low1(b) + high1(b) * s1)
+        a = cr * keep - ci * swap
+        b = ci * keep + cr * swap
+        cr = low2(a) + high2(a) * s2
+        ci = low2(b) + high2(b) * s2
+        a = cr * c4 + ci * d4
+        b = ci * c4 - cr * d4
+        re[i] = low4(a) + high4(a) * s4
+        im[i] = low4(b) + high4(b) * s4
+    }
+    let q: u64 = 1
+    let bits: u64 = 0
+    while (1u64 << bits) < n { bits += 1 }
+    if bits % 2 == 1 {
+        let i: u64 = 0
+        let (wr, wi) = (t.re[1], t.im[1])
+        while i < n {
+            let (ar, ai, cr, ci) = (re[i], im[i], re[i + 1], im[i + 1])
+            let (br, bi) = (cr * wr + ci * wi, ci * wr - cr * wi)
+            re[i] = ar + br
+            im[i] = ai + bi
+            re[i + 1] = ar - br
+            im[i + 1] = ai - bi
+            i += 2
+        }
+        q = 2
+    }
+    while q < n {
+        let h = 2 * q
+        let base: u64 = 0
+        while base < n {
+            for j in 0..q {
+                let i = base + j
+                let (w1, x1, w2, x2, w3, x3) = (t.re[h + j], t.im[h + j], t.re[q + j], t.im[q + j], t.far_re[h + j], t.far_im[h + j])
+                let (ar, ai, pr, pi) = (re[i], im[i], re[i + q], im[i + q])
+                let (er, ei, fr, fi) = (re[i + h], im[i + h], re[i + h + q], im[i + h + q])
+                let (br, bi) = (pr * w2 + pi * x2, pi * w2 - pr * x2)
+                let (cr, ci) = (er * w1 + ei * x1, ei * w1 - er * x1)
+                let (dr, di) = (fr * w3 + fi * x3, fi * w3 - fr * x3)
+                let (sr, si, tr, ti) = (ar + br, ai + bi, ar - br, ai - bi)
+                let (ur, ui, vr, vi) = (cr + dr, ci + di, di - ci, cr - dr)
+                re[i] = sr + ur
+                im[i] = si + ui
+                re[i + h] = sr - ur
+                im[i + h] = si - ui
+                re[i + q] = tr + vr
+                im[i + q] = ti + vi
+                re[i + h + q] = tr - vr
+                im[i + h + q] = ti - vi
+            }
+            base += 2 * h
+        }
+        q = q * 4
+    }
+}
+
+/// A stretch of the answer in parts of `4 n` samples, `n` eights being the length of its transform. What went in, and
+/// the answer, are kept as the pitches of each ear by itself; half of them are enough, as the other half only mirrors
+/// them. In the order of the butterflies an eight between one power of two and the next has its mirror at the same
+/// distance from the end of that stretch, so the first half of each stretch is kept: `n / 2 + 1` eights.
+struct Reach { n: u64, parts: u64, room: u64, at: u64 = 0, lr: Vec<simd<f32, 8>>, li: Vec<simd<f32, 8>>, rr: Vec<simd<f32, 8>>, ri: Vec<simd<f32, 8>>, xr: Vec<simd<f32, 8>>, xi: Vec<simd<f32, 8>>, yr: Vec<simd<f32, 8>>, yi: Vec<simd<f32, 8>>, re: Vec<simd<f32, 8>>, im: Vec<simd<f32, 8>>, sum_a: Vec<simd<f32, 8>>, sum_b: Vec<simd<f32, 8>>, sum_c: Vec<simd<f32, 8>>, sum_d: Vec<simd<f32, 8>> }
+/// `long`: how many samples the transform takes, twice as many as a block has.
+fn Reach.new(l: [f32], r: [f32], long: u64, t: Turns) -> Reach {
+    let (n, half) = (long / 8, long / 2)
+    let parts = (l.len() + half - 1) / half
+    let room = n / 2 + 1
+    let all = parts * room
+    let e = Reach { n, parts, room, lr: none(all), li: none(all), rr: none(all), ri: none(all), xr: none(all), xi: none(all), yr: none(all), yi: none(all), re: none(n), im: none(n), sum_a: none(room), sum_b: none(room), sum_c: none(room), sum_d: none(room) }
+    let small = 1.0 / long.to_f32()
+    for p in 0..parts {
+        for i in 0..n {
+            let (a, b): ([f32; 8], [f32; 8]) = ([0.0; 8], [0.0; 8])
+            for k in 0..8u64 { let j = 8 * i + k; if j < half && p * half + j < l.len() { a[k] = l[p * half + j] * small; b[k] = r[p * half + j] * small } }
+            e.re[i] = eight(a)
+            e.im[i] = eight(b)
+        }
+        fold(mut e.re, mut e.im, t)
+        let (a, b) = (p * room, p * room + room)
+        part_ears(e.re, e.im, mut e.lr.items.slice_mut(a, b), mut e.li.items.slice_mut(a, b), mut e.rr.items.slice_mut(a, b), mut e.ri.items.slice_mut(a, b))
+    }
+    // The first input is silence, not what is left of the answer.
+    for i in 0..n { e.re[i] = std.simd.f32x8.splat(0.0); e.im[i] = e.re[i] }
+    e
+}
+/// Both ears went through as the real and the imaginary half of one sound; this takes them apart.
+@overflow(wrap)
+fn part_ears(re: [simd<f32, 8>], im: [simd<f32, 8>], mut lr: [simd<f32, 8>], mut li: [simd<f32, 8>], mut rr: [simd<f32, 8>], mut ri: [simd<f32, 8>]) {
+    let n = re.len()
+    let half = std.simd.f32x8.splat(0.5)
+    for k in 0..2u64 {
+        let (a, b) = (re[k], im[k])
+        let (c, d) = if k == 0 { (first_turned(a), first_turned(b)) } else { (turned(a), turned(b)) }
+        lr[k] = (a + c) * half
+        li[k] = (b - d) * half
+        rr[k] = (b + d) * half
+        ri[k] = (c - a) * half
+    }
+    let (to, s) = (2u64, 2u64)
+    while s < n {
+        for j in 0..s / 2 {
+            let (i, m) = (s + j, 2 * s - 1 - j)
+            let (a, b, c, d) = (re[i], im[i], turned(re[m]), turned(im[m]))
+            lr[to] = (a + c) * half
+            li[to] = (b - d) * half
+            rr[to] = (b + d) * half
+            ri[to] = (c - a) * half
+            to += 1
+        }
+        s = s * 2
+    }
+}
+/// Takes what stands in `re` and `im` as the newest input.
+fn Reach.take(mut e: Reach, t: Turns) {
+    fold(mut e.re, mut e.im, t)
+    e.at = if e.at + 1 == e.parts { 0 } else { e.at + 1 }
+    let (a, b) = (e.at * e.room, (e.at + 1) * e.room)
+    part_ears(e.re, e.im, mut e.xr.items.slice_mut(a, b), mut e.xi.items.slice_mut(a, b), mut e.yr.items.slice_mut(a, b), mut e.yi.items.slice_mut(a, b))
+}
+/// Adds up what part `p` of the answer makes of what went in when it was that long ago.
+fn Reach.gather(mut e: Reach, p: u64) {
+    let (a, z) = (p * e.room, (if e.at >= p { e.at - p } else { e.at + e.parts - p }) * e.room)
+    let (b, y) = (a + e.room, z + e.room)
+    times(mut e.sum_a, mut e.sum_b, e.lr[a..b], e.li[a..b], e.xr[z..y], e.xi[z..y], p == 0)
+    times(mut e.sum_c, mut e.sum_d, e.rr[a..b], e.ri[a..b], e.yr[z..y], e.yi[z..y], p == 0)
+}
+@overflow(wrap)
+fn times(mut re: [simd<f32, 8>], mut im: [simd<f32, 8>], ar: [simd<f32, 8>], ai: [simd<f32, 8>], br: [simd<f32, 8>], bi: [simd<f32, 8>], first: bool) {
+    let n = re.len()
+    if im.len() != n || ar.len() != n || ai.len() != n || br.len() != n || bi.len() != n { return }
+    if first {
+        for i in 0..n { let (a, b, c, d) = (ar[i], ai[i], br[i], bi[i]); re[i] = a * c - b * d; im[i] = a * d + b * c }
+        return
+    }
+    for i in 0..n { let (a, b, c, d) = (ar[i], ai[i], br[i], bi[i]); re[i] = re[i] + (a * c - b * d); im[i] = im[i] + (a * d + b * c) }
+}
+/// Turns the sums back into sound: the answer for left and right stands in the second half of `re` and `im` then.
+@overflow(wrap)
+fn Reach.give(mut e: Reach, t: Turns) {
+    for k in 0..2u64 { e.re[k] = e.sum_a[k] - e.sum_d[k]; e.im[k] = e.sum_b[k] + e.sum_c[k] }
+    let (from, s) = (2u64, 2u64)
+    while s < e.n {
+        for j in 0..s / 2 {
+            let (a, b, c, d) = (e.sum_a[from], e.sum_b[from], e.sum_c[from], e.sum_d[from])
+            e.re[s + j] = a - d
+            e.im[s + j] = b + c
+            e.re[2 * s - 1 - j] = turned(a + d)
+            e.im[2 * s - 1 - j] = turned(c - b)
+            from += 1
+        }
+        s = s * 2
+    }
+    unfold(mut e.re, mut e.im, t)
+}
+
+// In eights: a step, the block of the middle stretch, where the last one begins, and its block.
+const ONE: u64 = 16
+const NEAR: u64 = 128
+const WIDE: u64 = 512
+/// The answer in three stretches: up to 1024 samples in blocks of 128, up to 8192 in blocks of 1024, the rest in blocks of
+/// 4096. The last one has a whole block of time to work in, so it does a bit with every step and never holds things up.
+struct Echo { first: Reach, then: Reach, last: Reach, lost_l: [f32; 128] = [0.0; 128], lost_r: [f32; 128] = [0.0; 128], in_l: Vec<simd<f32, 8>>, in_r: Vec<simd<f32, 8>>, then_l: Vec<simd<f32, 8>>, then_r: Vec<simd<f32, 8>>, last_l: Vec<simd<f32, 8>>, last_r: Vec<simd<f32, 8>>, soon_l: Vec<simd<f32, 8>>, soon_r: Vec<simd<f32, 8>>, at: u64 = 0, job: u64 = 0, wanted: bool = false }
+fn Echo.new(l: Vec<f32>, r: Vec<f32>, t: Turns) -> Echo {
+    let n = l.len()
+    Echo { first: Reach.new(l[0..1024], r[0..1024], 256, t), then: Reach.new(l[1024..8192], r[1024..8192], 2048, t), last: Reach.new(l[8192..n], r[8192..n], 8192, t), in_l: none(2 * WIDE), in_r: none(2 * WIDE), then_l: none(NEAR), then_r: none(NEAR), last_l: none(WIDE), last_r: none(WIDE), soon_l: none(WIDE), soon_r: none(WIDE) }
+}
+/// Puts `l` and `r` in and adds the echo to `to_l` and `to_r`, going from `a` to `b` times as loud. An echo nobody hears
+/// only remembers what went in.
+fn Echo.step(mut e: Echo, t: Turns, l: [f32; 128], r: [f32; 128], a: f64, b: f64, mut to_l: [f32; 128], mut to_r: [f32; 128]) {
+    let loud = a != 0.0 || b != 0.0
+    let at = e.at
+    for i in 0..ONE {
+        let (x, y) = (std.simd.f32x8.load_slice(l, 8 * i), std.simd.f32x8.load_slice(r, 8 * i))
+        e.first.re[i] = std.simd.f32x8.load_slice(e.lost_l, 8 * i)
+        e.first.im[i] = std.simd.f32x8.load_slice(e.lost_r, 8 * i)
+        e.first.re[ONE + i] = x
+        e.first.im[ONE + i] = y
+        e.in_l[WIDE + at + i] = x
+        e.in_r[WIDE + at + i] = y
+    }
+    e.lost_l = l
+    e.lost_r = r
+    e.first.take(t)
+    if loud {
+        for p in 0..e.first.parts { e.first.gather(p) }
+        e.first.give(t)
+        let (x, y): ([f32; 128], [f32; 128]) = ([0.0; 128], [0.0; 128])
+        let near = at % NEAR
+        for i in 0..ONE {
+            std.simd.f32x8.store_slice(e.first.re[ONE + i] + e.then_l[near + i] + e.last_l[at + i], mut x, 8 * i)
+            std.simd.f32x8.store_slice(e.first.im[ONE + i] + e.then_r[near + i] + e.last_r[at + i], mut y, 8 * i)
+        }
+        add(mut to_l, x, a, b)
+        add(mut to_r, y, a, b)
+    }
+    e.late(t)
+    e.at += ONE
+    let zero = std.simd.f32x8.splat(0.0)
+    if e.at % NEAR == 0 {
+        // The last 2048 samples, which reach back over the end of the block before.
+        for i in 0..2 * NEAR { e.then.re[i] = e.in_l[WIDE + e.at - 2 * NEAR + i]; e.then.im[i] = e.in_r[WIDE + e.at - 2 * NEAR + i] }
+        e.then.take(t)
+        if loud { for p in 0..e.then.parts { e.then.gather(p) }; e.then.give(t) }
+        for i in 0..NEAR { e.then_l[i] = if loud { e.then.re[NEAR + i] } else { zero }; e.then_r[i] = if loud { e.then.im[NEAR + i] } else { zero } }
+    }
+    if e.at == WIDE {
+        e.at = 0
+        for i in 0..WIDE { e.last_l[i] = e.soon_l[i]; e.last_r[i] = e.soon_r[i] }
+        for i in 0..2 * WIDE { e.last.re[i] = e.in_l[i]; e.last.im[i] = e.in_r[i] }
+        for i in 0..WIDE { e.in_l[i] = e.in_l[WIDE + i]; e.in_r[i] = e.in_r[WIDE + i] }
+        e.job = 0
+        e.wanted = loud
+    }
+}
+/// The next bit of work on the long rest, which is needed when the block that has just begun is over.
+fn Echo.late(mut e: Echo, t: Turns) {
+    let k = e.job
+    e.job += 1
+    if k == 0 { e.last.take(t); return }
+    if k <= e.last.parts { if e.wanted { e.last.gather(k - 1) }; return }
+    if k == e.last.parts + 1 {
+        let zero = std.simd.f32x8.splat(0.0)
+        if e.wanted { e.last.give(t) }
+        for i in 0..WIDE { e.soon_l[i] = if e.wanted { e.last.re[WIDE + i] } else { zero }; e.soon_r[i] = if e.wanted { e.last.im[WIDE + i] } else { zero } }
+    }
+}

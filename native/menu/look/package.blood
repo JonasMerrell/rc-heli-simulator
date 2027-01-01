@@ -1,0 +1,7 @@
+/// Draws the menu without a window or a graphics card, for pictures to compare with the browser version. See ../tools/look.sh.
+Package {
+    name: "look"
+    src: "src"
+    entry: "look.main"
+    deps: [Dep { name: "menu" }, Dep { name: "image", source: .Blood }]
+}

@@ -1,0 +1,92 @@
+/// How fast the game runs, for those who want to see it: in a free corner while driving, beside or over the open menu.
+namespace menu
+
+/// 1 to 3 figures whatever they say, so that nothing moves while they change.
+fn whole(v: f64) -> str { if v > 0.0 { "${std.f64.min(std.f64.floor(v + 0.5), 9999.0).to_i64()}" } else { "–" } }
+fn many(n: u64) -> str { if n >= 1000000 { "${std.text.fmt_f64_fixed(n.to_f64() / 1.0e6, 2)} M" } else if n >= 1000 { "${(n + 500) / 1000} k" } else { "$n" } }
+
+/// The first place down one of the edges where a box lies on nothing else.
+fn Menu.free_place(m: Menu, x: f64, w: f64, h: f64) -> Option<f64> {
+    let y = std.f64.max(10.0, m.safe.top)
+    let turns: u64 = 0
+    while turns < 24 {
+        turns += 1
+        let below: Option<f64> = .None
+        for t in m.taken { if t.x - 6.0 < x + w && t.right() + 6.0 > x && t.y - 6.0 < y + h && t.bottom() + 6.0 > y { below = .Some(t.bottom() + 6.5) } }
+        if below is .Some(b) { y = b } else { return if y + h <= m.h - std.f64.max(10.0, m.safe.bottom) { .Some(y) } else { .None } }
+    }
+    .None
+}
+/// Where a box of this size has room: at the left or right edge, whichever is higher up, or in the middle.
+fn Menu.free_spot(m: Menu, w: f64, h: f64) -> Option<Pt> {
+    let (l, r) = (std.f64.max(10.0, m.safe.left), m.w - std.f64.max(10.0, m.safe.right) - w)
+    let (a, b) = (m.free_place(l, w, h), m.free_place(r, w, h))
+    if a is .Some(y) && y <= (b ?? 1.0e9) { return .Some(Pt { x: l, y }) }
+    if b is .Some(y) { return .Some(Pt { x: r, y }) }
+    if m.free_place((m.w - w) / 2.0, w, h) is .Some(y) { return .Some(Pt { x: (m.w - w) / 2.0, y }) }
+    .None
+}
+
+fn Menu.draw_pace(mut m: Menu) {
+    let how = m.cfg.str_or("gFps", "no")
+    m.pace_at = box_of(0.0, 0.0, 0.0, 0.0)
+    if how != "yes" && how != "more" { return }
+    let more = how == "more"
+    let p = m.pace
+    let lines: [(str, str); 5] = [("Slowest", whole(p.low)), ("Processor", if p.ms > 0.0 { "${one_place(p.ms)} ms" } else { "–" }), ("Triangles", many(p.triangles)), ("Draw calls", "${p.draws}"), ("Size", "${p.w} × ${p.h}")]
+    let (big, small, dim) = (Type { size: 16.0, bold: true, even: true }, Type { size: 13.0, even: true, bold: true }, Type { size: 13.0 })
+    let figures = m.paint.wide("888", big)
+    let unit_w = m.paint.wide(" FPS", big)
+    let (first, second) = (m.paint.wide("Draw calls", dim), m.paint.wide("8888 × 8888", small))
+    let flat = more && m.h <= 500.0
+    let w = 16.0 + if !more { figures + unit_w } else if flat { (first + second + 10.0) * 2.0 + 16.0 } else { first + second + 14.0 }
+    let h = if !more { 26.0 } else if flat { 64.0 } else { 26.0 + 17.0 * 5.0 + 5.0 }
+    if m.open && m.w - m.panel_width() < w + 20.0 {
+        // No room beside the menu: one line above its name.
+        let all: [(str, str); 6] = [("${whole(p.fps)} FPS", "888 FPS"), ("${whole(p.low)} slowest", "888 slowest"), (lines[1].1.clone(), "88.8 ms"), (lines[2].1.clone(), "88.88 M"), ("${lines[3].1} calls", "888 calls"), (lines[4].1.clone(), "8888 × 8888")]
+        let n: u64 = if more { 6 } else { 1 }
+        let ty = Type { size: 13.0, bold: true, even: true }
+        let wide: f64 = 0.0
+        for i in 0..n { wide += m.paint.wide(all[i].1, ty) + if i > 0 { 9.0 } else { 0.0 } }
+        let k = std.f64.min(m.cw / wide, 1.0)
+        ty.size = 13.0 * k
+        let y = m.safe.top + 3.0
+        let base = m.base(ty.size, 19.0)
+        // Each has a place of its own, so that nothing moves while the figures change.
+        let x = m.cx
+        for i in 0..n { let _ = m.paint.text(all[i].0, x, y + base, ty, ink(GREEN)); x += m.paint.wide(all[i].1, ty) + 9.0 * k }
+        return
+    }
+    let at = if m.open { let (r, y) = (m.w - std.f64.max(10.0, m.safe.right) - w, std.f64.max(10.0, m.safe.top)); Pt { x: r, y } } else {
+        let spot = m.free_spot(w, h)
+        if spot.is_none() && more {
+            // Nothing is free for all of it: only the first line.
+            more = false
+            flat = false
+            w = 16.0 + figures + unit_w
+            h = 26.0
+            spot = m.free_spot(w, h)
+        }
+        spot ?? Pt { x: std.f64.max(10.0, m.safe.left), y: std.f64.max(10.0, m.safe.top) }
+    }
+    let b = box_of(at.x, at.y, w, h)
+    m.pace_at = b
+    m.paint.round(b, 6.0, 0.0, ink_a(0x101411, 0.62), 0)
+    let base = m.base(16.0, 26.0)
+    let t = whole(p.fps)
+    let tw = m.paint.wide(t, big)
+    let left = b.x + 8.0
+    let _ = m.paint.text(t, left + if more { 0.0 } else { figures - tw }, b.y + base, big, ink(INK))
+    let _ = m.paint.text(" FPS", left + if more { tw } else { figures }, b.y + base, big, ink(INK))
+    if !more { return }
+    let up = m.base(13.0, 17.0)
+    for i in 0..5u64 {
+        // On a low screen there are two columns, the first with one line less.
+        let k = if flat { i + 1 } else { i }
+        let (cx, cy) = if flat { (left + (k / 3).to_f64() * (first + second + 26.0), b.y + 6.0 + (k % 3).to_f64() * 18.0) } else { (left, b.y + 25.0 + k.to_f64() * 17.0) }
+        let end = cx + first + second + if flat { 10.0 } else { 14.0 }
+        let _ = m.paint.text(lines[i].0, cx, cy + up, dim, ink(0xd5dbcf))
+        let vw = m.paint.wide(lines[i].1, small)
+        let _ = m.paint.text(lines[i].1, end - vw, cy + up, small, ink(INK))
+    }
+}

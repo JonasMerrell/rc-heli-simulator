@@ -1,0 +1,296 @@
+/// Controls you map yourself, for controllers the browser does not know or that send something odd: what an input is,
+/// what every action listens to, and how to find out what somebody pushes.
+namespace menu
+
+/// A button, or a trigger that says how far it is pulled.
+@derive(Copy, Eq) pub struct Press { pressed: bool = false, value: f64 = 0.0 }
+/// A controller as the browser's Gamepad describes it. `standard`: is it known what is where on it?
+pub struct Pad { index: u64 = 0, id: str = "", standard: bool = false, axes: Vec<f64> = [], buttons: Vec<Press> = [] }
+
+/// One input: a button; an axis on its way from where it rests to where it was pushed, so half a stick or a trigger sent
+/// as an axis; or one of the eight ways of a D-pad sent as a single axis, where -1 is up and the rest follow clockwise.
+@derive(Copy, Eq) pub enum Push { Button { n: u64 }, Axis { a: u64, from: f64, to: f64 }, Hat { a: u64, way: u64 } }
+
+pub struct Action { key: str, label: str, head: str, other: u64, in_menu: bool }
+pub const ACTIONS: u64 = 21
+const NONE: u64 = 99
+const FORWARD: u64 = 0
+const REVERSE: u64 = 1
+const LEFT: u64 = 2
+const RIGHT: u64 = 3
+const CAM_LEFT: u64 = 4
+const CAM_RIGHT: u64 = 5
+const CAM_UP: u64 = 6
+const CAM_DOWN: u64 = 7
+const CENTRE: u64 = 8
+const VIEW: u64 = 9
+const GEAR: u64 = 10
+const LIGHTS: u64 = 11
+const LIFT: u64 = 12
+const FASTER: u64 = 13
+const SLOWER: u64 = 14
+const RESTART: u64 = 15
+const MENU: u64 = 16
+const CHOOSE: u64 = 17
+const BACK: u64 = 18
+const TAB_PREV: u64 = 19
+const TAB_NEXT: u64 = 20
+
+fn act(key: str, label: str, head: str, other: u64, in_menu: bool) -> Action { Action { key: key.clone(), label: label.clone(), head: head.clone(), other, in_menu } }
+pub fn action(n: u64) -> Action {
+    match n {
+        0 => act("forward", "Forward", "Driving", REVERSE, false), 1 => act("reverse", "Reverse", "", FORWARD, false),
+        2 => act("left", "Steer left", "", RIGHT, false), 3 => act("right", "Steer right", "", LEFT, false),
+        4 => act("camLeft", "Camera left", "Camera", CAM_RIGHT, false), 5 => act("camRight", "Camera right", "", CAM_LEFT, false),
+        6 => act("camUp", "Camera up", "", CAM_DOWN, false), 7 => act("camDown", "Camera down", "", CAM_UP, false),
+        8 => act("centre", "Camera back", "", NONE, false), 9 => act("view", "Change view", "", NONE, false),
+        10 => act("gear", "Low or high gear", "Truck", NONE, false), 11 => act("lights", "Lights", "", NONE, false),
+        12 => act("lift", "Pick it up", "", NONE, false), 13 => act("faster", "Faster motor", "", NONE, false),
+        14 => act("slower", "Slower motor", "", NONE, false), 15 => act("restart", "Restart", "", NONE, false), 16 => act("menu", "Menu", "", NONE, false),
+        17 => act("choose", "Choose", "In the menu", NONE, true), 18 => act("back", "Back", "", NONE, true),
+        19 => act("tabPrev", "Previous tab", "", NONE, true), _ => act("tabNext", "Next tab", "", NONE, true)
+    }
+}
+fn action_named(key: str) -> Option<u64> { for n in 0..ACTIONS { if action(n).key == key { return .Some(n) } }; .None }
+
+/// What every action listens to. `order` keeps the actions as they came, because that is how they are written down; an action
+/// may have a place there without a list, which is not written.
+pub struct Binds { lists: Vec<Vec<Push>>, has: Vec<bool>, order: Vec<u64> }
+pub fn Binds.empty() -> Binds {
+    let b = Binds { lists: [], has: Vec.filled<bool>(ACTIONS, false), order: [] }
+    for _i in 0..ACTIONS { b.lists.push([]) }
+    b
+}
+fn Binds.place(mut b: Binds, n: u64) { if !b.order.contains(n) { b.order.push(n) } }
+fn Binds.put(mut b: Binds, n: u64, list: [Push]) { b.place(n); b.has[n] = true; b.lists[n] = list.to_vec() }
+/// Keeps what passes; an action that had no list gets its place in the order all the same.
+fn Binds.without(mut b: Binds, n: u64, x: Push) {
+    b.place(n)
+    let keep: Vec<Push> = []
+    for y in b.lists[n] { if !same(y, x) { keep.push(y) } }
+    b.lists[n] = move keep
+}
+pub fn Binds.is_bare(b: Binds) -> bool { for l in b.lists { if l.len() > 0 { return false } }; true }
+
+fn stick(a: u64, to: f64) -> Push { Push.Axis { a, from: 0.0, to } }
+fn button(n: u64) -> Push { Push.Button { n } }
+/// The ready-made layouts in the same form, to start from: sticks, triggers and radio.
+pub fn Binds.ready(layout: str) -> Binds {
+    let b = Binds.empty()
+    b.put(LEFT, [stick(0, -1.0)])
+    b.put(RIGHT, [stick(0, 1.0)])
+    b.put(CAM_LEFT, [stick(2, -1.0)])
+    b.put(CAM_RIGHT, [stick(2, 1.0)])
+    b.put(CAM_UP, [stick(3, -1.0)])
+    b.put(CAM_DOWN, [stick(3, 1.0)])
+    b.put(CENTRE, [button(11)])
+    b.put(VIEW, [button(0)])
+    b.put(GEAR, [button(3)])
+    b.put(LIGHTS, [button(2)])
+    b.put(LIFT, [button(1), button(5)])
+    b.put(FASTER, [button(12)])
+    b.put(SLOWER, [button(13)])
+    b.put(RESTART, [button(8)])
+    b.put(MENU, [button(9)])
+    b.put(CHOOSE, [button(0)])
+    b.put(BACK, [button(1)])
+    b.put(TAB_PREV, [button(4)])
+    b.put(TAB_NEXT, [button(5)])
+    if layout == "triggers" { b.put(FORWARD, [button(7)]); b.put(REVERSE, [button(6)]); return b }
+    b.put(FORWARD, [stick(1, -1.0), button(7)])
+    b.put(REVERSE, [stick(1, 1.0), button(6)])
+    if layout == "radio" {
+        b.put(LEFT, [stick(2, -1.0)])
+        b.put(RIGHT, [stick(2, 1.0)])
+        b.put(CAM_LEFT, [button(14)])
+        b.put(CAM_RIGHT, [button(15)])
+        b.put(CAM_UP, [button(12)])
+        b.put(CAM_DOWN, [button(13)])
+        b.put(LIFT, [button(1)])
+        b.put(FASTER, [button(5)])
+        b.put(SLOWER, [button(4)])
+    }
+    b
+}
+
+fn Push.json(x: Push) -> Json {
+    let j = Json.empty()
+    match x {
+        .Button { n } => j.set("b", Json.of_num(n.to_f64())),
+        .Axis { a, from, to } => { j.set("a", Json.of_num(a.to_f64())); j.set("from", Json.of_num(from)); j.set("to", Json.of_num(to)) },
+        .Hat { a, way } => { j.set("a", Json.of_num(a.to_f64())); j.set("hat", Json.of_num(way.to_f64())) }
+    }
+    j
+}
+fn Push.from_json(j: Json) -> Option<Push> {
+    if j.has("b") { return .Some(button(j.num_or("b", 0.0).to_u64())) }
+    if !j.has("a") { return .None }
+    let a = j.num_or("a", 0.0).to_u64()
+    if j.has("hat") { return .Some(Push.Hat { a, way: j.num_or("hat", 0.0).to_u64() }) }
+    .Some(Push.Axis { a, from: j.num_or("from", 0.0), to: j.num_or("to", 1.0) })
+}
+pub fn Binds.json(b: Binds) -> Json {
+    let j = Json.empty()
+    for n in b.order { if b.has[n] { let l = Json { kind: .List }; for x in b.lists[n] { l.vals.push(x.json()) }; j.set(action(n).key, move l) } }
+    j
+}
+pub fn Binds.from_json(j: Json) -> Binds {
+    let b = Binds.empty()
+    for i in 0..j.keys.len() {
+        let .Some(n) = action_named(j.keys[i]) else { continue }
+        let list: Vec<Push> = []
+        for x in j.vals[i].vals { if Push.from_json(x) is .Some(p) { list.push(p) } }
+        b.put(n, list)
+    }
+    b
+}
+
+fn within(v: f64, lo: f64, hi: f64) -> f64 { if v < lo { lo } else if v > hi { hi } else { v } }
+fn centred(x: Push) -> bool { if x is .Axis { from, .. } { std.f64.abs(from) < 0.35 } else { false } }
+/// How far an input is pushed, 0 to 1.
+pub fn Pad.value_of(p: Pad, x: Push) -> f64 {
+    match x {
+        .Button { n } => { if n >= p.buttons.len() { return 0.0 }; let q = p.buttons[n]; within(if q.value != 0.0 { q.value } else if q.pressed { 1.0 } else { 0.0 }, 0.0, 1.0) },
+        .Hat { a, way } => {
+            if a >= p.axes.len() || std.f64.abs(p.axes[a]) > 1.05 { return 0.0 }
+            let k = (p.axes[a] + 1.0) * 3.5
+            let near = std.f64.floor(k + 0.5)
+            let off = (near.to_u64() + 8 - way % 8) % 8
+            if std.f64.abs(k - near) < 0.2 && (off == 0 || off == 1 || off == 7) { 1.0 } else { 0.0 }
+        },
+        .Axis { a, from, to } => {
+            if a >= p.axes.len() || to == from { return 0.0 }
+            let dead = if centred(x) { 0.1 } else { 0.05f64 }
+            within(((p.axes[a] - from) / (to - from) - dead) / (1.0 - dead), 0.0, 1.0)
+        }
+    }
+}
+pub fn Pad.amount(p: Pad, list: [Push]) -> f64 { let m: f64 = 0.0; for x in list { m = std.f64.max(m, p.value_of(x)) }; m }
+fn Pad.held(p: Pad, n: u64) -> bool { n < p.buttons.len() && p.buttons[n].pressed }
+fn Pad.axis(p: Pad, n: u64) -> f64 { if n < p.axes.len() { p.axes[n] } else { 0.0 } }
+
+fn same(x: Push, y: Push) -> bool {
+    match (x, y) {
+        (.Button { n }, .Button { n: m }) => n == m,
+        (.Hat { a, way }, .Hat { a: b, way: v }) => a == b && way == v,
+        (.Axis { a, from, to }, .Axis { a: b, from: f, to: t }) => a == b && std.f64.signum(to - from) == std.f64.signum(t - f),
+        _ => false
+    }
+}
+/// The other way of the same stick or D-pad.
+pub fn Push.mirror(x: Push) -> Option<Push> {
+    match x {
+        .Hat { a, way } => .Some(Push.Hat { a, way: (way + 4) % 8 }),
+        .Axis { a, from, to } => if centred(x) { .Some(Push.Axis { a, from, to: within(2.0 * from - to, -1.0, 1.0) }) } else { .None },
+        _ => .None
+    }
+}
+
+const PARTS: [str; 17] = ["A", "B", "X", "Y", "LB", "RB", "LT", "RT", "Back", "Start", "Left stick press", "Right stick press", "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Home"]
+const WAYS: [str; 8] = ["up", "up right", "right", "down right", "down", "down left", "left", "up left"]
+pub fn Push.name(x: Push, standard: bool) -> str {
+    match x {
+        .Button { n } => if standard && n < 17 { PARTS[n].clone() } else { "Button ${n + 1}" },
+        .Hat { way, .. } => "D-pad ${WAYS[way % 8]}",
+        .Axis { a, from, to } => {
+            let plus = to > from
+            if standard && a < 4 { "${if a < 2 { "Left" } else { "Right" }} stick ${if a % 2 == 1 { if plus { "down" } else { "up" } } else if plus { "right" } else { "left" }}" } else { "Axis ${a + 1} ${if plus { "+" } else { "−" }}" }
+        }
+    }
+}
+
+@derive(Copy, Eq) pub struct Assigned { from: Option<u64>, paired: bool }
+/// Puts an input on an action, in place of number `at` of its list. It is taken off whatever else it did, except that the
+/// same button may do one thing in the menu and another while you drive. If nothing does the opposite yet, the other way of
+/// the same stick does; with `both` even if something did.
+pub fn Binds.assign(mut b: Binds, n: u64, x: Push, at: Option<u64>, both: bool) -> Assigned {
+    let from: Option<u64> = .None
+    let me = action(n)
+    let old: Option<Push> = if at is .Some(i) && i < b.lists[n].len() { .Some(b.lists[n][i]) } else { .None }
+    let spot = at ?? NONE
+    for k in 0..ACTIONS {
+        if action(k).in_menu != me.in_menu { continue }
+        let there = false
+        for y in b.lists[k] { if same(y, x) { there = true } }
+        if !there { continue }
+        if k != n { from = .Some(k); b.without(k, x); continue }
+        if old is .Some(o) && same(o, x) { continue }
+        let keep: Vec<Push> = []
+        let moved = spot
+        for i in 0..b.lists[k].len() { if (old.is_some() && i == spot) || !same(b.lists[k][i], x) { if i == spot { moved = keep.len() }; keep.push(b.lists[k][i]) } }
+        b.lists[k] = move keep
+        spot = moved
+    }
+    b.place(n)
+    b.has[n] = true
+    if old.is_some() { b.lists[n][spot] = x } else { b.lists[n].push(x) }
+    let paired = false
+    if me.other != NONE && x.mirror() is .Some(back) {
+        if both || b.lists[me.other].len() == 0 {
+            for k in 0..ACTIONS { b.without(k, back) }
+            b.put(me.other, [back])
+            paired = true
+        } else if from == .Some(me.other) && old is .Some(o) && same(o, back) {
+            // Turned around: the stick's other way takes the place of the one that was taken.
+            let list: Vec<Push> = [back]
+            for y in b.lists[me.other] { list.push(y) }
+            b.lists[me.other] = move list
+            paired = true
+        }
+    }
+    Assigned { from: if paired && from == .Some(me.other) { .None } else { from }, paired }
+}
+
+/// Finds out what you push. `step` it every frame with the controller and the time in ms; it gives the input once you let
+/// go, because only then is it known where the thing rests. `touched` is true from the moment something moves.
+pub struct Ear {
+    base: Vec<f64>, low: Vec<f64>, high: Vec<f64>, start: Vec<f64>, hat_at: Vec<Option<f64>>, is_hat: Vec<bool>, still: Vec<f64>, since: Vec<Option<f64>>, down: Vec<bool>,
+    button: Option<u64> = .None, analog: bool = false, pressed_at: f64 = 0.0, axis: Option<u64> = .None, moved: f64 = 0.0
+}
+pub fn Ear.new(p: Pad) -> Ear {
+    let e = Ear { base: p.axes.clone(), low: p.axes.clone(), high: p.axes.clone(), start: Vec.filled<f64>(p.axes.len(), 0.0), hat_at: [], is_hat: [], still: p.axes.clone(), since: [], down: [] }
+    for v in p.axes { e.hat_at.push(.None); e.is_hat.push(std.f64.abs(v) > 1.05); e.since.push(.None) }
+    for q in p.buttons { e.down.push(q.pressed) }
+    e
+}
+pub fn Ear.touched(e: Ear) -> bool { e.button.is_some() || e.axis.is_some() }
+fn thousandths(v: f64) -> f64 { std.num.parse_f64(std.text.fmt_f64_fixed(v, 3)) ?? v }
+pub fn Ear.step(mut e: Ear, p: Pad, now: f64) -> Option<Push> {
+    for i in 0..std.num.min(p.buttons.len(), e.down.len()) {
+        if !p.buttons[i].pressed { e.down[i] = false } else if !e.down[i] && e.button.is_none() { e.button = .Some(i); e.pressed_at = now }
+    }
+    let q = if e.button is .Some(b) && b < p.buttons.len() { p.buttons[b] } else { Press {} }
+    if q.value > 0.02 && q.value < 0.98 { e.analog = true }
+    for i in 0..std.num.min(p.axes.len(), e.base.len()) {
+        let v = p.axes[i]
+        if std.f64.abs(v) > 1.05 { e.is_hat[i] = true } else if e.is_hat[i] || e.base[i] != v { e.hat_at[i] = .Some(v) }
+        e.low[i] = std.f64.min(e.low[i], v)
+        e.high[i] = std.f64.max(e.high[i], v)
+        if e.start[i] == 0.0 && std.f64.abs(v - e.base[i]) > 0.5 { e.start[i] = std.f64.signum(v - e.base[i]) }
+        // Before it is first touched a trigger often says 0. Then it jumps to where it really rests and runs to the other end.
+        if !e.is_hat[i] && e.base[i] == 0.0 && e.start[i] != 0.0 && e.high[i] - e.low[i] > 1.3 { e.base[i] = if e.start[i] > 0.0 { e.high[i] } else { e.low[i] } }
+        if std.f64.abs(v - e.still[i]) > 0.03 || e.since[i].is_none() { e.still[i] = v; e.since[i] = .Some(now) }
+        if e.axis.is_none() && std.f64.abs(v - e.base[i]) > 0.5 { e.axis = .Some(i); e.moved = now }
+    }
+    if e.axis is .Some(a) && !(e.button.is_some() && e.analog) {
+        let v = p.axis(a)
+        let quiet = e.since[a] ?? now
+        let rest = now - quiet > 120.0
+        // Something without a spring, like a lever, stays where you put it.
+        if e.is_hat[a] {
+            if !(std.f64.abs(v) > 1.05 && rest) { return .None }
+            let way = if e.hat_at[a] is .Some(h) { (h + 1.0) * 3.5 } else { -9.0 }
+            let k = std.f64.floor(way + 0.5)
+            if k >= 0.0 && k.to_u64() % 2 == 0 && std.f64.abs(way - k) < 0.2 { return .Some(Push.Hat { a, way: k.to_u64() % 8 }) }
+            e.axis = .None
+            return .None
+        }
+        let home = std.f64.abs(v - e.base[a]) < 0.25
+        if !(rest && home) && now - std.f64.max(quiet, e.moved) < 4000.0 { return .None }
+        let from = if home { v } else { e.base[a] }
+        let to = if e.high[a] - from > from - e.low[a] { e.high[a] } else { e.low[a] }
+        return .Some(Push.Axis { a, from: thousandths(from), to: thousandths(from + (to - from) * 0.97) })
+    }
+    if e.button is .Some(b) && (!q.pressed || now - e.pressed_at > 1500.0) { return .Some(button(b)) }
+    .None
+}

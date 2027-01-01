@@ -1,0 +1,157 @@
+/// Barlow Semi Condensed in two weights: how wide text is, where a line breaks, and the outlines of its letters.
+namespace menu
+
+/// One weight, unpacked from font_data.blood. Lengths are in parts of the type size.
+pub struct Face { codes: Vec<u16>, wide: Vec<f64>, left: Vec<u8>, right: Vec<u8>, at: Vec<u32>, kern: Vec<f64>, across: u64, joined: Vec<Joined>, shapes: Vec<u8>, quick: Vec<u16> }
+struct Joined { glyph: u16, parts: Vec<u32> }
+@derive(Copy) pub struct Put { glyph: u16, x: f64 }
+/// Both weights: 400 and 600.
+pub struct Fonts { thin: Face, bold: Face }
+
+fn half(b: [u8], i: u64) -> u64 { b[i].to_u64() + b[i + 1].to_u64() * 256 }
+fn signed(v: u64) -> f64 { if v >= 32768 { v.to_f64() - 65536.0 } else { v.to_f64() } }
+
+fn Face.unpack(text: str) -> Face {
+    let b = std.enc.base64_decode_vec(text, .Standard) catch { _ => Vec.new<u8>() }
+    let (n, rows, cols, ligs) = (half(b, 0), half(b, 2), half(b, 4), half(b, 6))
+    let f = Face { codes: [], wide: [], left: [], right: [], at: [], kern: [], across: rows, joined: [], shapes: [], quick: Vec.filled<u16>(128, 0) }
+    let p: u64 = 8
+    for i in 0..n {
+        let c = half(b, p)
+        f.codes.push(c.to_u16())
+        if c < 128 { f.quick[c] = i.to_u16() }
+        f.wide.push(half(b, p + 2).to_f64() / 1000.0)
+        f.left.push(b[p + 4])
+        f.right.push(b[p + 5])
+        f.at.push((half(b, p + 6) + half(b, p + 8) * 65536).to_u32())
+        p += 10
+    }
+    // The kerning lies as one row for every kind of right letter.
+    for _i in 0..rows * cols { f.kern.push(signed(half(b, p)) / 1000.0); p += 2 }
+    p += 2
+    for _i in 0..ligs {
+        let g = f.find(half(b, p).to_u32())
+        let parts: Vec<u32> = []
+        for k in 0..b[p + 2].to_u64() { parts.push(half(b, p + 3 + k * 2).to_u32()) }
+        p += 3 + parts.len() * 2
+        f.joined.push(Joined { glyph: g, parts: move parts })
+    }
+    f.shapes = b[p..b.len()].to_vec()
+    f
+}
+pub fn Fonts.new() -> Fonts { Fonts { thin: Face.unpack(font_400()), bold: Face.unpack(font_600()) } }
+fn Fonts.face(f: Fonts, bold: bool) -> view Face { if bold { f.bold } else { f.thin } }
+
+fn Face.find(f: Face, c: u32) -> u16 {
+    if c < 128 { let g = f.quick[c.to_u64()]; if g > 0 || c == 32 { return g }; return (f.codes.len() - 1).to_u16() }
+    let (lo, hi) = (0u64, f.codes.len())
+    while lo < hi { let m = (lo + hi) / 2; if f.codes[m].to_u32() < c { lo = m + 1 } else { hi = m } }
+    // What the font lacks is an empty box, the last glyph.
+    if lo < f.codes.len() && f.codes[lo].to_u32() == c { lo.to_u16() } else { (f.codes.len() - 1).to_u16() }
+}
+fn Face.kerning(f: Face, a: u16, b: u16) -> f64 { f.kern[f.right[b.to_u64()].to_u64() * f.across + f.left[a.to_u64()].to_u64()] }
+
+/// Lines the letters up and gives the width, both for type of size 1. `even`: figures that are all as wide.
+fn Face.line_up(f: Face, text: str, even: bool, mut out: Vec<Put>) -> f64 {
+    out.clear()
+    let x: f64 = 0.0
+    let before: Option<u16> = .None
+    let skip: u64 = 0
+    let last = (f.codes.len() - 1).to_u16()
+    let i: u64 = 0
+    for c in text.chars() {
+        let from = i
+        i += if c < 128 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if skip > 0 { skip -= 1; continue }
+        let g = f.find(c)
+        if even && c < 128 { let e = f.find(0xE000 + c); if e != last { g = e } }
+        // Only these can begin a joined letter: f, i, g, I and the hyphen.
+        if c == 102 || c == 105 || c == 103 || c == 73 || c == 45 {
+            for j in f.joined {
+                if from + j.parts.len() > text.len() { continue }
+                let same = true
+                for k in 0..j.parts.len() { if text.byte(from + k).to_u32() != j.parts[k] { same = false; break } }
+                if same { g = j.glyph; skip = j.parts.len() - 1; break }
+            }
+        }
+        if before is .Some(b) { x += f.kerning(b, g) }
+        out.push(Put { glyph: g, x })
+        x += f.wide[g.to_u64()]
+        before = .Some(g)
+    }
+    x
+}
+
+/// The outline of a letter, y down, zero on the line it stands on.
+fn Face.outline(f: Face, glyph: u16, size: f64, shift: f64) -> Path {
+    let p = Path.new()
+    let i = f.at[glyph.to_u64()].to_u64()
+    let s = size / 1000.0
+    let contours = f.shapes[i]
+    i += 1
+    for _c in 0..contours {
+        let n = f.shapes[i].to_u64()
+        i += 1
+        let on = Vec.with_capacity<bool>(n)
+        let q = Vec.with_capacity<Pt>(n)
+        for _k in 0..n {
+            let v = half(f.shapes, i)
+            on.push(v % 2 == 1)
+            // The lowest bit says whether the point is on the curve.
+            let x = std.f64.floor(signed(v) / 2.0)
+            q.push(Pt { x: x * s + shift, y: -signed(half(f.shapes, i + 2)) * s })
+            i += 4
+        }
+        if n == 0 { continue }
+        p.move_to(q[0].x, q[0].y)
+        let k: u64 = 1
+        while k < n {
+            if on[k] { p.line_to(q[k].x, q[k].y); k += 1; continue }
+            // Between two points off the curve lies one on it.
+            let next = q[(k + 1) % n]
+            let to = if on[(k + 1) % n] { next } else { Pt { x: (q[k].x + next.x) / 2.0, y: (q[k].y + next.y) / 2.0 } }
+            p.quad_to(q[k].x, q[k].y, to.x, to.y, 1.0)
+            k += if on[(k + 1) % n] { 2 } else { 1 }
+        }
+        p.close()
+    }
+    p
+}
+
+@derive(Copy) pub struct Bit { from: u64, to: u64, wide: f64 }
+
+/// Breaks text into lines no wider than `room`, at spaces and after dashes, as a browser does.
+fn Face.wrap(f: Face, text: str, size: f64, room: f64, even: bool, mut puts: Vec<Put>) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    let whole = f.line_up(text, even, mut puts) * size
+    if whole <= room + 0.016 { out.push(Bit { from: 0, to: text.len(), wide: whole }); return out }
+    let start: u64 = 0
+    let good: u64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i <= n {
+        let end = i == n
+        let brk = end || text.byte(i) == 32 || (i > start && i > 0 && breaks_after(text, i))
+        if !brk { i += 1; continue }
+        let w = f.line_up(text[start..i], even, mut puts) * size
+        if w > room + 0.016 && good > start {
+            let to = good
+            out.push(Bit { from: start, to, wide: f.line_up(text[start..to], even, mut puts) * size })
+            start = to
+            while start < n && text.byte(start) == 32 { start += 1 }
+            good = start
+            if end && start < n { i = start; continue }
+            if i < start { i = start }
+            continue
+        }
+        good = i
+        i += 1
+    }
+    if start < n { out.push(Bit { from: start, to: n, wide: f.line_up(text[start..n], even, mut puts) * size }) }
+    out
+}
+fn breaks_after(text: str, i: u64) -> bool {
+    let (a, b) = (text.byte(i - 1), text.byte(i))
+    let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    a == 45 && letter && i > 1 && text.byte(i - 2) != 32
+}

@@ -1,0 +1,785 @@
+/// The menu, the settings, the controls and what stands on the screen while you drive. Whoever runs the game passes on what
+/// the player does, calls `step` once a frame, does what `take_acts` says, and draws `draw()`.
+///
+/// Lengths are in the page's units, as in a style sheet; `ratio` dots of the screen make one of them.
+namespace menu
+
+@derive(Copy, Eq) pub enum Touching { Mouse, Finger }
+@derive(Copy, Eq) pub enum Moment { Down, Move, Up, Cancel }
+/// What the edges of the screen take away: a notch, a round corner, the bar of a phone.
+@derive(Copy, Eq) pub struct Insets { top: f64 = 0.0, right: f64 = 0.0, bottom: f64 = 0.0, left: f64 = 0.0 }
+@derive(Copy, Eq, Show) pub enum Pointer { Arrow, Hand, Text, Hidden }
+
+/// What was kept, word for word as the browser version keeps it; empty text for nothing.
+pub struct Kept { settings: str = "", buttons: str = "", radio: str = "" }
+
+/// What the player wants done. The settings themselves are changed already when it says so.
+@derive(Show, Eq) pub enum Act {
+    /// Drive on, or from the start of the map (`fresh`).
+    Drive { fresh: bool }, OpenMenu,
+    /// Load this map; say `ready` or `failed` when it is done.
+    LoadMap { key: str },
+    /// Another truck, another part or colour, or all its parts as it came: build it again and give the new garage.
+    Truck { key: str }, Part { truck: str, part: str, choice: str }, Standard { truck: str },
+    /// One of the settings changed, by its name in the kept text.
+    Setting { key: str },
+    Lift, Restart, View,
+    Join, Leave, Rename, GoTo { id: u64 },
+    FullScreen,
+    /// Keep this text under this name.
+    Keep { key: str, text: str },
+    /// The sound of a button. `Wake` comes before the first: a browser only makes sound once you have touched it.
+    Click, Wake
+}
+
+/// What the player does with the truck and the camera this frame.
+@derive(Copy) pub struct Controls {
+    /// throttle and steering, forward and right positive
+    drive: f64 = 0.0, steer: f64 = 0.0,
+    /// looking around, right and up positive, turned around if the player set that; zero while the menu is open
+    look_x: f64 = 0.0, look_y: f64 = 0.0,
+    /// put the camera back
+    centre: bool = false,
+    /// how far the picture was dragged, in the page's units, and how much was zoomed out (over 1) or in
+    drag_x: f64 = 0.0, drag_y: f64 = 0.0, zoom: f64 = 1.0,
+    /// is a finger or the mouse on the picture?
+    holding: bool = false,
+    /// is the menu open, and is a drive going on behind it?
+    paused: bool = true, driving: bool = false,
+    /// is the garage open, so that the camera walks around the truck?
+    showing: bool = true,
+    /// the part of the picture the open menu covers, for shifting the truck into the free part
+    covered: f64 = 0.0
+}
+
+@derive(Copy, Eq, Show) enum What {
+    None, Tab { n: u64 }, Full { small: bool }, Go, Map { n: u64 }, Truck { n: u64 }, Swatch { g: u64, p: u64, c: u64 }, Part { g: u64, p: u64 }, Standard,
+    Set { n: u64 }, Layout { n: u64 }, WhichPad, SetAll, ClearAll, Usual, Skip, Stop, Chip { a: u64, i: u64 }, ChipOff { a: u64, i: u64 }, Add { a: u64 }, PressIt,
+    Learn, Forget, Next, Cancel, Field { n: u64 }, Join, Leave, GoTo { id: u64 }, Follow { id: u64 },
+    Gear, Lamps, View, Lift, Reset, Menu, Speed, StickLeft, StickRight
+}
+@derive(Copy, Eq) enum Sort { Button, Select, Range, Check, Text }
+@derive(Copy, Eq) enum Area { Header, Nav, Page, Footer, Drive }
+@derive(Copy) struct Item { what: What, sort: Sort, b: Box, line: Box, area: Area, off: bool }
+@derive(Copy) struct Finger { id: u64, x: f64, y: f64, x0: f64, y0: f64, on: What, touch: bool, scrolls: bool, view: bool, at: f64, speed: f64, grip: f64 }
+/// A list that is open under its box; `at` is the option the keyboard or the mouse is on.
+@derive(Copy) struct Opened { what: What, at: u64, top: f64 }
+
+const PAGES: u64 = 7
+const TABS: [str; 7] = ["Drive", "Garage", "Players", "Setup", "Graphics", "Radio", "Controls"]
+const DRIVE: u64 = 0
+const GARAGE: u64 = 1
+const PLAYERS: u64 = 2
+const SETUP: u64 = 3
+const GRAPHICS: u64 = 4
+const RADIO: u64 = 5
+const HELP: u64 = 6
+
+pub struct Menu {
+    paint: Paint, cfg: Json, sticks: Sticks, mapper: Mapper, wizard: Option<Learn> = .None, next: bool = false, rows: Vec<Setting>,
+    w: f64 = 1280.0, h: f64 = 720.0, ratio: f64 = 1.0, safe: Insets = Insets {}, coarse: bool,
+    maps: Vec<MapCard> = [], garage: Garage = Garage {}, net: Net = Net {}, ride: Ride = Ride {}, ground: str = "rock", tags: Vec<Tag> = [], from_file: bool = false,
+    open: bool = true, driving: bool = false, ready: bool = false, load: str = "", can_fill: bool = false, fills: bool = false, fill_help: str = "",
+    tab: u64 = 0, scrolls: [f64; 7] = [0.0; 7], depth: f64 = 0.0, glide: f64 = 0.0,
+    items: Vec<Item> = [], labels: Vec<(Box, What)> = [], sec: Box = Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, ask_h: f64 = 0.0,
+    pads: Vec<Pad> = [], active: Option<u64> = .None,
+    focus: What = What.None, ring: bool = false, over: What = What.None, fingers: Vec<Finger> = [], mouse: Pt = Pt { x: -1.0, y: -1.0 }, pinch: f64 = 0.0,
+    list: Option<Opened> = .None, caret: u64 = 0, mark: u64 = 0, slip: f64 = 0.0, typed: str = "",
+    hint: str = "", hint_until: f64 = 0.0, say: str = "", spin: f64 = 0.0, clock: f64 = 0.0, awake: bool = false,
+    acts: Vec<Act> = [], drag: Pt = Pt { x: 0.0, y: 0.0 }, zoom: f64 = 1.0, last: Steps = Steps {}, stale: bool = true, pen: f64 = 0.0, cx: f64 = 22.0, cw: f64 = 366.0,
+    pace: Speed = Speed {}, program: bool = false,
+    // Where things stand on the picture while driving, for finding room for the FPS, and where that is.
+    taken: Vec<Box> = [], pace_at: Box = Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, bar_low: f64 = 0.0, bar_left: f64 = 0.0, bar_end: f64 = 0.0, bar_top: f64 = 1.0e9,
+    // The keyboard for a controller, see board.blood, and the one that is plugged in.
+    board: Option<Keys> = .None, pad_id: str = "", pad_index: Option<u64> = .None,
+    // What a screen reader is told, see mirror.blood.
+    gather: bool = false, told: str = "", label: str = "", small: str = "", group: str = "", saying: str = "", read_due: bool = true, read_at: f64 = -1.0e9, read_last: str = "", read_key: u64 = 0,
+    // The menu with a controller, see menu_pad.blood.
+    by_pad: bool = false, way: Option<u64> = .None, again: f64 = 0.0, was: [bool; 4] = [false; 4], armed: [bool; 4] = [false; 4], lost: Lost = Lost {}, was_open: bool = false, hints: Vec<Hint> = []
+}
+
+/// `luck`, from 0 to 1, picks the number of a new "Driver 42". `coarse`: is this a touch screen without a mouse?
+pub fn Menu.new(kept: Kept, luck: f64, coarse: bool) -> Menu {
+    let cfg = load_settings(kept.settings)
+    let pad = cfg.str_or("pad", "")
+    if pad != "sticks" && pad != "triggers" && pad != "radio" && pad != "own" { cfg.put("pad", "sticks") }
+    if cfg.str_or("name", "") == "" { cfg.put("name", "Driver ${10 + std.num.min((luck * 90.0).to_u64(), 89)}") }
+    let m = Menu { paint: Paint.new(), cfg: move cfg, sticks: Sticks.new(kept.radio, coarse), mapper: Mapper.new(kept.buttons), rows: setup_rows(), coarse, can_fill: coarse }
+    m
+}
+
+// ---- What the game tells ----------------------------------------------------------------------------------------------
+
+/// The size of the window, how many dots one unit has, and what the edges take away.
+pub fn Menu.resize(mut m: Menu, w: f64, h: f64, ratio: f64, safe: Insets) {
+    if ratio != m.ratio { m.paint.wipe() }
+    m.w = w
+    m.h = h
+    m.ratio = ratio
+    m.safe = safe
+    m.stale = true
+}
+pub fn Menu.set_maps(mut m: Menu, move maps: Vec<MapCard>) {
+    m.maps = move maps
+    let there = false
+    for c in m.maps { if m.cfg.is("map", c.key) { there = true } }
+    if !there && m.maps.len() > 0 { let k = m.maps[0].key.clone(); m.cfg.put("map", k) }
+    m.stale = true
+}
+pub fn Menu.set_garage(mut m: Menu, move g: Garage) {
+    m.garage = move g
+    let there = false
+    for c in m.garage.trucks { if m.cfg.is("truck", c.key) { there = true } }
+    if !there && m.garage.trucks.len() > 0 { let k = m.garage.trucks[0].key.clone(); m.cfg.put("truck", k) }
+    m.stale = true
+}
+pub fn Menu.set_net(mut m: Menu, move n: Net) { m.net = move n; m.stale = true }
+/// Was the page opened from a file, so that the player has to say where the server is?
+pub fn Menu.set_from_file(mut m: Menu, yes: bool) { m.from_file = yes; m.stale = true }
+/// How the truck does, and what it stands on, such as "sand".
+pub fn Menu.set_ride(mut m: Menu, r: Ride, ground: str) { m.ride = r; if m.ground != ground { m.ground = ground.clone() }; m.stale = true }
+pub fn Menu.set_tags(mut m: Menu, move tags: Vec<Tag>) { m.tags = move tags; m.stale = true }
+/// Can the picture fill the screen, and does it?
+pub fn Menu.set_full(mut m: Menu, can: bool, is: bool) { m.can_fill = can; m.fills = is; if is { m.fill_help = "" }; m.stale = true }
+/// Filling the screen did not work.
+pub fn Menu.no_full(mut m: Menu) {
+    m.fill_help = if m.program { "The screen can’t be filled here." } else { "This browser can’t go full screen. On an iPhone, open this page from a web address, tap Share, then Add to Home Screen, and start it from there." }
+    if !m.open { m.note(if m.program { "The screen can’t be filled here." } else { "This browser can’t go full screen." }) }
+    m.stale = true
+}
+/// How fast it runs, about twice a second. It only shows when the player wants to see it.
+pub fn Menu.set_speed(mut m: Menu, s: Speed) { m.pace = s; if m.cfg.str_or("gFps", "no") != "no" { m.stale = true } }
+/// Is this the program? Then the texts do not speak of a page and a browser.
+pub fn Menu.set_program(mut m: Menu, is: bool) { m.program = is; m.stale = true }
+/// The map is there.
+pub fn Menu.set_ready(mut m: Menu) { m.ready = true; m.load = ""; m.stale = true }
+/// The map did not load.
+pub fn Menu.failed(mut m: Menu, why: str) { m.load = "The map did not load: $why"; m.stale = true }
+/// A few words at the top of the picture for a moment.
+pub fn Menu.note(mut m: Menu, words: str) { m.hint = words.clone(); m.hint_until = m.clock + 2500.0; m.stale = true }
+/// The controllers that are plugged in, every frame.
+pub fn Menu.set_pads(mut m: Menu, pads: [Pad]) {
+    m.pads.clear()
+    for p in pads { if p.axes.len() >= 2 || p.buttons.len() > 0 { m.pads.push(p.clone()) } }
+    m.active = m.mapper.pick(m.pads)
+    if m.active.is_none() { for i in 0..m.pads.len() { if m.active.is_none() && m.sticks.known(m.pads[i]) { m.active = .Some(i) } } }
+    if m.active.is_none() && m.pads.len() > 0 { m.active = .Some(0) }
+}
+/// Next to somebody else on the map, driving from there.
+pub fn Menu.stand_by(mut m: Menu) { m.driving = true; m.begin() }
+/// The window went away or lost the keyboard; `hidden` also opens the menu.
+/// The keyboard went to another window: no key is held any more.
+pub fn Menu.let_go(mut m: Menu) { m.sticks.keys.clear() }
+pub fn Menu.away(mut m: Menu, hidden: bool) { m.sticks.keys.clear(); if hidden && !m.open { m.open_menu() } }
+
+pub fn Menu.settings(m: Menu) -> Settings { settings_of(m.cfg) }
+/// What the player changed on a truck: parts and colours with their choice, on top of how it comes.
+pub fn Menu.build_of(m: Menu, truck: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if m.cfg.at("builds") is .Some(i) && m.cfg.vals[i].at(truck) is .Some(k) {
+        for n in 0..m.cfg.vals[i].vals[k].keys.len() { let key = m.cfg.vals[i].vals[k].keys[n].clone(); let v = m.cfg.vals[i].vals[k].str_or(key, ""); out.push((move key, move v)) }
+    }
+    out
+}
+/// The same as JSON, as the others are told it.
+pub fn Menu.build_text(m: Menu, truck: str) -> str { if m.cfg.at("builds") is .Some(i) && m.cfg.vals[i].at(truck) is .Some(k) { m.cfg.vals[i].vals[k].text() } else { "{}" } }
+pub fn Menu.source(m: Menu) -> Source { m.sticks.source }
+pub fn Menu.is_open(m: Menu) -> bool { m.open }
+pub fn Menu.is_driving(m: Menu) -> bool { m.driving }
+/// Everything that is to be done since the last time.
+pub fn Menu.take_acts(mut m: Menu) -> Vec<Act> { std.mem.take(mut m.acts) }
+/// Is the player typing? Then a phone has to show its keyboard. The text that is there, for that keyboard. With a
+/// controller the menu shows a keyboard of its own.
+pub fn Menu.typing(m: Menu) -> Option<str> { if m.focus is .Field { .. } && m.open && !m.by_pad { .Some(m.typed.clone()) } else { .None } }
+/// Where that field is, in units.
+pub fn Menu.field_at(m: Menu) -> Option<Box> { if m.typing().is_some() && m.find(m.focus) is .Some(i) { .Some(m.items[i].b) } else { .None } }
+/// The words that are marked in a field, to copy them.
+pub fn Menu.marked(m: Menu) -> str {
+    let .Field { n } = m.focus else { return "" }
+    let s = m.field_text(n)
+    let (a, b) = (std.num.min(m.caret, m.mark), std.num.max(m.caret, m.mark))
+    if b <= s.len() { s[a..b].clone() } else { "" }
+}
+pub fn Menu.pointer_look(m: Menu) -> Pointer {
+    if m.by_pad && m.open { return .Hidden }
+    if m.list.is_some() { return .Hand }
+    if m.over is .Field { .. } { return .Text }
+    if m.over is .None | .Speed | .StickLeft | .StickRight { return .Arrow }
+    if m.find(m.over) is .Some(i) && (m.items[i].sort == .Button) { .Hand } else { .Arrow }
+}
+
+// ---- For tests and for looking -----------------------------------------------------------------------------------------
+
+/// Opens a page of the menu by its number, scrolled down so far.
+pub fn Menu.show(mut m: Menu, page: u64, down: f64) { m.open = true; m.tab = page; m.scrolls[page] = down; m.compose() }
+/// Every line of text and where it stands, once this was asked for with `note_words`.
+pub fn Menu.words_there(m: Menu) -> view Vec<(str, Box)> { m.paint.said }
+pub fn Menu.note_words(mut m: Menu) { m.paint.notes = true; m.stale = true }
+/// Where everything that can be pressed stands.
+pub fn Menu.places(m: Menu) -> Vec<Box> { let out: Vec<Box> = []; for i in m.items { out.push(i.b) }; out }
+
+// ---- Driving and the menu ----------------------------------------------------------------------------------------------
+
+fn Menu.act(mut m: Menu, move a: Act) { m.acts.push(move a) }
+fn Menu.save(mut m: Menu) { let text = m.cfg.text(); m.act(Act.Keep { key: KEPT_SETTINGS.clone(), text: move text }); m.stale = true }
+fn Menu.put(mut m: Menu, key: str, v: str) { m.cfg.put(key, v); m.save(); m.act(Act.Setting { key: key.clone() }) }
+fn Menu.put_num(mut m: Menu, key: str, v: f64) { m.cfg.set(key, Json.of_num(v)); m.save(); m.act(Act.Setting { key: key.clone() }) }
+fn Menu.is_showing(m: Menu) -> bool { !m.driving || (m.open && m.tab == GARAGE) }
+
+fn Menu.begin(mut m: Menu) {
+    if !m.ready { return }
+    m.act(Act.Drive { fresh: !m.driving })
+    m.driving = true
+    m.open = false
+    m.sticks.drive = 0.0
+    m.sticks.steer = 0.0
+    m.sticks.touch = [0.0, 0.0]
+    m.unfocus()
+    m.board = .None
+    m.list = .None
+    m.stale = true
+}
+fn Menu.open_menu(mut m: Menu) { m.open = true; m.act(Act.OpenMenu); m.stale = true }
+fn Menu.restart(mut m: Menu) { m.sticks.drive = 0.0; m.sticks.steer = 0.0; m.sticks.touch = [0.0, 0.0]; m.act(Act.Restart) }
+fn Menu.lift(mut m: Menu) { m.act(Act.Lift); m.note("Picked up and set back") }
+fn Menu.shift(mut m: Menu, high: bool) {
+    if m.cfg.is("gear", "high") == high { return }
+    m.put("gear", if high { "high" } else { "low" })
+    m.note(if high { "High gear: fast" } else { "Low gear: slow and strong" })
+}
+fn Menu.shift_over(mut m: Menu) { let h = m.cfg.is("gear", "high"); m.shift(!h) }
+fn Menu.switch_lamps(mut m: Menu, on: bool) { m.put("lamps", if on { "on" } else { "off" }); m.note(if on { "Lights on" } else { "Lights off" }) }
+/// The motor's speed in percent, from the slider on screen, the D-pad or the bracket keys.
+fn Menu.set_motor(mut m: Menu, v: f64) { m.put_num("speed", within(std.f64.floor(v / 5.0 + 0.5) * 5.0, 20.0, 200.0)) }
+fn Menu.speed_by(mut m: Menu, by: f64) { let v = m.cfg.num_or("speed", 100.0); m.set_motor(v + by) }
+fn Menu.next_view(mut m: Menu) {
+    let c = m.cfg.str_or("cam", "pilot")
+    let to = if c == "pilot" { "chase" } else if c == "chase" { "fpv" } else { "pilot" }
+    m.put("cam", to)
+    m.act(Act.View)
+    m.note(if to == "chase" { "Low behind it" } else if to == "pilot" { "Walking beside it" } else if m.ride.tracked { "On the tank" } else { "On the bonnet" })
+}
+fn Menu.pick_map(mut m: Menu, key: str) {
+    if m.cfg.is("map", key) && m.ready { return }
+    m.cfg.put("map", key)
+    m.save()
+    m.driving = false
+    m.load_map()
+}
+/// Asks for the map in the settings; call it once at the start, too.
+pub fn Menu.load_map(mut m: Menu) {
+    let key = m.cfg.str_or("map", "")
+    m.ready = false
+    for c in m.maps { if c.key == key { m.load = "Loading ${c.title}…" } }
+    m.act(Act.LoadMap { key: move key })
+    m.stale = true
+}
+
+/// Once a frame, `dt` in seconds: reads the controls, goes through the menu with a controller, and says what the player does.
+pub fn Menu.step(mut m: Menu, dt: f64) -> Controls {
+    m.clock += dt * 1000.0
+    let now = m.clock
+    m.meet_pad()
+    // A button that closes the menu does nothing else in the same moment.
+    let was_open = m.open
+    let typing = m.board.is_some()
+    let own = m.cfg.is("pad", "own")
+    let (layout, stick) = (m.cfg.str_or("pad", "sticks"), m.cfg.str_or("drive", "right"))
+    let before = m.sticks.source
+    let s = if m.active is .Some(i) {
+        let map = m.mapper.map(m.pads[i], own, m.sticks.known(m.pads[i]))
+        m.sticks.read(.Some(m.pads[i]), map, mut m.mapper, layout, stick, m.coarse, dt)
+    } else { m.sticks.read(.None, .None, mut m.mapper, layout, stick, m.coarse, dt) }
+    if m.sticks.source != before { m.stale = true }
+    if m.wizard.is_some() { m.go_on() }
+    let seen = m.open && m.tab == HELP && own
+    m.mapper.watch(m.pads, m.active, seen, own, m.by_pad, now)
+    if m.mapper.changed { m.mapper.changed = false; m.stale = true }
+    if m.mapper.kept { m.mapper.kept = false; let text = m.mapper.text(); m.act(Act.Keep { key: KEPT_BUTTONS.clone(), text: move text }) }
+    // What you press lights up.
+    if seen || (m.open && m.pads.len() > 0) { m.stale = true }
+    m.pad_step(now, dt)
+    if !m.open {
+        if s.shift is .Some(h) { m.shift(h) }
+        if s.shift_over { m.shift_over() }
+        if s.lamps is .Some(on) { m.switch_lamps(on) }
+        if s.step != 0.0 { m.speed_by(s.step * 10.0) }
+        for b in s.pressed { if !m.open && !was_open && !(b == 3 && s.shift_over) {
+            // What the buttons of a gamepad do, by number. In the radio layout the bumpers set the speed.
+            if b == 0 { m.next_view() } else if b == 1 || (b == 5 && layout != "radio") { m.lift() } else if b == 2 { m.lamps_over() } else if b == 3 { m.shift_over() } else if b == 8 { m.restart() } else if b == 9 { m.open_menu() }
+        } }
+        for a in s.acts { if !m.open && !was_open { if a == VIEW { m.next_view() } else if a == LIFT { m.lift() } else if a == LIGHTS { m.lamps_over() } else if a == GEAR { m.shift_over() } else if a == RESTART { m.restart() } else if a == MENU { m.open_menu() } } }
+        m.stale = true
+    } else if !m.mapper.busy() && m.ready && (s.pressed.contains(9) || s.acts.contains(MENU)) { if typing { m.close_board() } else { m.begin() } }
+    m.glide_on(dt)
+    if m.open && m.focus is .Field { .. } { m.stale = true }
+    let on = m.driving && !m.open
+    let c = Controls {
+        drive: s.drive, steer: s.steer, centre: s.centre, drag_x: m.drag.x, drag_y: m.drag.y, zoom: m.zoom, paused: m.open, driving: m.driving, showing: m.is_showing(),
+        look_x: if on { within(s.x * (if m.cfg.is("flipX", "yes") { -1.0 } else { 1.0 }) + both(m.sticks.down("KeyE"), m.sticks.down("KeyQ")), -1.0, 1.0) } else { 0.0 },
+        look_y: if on { within(s.y * (if m.cfg.is("flipY", "yes") { -1.0 } else { 1.0 }) + both(m.sticks.down("KeyZ"), m.sticks.down("KeyX")), -1.0, 1.0) } else { 0.0 },
+        covered: if m.open && m.w > 700.0 { PANEL + m.safe.left } else { 0.0 }
+    }
+    for f in m.fingers { if f.view { c.holding = true } }
+    m.drag = Pt { x: 0.0, y: 0.0 }
+    m.zoom = 1.0
+    m.last = move s
+    c
+}
+/// One of two keys that pull against each other.
+fn both(a: bool, b: bool) -> f64 { (if a { 1.0f64 } else { 0.0 }) - (if b { 1.0f64 } else { 0.0 }) }
+fn Menu.lamps_over(mut m: Menu) { let on = m.ride.lamps; m.switch_lamps(!on) }
+
+/// The setup of a transmitter goes on by itself.
+fn Menu.go_on(mut m: Menu) {
+    let .Some(l) = std.mem.replace(mut m.wizard, .None) else { return }
+    let at: Option<u64> = .None
+    for i in 0..m.pads.len() { if m.pads[i].id == l.id { at = .Some(i) } }
+    let next = m.next
+    m.next = false
+    let stage = l.stage
+    let done = if at is .Some(i) { l.step(.Some(m.pads[i]), next, m.clock) } else { false }
+    if l.stage != stage || done { m.stale = true }
+    if done {
+        m.sticks.radio.set(l.id, l.map.clone())
+        m.sticks.source = .Radio
+        m.sticks.gear_was = .None
+        m.sticks.lamps_was = .None
+        let text = m.sticks.radio.text()
+        m.act(Act.Keep { key: KEPT_RADIO.clone(), text: move text })
+        return
+    }
+    m.wizard = .Some(move l)
+}
+
+// ---- Keys and text -----------------------------------------------------------------------------------------------------
+
+fn Menu.wake(mut m: Menu) { if !m.awake { m.awake = true; m.act(Act.Wake) } }
+/// A key by its place on the keyboard, named as a browser does ("KeyW", "ArrowUp"). True if the menu used it, so that a
+/// browser does nothing else with it.
+pub fn Menu.key(mut m: Menu, code: str, down: bool, repeat: bool, shift: bool, command: bool) -> bool {
+    if !down { if index_of(m.sticks.keys, code) is .Some(i) { let _ = m.sticks.keys.remove(i) catch { _ => "" } }; return false }
+    m.wake()
+    if code == "F3" { if !repeat { m.turn_fps() }; return true }
+    m.leave_pad()
+    if m.stale { m.compose() }
+    // Esc stops listening instead of closing the menu.
+    if code == "Escape" && m.mapper.busy() { m.mapper.stop(); m.stale = true; return true }
+    if m.list.is_some() { return m.list_key(code) }
+    let sort: Option<Sort> = if m.open || m.focus == .Speed { if m.find(m.focus) is .Some(i) { .Some(m.items[i].sort) } else { .None } } else { .None }
+    if m.open && code == "Tab" { m.tab_on(shift); return true }
+    if sort is .Some(.Text) { return m.text_key(code, shift, command) }
+    if sort is .Some(.Select) {
+        if code == "ArrowDown" || code == "ArrowRight" { m.turn_select(m.focus, 1, false); return true }
+        if code == "ArrowUp" || code == "ArrowLeft" { m.turn_select(m.focus, -1, false); return true }
+        if code == "Enter" || code == "Space" { m.unfold(m.focus); return true }
+        return false
+    }
+    if sort is .Some(.Range) {
+        let (lo, hi, by, v) = m.range_of(m.focus)
+        let to = if code == "ArrowRight" || code == "ArrowUp" { v + by } else if code == "ArrowLeft" || code == "ArrowDown" { v - by } else if code == "PageUp" { v + std.f64.max((hi - lo) / 10.0, by) } else if code == "PageDown" { v - std.f64.max((hi - lo) / 10.0, by) } else if code == "Home" { lo } else if code == "End" { hi } else { return false }
+        m.set_range(m.focus, to)
+        return true
+    }
+    if sort is .Some(.Check) { if code == "Space" && !repeat { let w = m.focus; m.click(w); return true }; return false }
+    let used = false
+    if code.starts_with("Arrow") || code == "KeyW" || code == "KeyA" || code == "KeyS" || code == "KeyD" {
+        let known = if m.active is .Some(i) { m.sticks.known(m.pads[i]) } else { false }
+        if m.sticks.source != .Keyboard && !known { m.sticks.source = .Keyboard; m.stale = true }
+        used = true
+    }
+    if !m.sticks.down(code) { m.sticks.keys.push(code.clone()) }
+    if repeat { return used }
+    if sort is .Some(.Button) && (code == "Enter" || code == "Space") { let w = m.focus; m.press(w); return true }
+    if code == "Escape" { if !m.open { m.open_menu() } else if m.driving { m.begin() }; return true }
+    if m.open { return used }
+    if code == "Space" { m.lift() } else if code == "KeyR" { m.restart() } else if code == "KeyC" { m.next_view() } else if code == "KeyG" { m.shift_over() } else if code == "KeyL" { m.lamps_over() }
+    else if code == "BracketLeft" { m.speed_by(-10.0) } else if code == "BracketRight" { m.speed_by(10.0) } else { return used }
+    true
+}
+/// Letters the player typed or pasted.
+pub fn Menu.text(mut m: Menu, words: str) {
+    let .Field { n } = m.focus else { return }
+    if !m.open { return }
+    let keep = ""
+    for c in words.chars() { if c >= 32 && c != 127 { let b: Vec<u8> = []; let _ = b.push_scalar(c); keep.push(b.to_str() catch { _ => "" }) } }
+    m.type_in(n, keep)
+}
+fn field_key(n: u64) -> str { if n == 0 { "name" } else if n == 1 { "room" } else { "server" } }
+fn field_most(n: u64) -> u64 { if n == 0 { 16 } else if n == 1 { 24 } else { 120 } }
+fn Menu.field_text(m: Menu, n: u64) -> str { if m.focus == (What.Field { n }) { m.typed.clone() } else { m.cfg.str_or(field_key(n), "") } }
+fn letters_in(s: str) -> u64 { let n: u64 = 0; for c in s.chars() { n += if c >= 0x10000 { 2 } else { 1 } }; n }
+/// Puts words in place of what is marked, as far as there is room.
+fn Menu.type_in(mut m: Menu, n: u64, words: str) {
+    let (a, b) = (std.num.min(m.caret, m.mark), std.num.max(m.caret, m.mark))
+    let s = m.typed[0..a].clone()
+    let rest = m.typed[b..m.typed.len()].clone()
+    let room = field_most(n)
+    let have = letters_in(s) + letters_in(rest)
+    let i: u64 = 0
+    for c in words.chars() {
+        let l: u64 = if c < 128 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        have += if c >= 0x10000 { 2 } else { 1 }
+        if have > room { break }
+        s.push(words[i..i + l])
+        i += l
+    }
+    m.caret = s.len()
+    m.mark = m.caret
+    s.push(rest)
+    m.typed = move s
+    m.stale = true
+}
+fn step_from(s: str, at: u64, back: bool) -> u64 {
+    let i = at
+    if back { if i == 0 { return 0 }; i -= 1; while i > 0 && !s.is_char_boundary(i) { i -= 1 } } else { if i >= s.len() { return s.len() }; i += 1; while i < s.len() && !s.is_char_boundary(i) { i += 1 } }
+    i
+}
+fn Menu.text_key(mut m: Menu, code: str, shift: bool, command: bool) -> bool {
+    let .Field { n } = m.focus else { return false }
+    m.stale = true
+    let end = m.typed.len()
+    if command && code == "KeyA" { m.mark = 0; m.caret = end; return true }
+    if command { return false }
+    if code == "Enter" || code == "Escape" { m.unfocus(); return true }
+    if code == "Backspace" || code == "Delete" {
+        if m.caret == m.mark { m.mark = step_from(m.typed, m.caret, code == "Backspace") }
+        m.type_in(n, "")
+        return true
+    }
+    let to = if code == "ArrowLeft" { if m.caret != m.mark && !shift { std.num.min(m.caret, m.mark) } else { step_from(m.typed, m.caret, true) } }
+        else if code == "ArrowRight" { if m.caret != m.mark && !shift { std.num.max(m.caret, m.mark) } else { step_from(m.typed, m.caret, false) } }
+        else if code == "Home" || code == "ArrowUp" { 0 } else if code == "End" || code == "ArrowDown" { end } else { return false }
+    m.caret = to
+    if !shift { m.mark = to }
+    true
+}
+/// Leaves what has the keyboard; a field keeps its words only then.
+fn Menu.unfocus(mut m: Menu) {
+    if m.focus is .Field { n } {
+        let key = field_key(n)
+        let v = m.typed.trim().clone()
+        m.focus = .None
+        if m.cfg.str_or(key, "") != v { m.cfg.put(key, v); m.save(); if n == 0 && m.net.status != .Off { m.act(Act.Rename) } }
+    }
+    m.focus = .None
+    m.stale = true
+}
+fn Menu.set_focus(mut m: Menu, w: What, ring: bool) {
+    if m.focus == w { m.ring = ring; m.stale = true; return }
+    m.unfocus()
+    m.focus = w
+    m.ring = ring
+    if w is .Field { n } { m.typed = m.cfg.str_or(field_key(n), ""); m.caret = m.typed.len(); m.mark = if ring { 0 } else { m.caret }; m.slip = 0.0 }
+}
+fn Menu.tab_on(mut m: Menu, back: bool) {
+    let all: Vec<What> = []
+    let at: Option<u64> = .None
+    for i in m.items { if !i.off && i.area != .Drive { if i.what == m.focus { at = .Some(all.len()) }; all.push(i.what) } }
+    if all.len() == 0 { return }
+    let n = all.len()
+    let to = if at is .Some(i) { if back { (i + n - 1) % n } else { (i + 1) % n } } else if back { n - 1 } else { 0 }
+    m.set_focus(all[to], true)
+    m.show_item(all[to])
+}
+
+// ---- Lists, sliders and ticks --------------------------------------------------------------------------------------------
+
+fn Menu.find(m: Menu, w: What) -> Option<u64> { if w == .None { return .None }; for i in 0..m.items.len() { if m.items[i].what == w { return .Some(i) } }; .None }
+/// The words of a list and which of them is chosen.
+fn Menu.options(m: Menu, w: What) -> (Vec<str>, u64) {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    match w {
+        .Set { n } => { let is = m.in_force(m.rows[n].key); for i in 0..m.rows[n].values.len() { if is == m.rows[n].values[i] { at = i }; out.push(m.rows[n].words[i].clone()) } },
+        .Part { g, p } => if g < m.garage.groups.len() && p < m.garage.groups[g].parts.len() { for i in 0..m.garage.groups[g].parts[p].choices.len() { if m.garage.groups[g].parts[p].choices[i].id == m.garage.groups[g].parts[p].chosen { at = i }; out.push(m.garage.groups[g].parts[p].choices[i].label.clone()) } },
+        .WhichPad => { for i in 0..m.pads.len() { if m.active == .Some(i) { at = i }; out.push("${i + 1}: ${short_name(m.pads[i].id)}") } },
+        _ => {}
+    }
+    (move out, at)
+}
+/// A controller's name without what stands in brackets behind it.
+fn short_name(id: str) -> str { let at = id.find("(") catch { _ => id.len() }; let e = at; while e > 0 && id.byte(e - 1) == 32 { e -= 1 }; id[0..e].clone() }
+fn Menu.choose_option(mut m: Menu, w: What, i: u64) {
+    m.stale = true
+    match w {
+        .Set { n } => {
+            let (key, v) = (m.rows[n].key.clone(), m.rows[n].values[i].clone())
+            if n == PAD_ROW { m.set_layout(v) } else if n >= PICTURE_ROW { m.put_picture(key, Json.of(v)) } else { m.put(key, v) }
+            if key == "cam" { m.act(Act.View) }
+        },
+        .Part { g, p } => { let v = m.garage.groups[g].parts[p].choices[i].id.clone(); m.put_part(g, p, v) },
+        .WhichPad => { m.mapper.chosen = .Some(m.pads[i].index); m.mapper.chosen_id = m.pads[i].id.clone(); m.active = .Some(i); m.mapper.stop() },
+        _ => {}
+    }
+}
+/// One further or back in a list; `around` starts again after the last. True if it changed.
+fn Menu.turn_select(mut m: Menu, w: What, by: i64, around: bool) -> bool {
+    let (all, at) = m.options(w)
+    if all.len() == 0 { return false }
+    let n = all.len().to_i64()
+    let to = at.to_i64() + by
+    if around { to = (to + n) % n } else if to < 0 || to >= n { return false }
+    m.choose_option(w, to.to_u64())
+    true
+}
+fn Menu.set_layout(mut m: Menu, to: str) {
+    if to == "own" && !m.cfg.is("pad", "own") && m.active is .Some(i) { let from = m.cfg.str_or("pad", "sticks"); m.mapper.begin(m.pads[i], from) }
+    m.put("pad", to)
+}
+fn Menu.put_part(mut m: Menu, g: u64, p: u64, v: str) {
+    let truck = m.cfg.str_or("truck", "")
+    let part = m.garage.groups[g].parts[p].id.clone()
+    if !m.cfg.has("builds") { m.cfg.set("builds", Json.empty()) }
+    let b = m.cfg.at("builds") ?? 0
+    if !m.cfg.vals[b].has(truck) { m.cfg.vals[b].set(truck, Json.empty()) }
+    let t = m.cfg.vals[b].at(truck) ?? 0
+    m.cfg.vals[b].vals[t].put(part, v)
+    m.garage.groups[g].parts[p].chosen = v.clone()
+    m.save()
+    m.act(Act.Part { truck: move truck, part: move part, choice: v.clone() })
+}
+/// Smallest, largest, step and where it stands.
+fn Menu.range_of(m: Menu, w: What) -> (f64, f64, f64, f64) {
+    let n = if w is .Set { n } { n } else { SPEED_ROW }
+    (m.rows[n].lo, m.rows[n].hi, m.rows[n].step, if n >= PICTURE_ROW { m.sharp() } else { m.cfg.num_or(m.rows[n].key, m.rows[n].lo) })
+}
+/// What a row says right now, in the words it is kept in.
+fn Menu.in_force(m: Menu, key: str) -> str { if key == "gScale" { num_text(m.sharp()) } else if is_own(key) { word_of(graphics_of(m.cfg), key) } else { m.cfg.str_or(key, "") } }
+/// Sharpness in percent. A ready-made quality may stop at fewer dots than the screen has, which is less than everything.
+fn Menu.sharp(m: Menu) -> f64 {
+    let g = graphics_of(m.cfg)
+    let part = g.scale * std.f64.min(m.ratio, g.most) / std.f64.min(m.ratio, ready_made("high").most)
+    if m.cfg.is("detail", "own") { g.scale * 100.0 } else { within(std.f64.floor(part * 20.0 + 0.5) * 5.0, 50.0, 100.0) }
+}
+/// Copies what is in force into the player's own quality, as something to start from.
+fn Menu.copy_picture(mut m: Menu) {
+    let g = graphics_of(m.cfg)
+    let sharp = m.sharp()
+    for k in OWN { if k == "gScale" { m.cfg.set(k, Json.of_num(sharp)) } else { let v = word_of(g, k); m.cfg.put(k, v) } }
+}
+/// Sets one of the rows under Graphics. Changing a part of a ready-made quality makes it the player's own.
+fn Menu.put_picture(mut m: Menu, key: str, move v: Json) {
+    if m.cfg.at(key) is .Some(i) && m.cfg.vals[i].kind == v.kind && m.cfg.vals[i].text() == v.text() && (!is_own(key) || m.cfg.is("detail", "own")) { return }
+    if is_own(key) {
+        if v.kind == .Text && v.s == m.in_force(key) { return }
+        if !m.cfg.is("detail", "own") { m.copy_picture(); m.cfg.put("detail", "own") }
+    } else if key == "detail" && v.s == "own" {
+        // The first time there is nothing of the player's own yet.
+        let kept = false
+        for k in OWN { if m.cfg.has(k) { kept = true } }
+        if !kept { m.copy_picture() }
+    }
+    m.cfg.set(key, move v)
+    m.save()
+    m.act(Act.Setting { key: key.clone() })
+}
+/// F3: the FPS come, then the details, then they go again.
+fn Menu.turn_fps(mut m: Menu) { let is = m.cfg.str_or("gFps", "no"); m.put_picture("gFps", Json.of(if is == "yes" { "more" } else if is == "more" { "no" } else { "yes" })) }
+fn Menu.set_range(mut m: Menu, w: What, v: f64) {
+    let (lo, hi, by, was) = m.range_of(w)
+    let to = within(lo + std.f64.floor((v - lo) / by + 0.5) * by, lo, hi)
+    if to == was { return }
+    let key = if w is .Set { n } { m.rows[n].key.clone() } else { "speed" }
+    if key == "gScale" { m.put_picture(key, Json.of_num(to)) } else { m.put_num(key, to) }
+}
+fn Menu.unfold(mut m: Menu, w: What) { let (all, at) = m.options(w); if all.len() > 0 { m.list = .Some(Opened { what: w, at, top: 0.0 }); m.stale = true } }
+fn Menu.list_key(mut m: Menu, code: str) -> bool {
+    let .Some(l) = m.list else { return false }
+    let (all, _) = m.options(l.what)
+    m.stale = true
+    if code == "ArrowDown" { m.list = .Some(Opened { at: std.num.min(l.at + 1, all.len() - 1), ..l }) }
+    else if code == "ArrowUp" { m.list = .Some(Opened { at: if l.at > 0 { l.at - 1 } else { 0 }, ..l }) }
+    else if code == "Home" { m.list = .Some(Opened { at: 0, ..l }) } else if code == "End" { m.list = .Some(Opened { at: all.len() - 1, ..l }) }
+    else if code == "Enter" || code == "Space" || code == "Tab" { m.list = .None; m.choose_option(l.what, l.at) }
+    else if code == "Escape" { m.list = .None }
+    true
+}
+
+// ---- Pressing things ---------------------------------------------------------------------------------------------------
+
+/// A button pressed with its click.
+fn Menu.press(mut m: Menu, w: What) {
+    if m.find(w) is .Some(i) && m.items[i].off { return }
+    m.act(Act.Click)
+    m.click(w)
+}
+fn Menu.click(mut m: Menu, w: What) {
+    m.stale = true
+    match w {
+        .Tab { n } => { if m.tab != n { m.tab = n; m.glide = 0.0 } },
+        .Go => m.begin(),
+        .Full { .. } => m.act(Act.FullScreen),
+        .Map { n } => { let k = m.maps[n].key.clone(); m.pick_map(k) },
+        .Truck { n } => { let k = m.garage.trucks[n].key.clone(); if !m.cfg.is("truck", k) { m.cfg.put("truck", k); m.save(); m.act(Act.Truck { key: move k }) } },
+        .Swatch { g, p, c } => { let v = m.garage.groups[g].parts[p].choices[c].id.clone(); m.put_part(g, p, v) },
+        .Part { g, p } => if m.garage.groups[g].parts[p].kind == .Check { let v = if m.garage.groups[g].parts[p].chosen == "yes" { "no" } else { "yes" }; m.put_part(g, p, v) } else { m.unfold(w) },
+        .Standard => { let t = m.cfg.str_or("truck", ""); if m.cfg.at("builds") is .Some(b) { m.cfg.vals[b].remove(t) }; m.save(); m.act(Act.Standard { truck: move t }) },
+        .Set { n } => if m.rows[n].kind == .Tick { let key = m.rows[n].key.clone(); let v = if m.in_force(key) == "yes" { "no" } else { "yes" }; if n >= PICTURE_ROW { m.put_picture(key, Json.of(v)) } else { m.put(key, v) } } else if m.rows[n].kind == .Pick { m.unfold(w) },
+        .Layout { n } => { let to = m.rows[PAD_ROW].values[n].clone(); m.set_layout(to) },
+        .WhichPad => m.unfold(w),
+        .SetAll => { m.mapper.note = ""; m.mapper.idle = 0; let q: Vec<u64> = []; for n in 1..ACTIONS { q.push(n) }; m.mapper.hear(0, .None, .Some(move q), m.by_pad) },
+        .ClearAll => if m.active is .Some(i) { let id = m.pads[i].id.clone(); m.mapper.put(id, Binds.empty()); m.mapper.note = "" },
+        .Usual => if m.active is .Some(i) { let id = m.pads[i].id.clone(); m.mapper.put(id, Binds.ready("sticks")); m.mapper.note = "" },
+        .Skip => m.mapper.next(NONE, m.by_pad),
+        .Stop => m.mapper.stop(),
+        .Chip { a, i } => m.mapper.hear(a, .Some(i), .None, m.by_pad),
+        .ChipOff { a, i } => if m.active is .Some(k) { let e = m.mapper.edit(m.pads[k]); let _ = m.mapper.all[e].lists[a].remove(i) catch { _ => What_no.push() }; m.mapper.kept = true; m.mapper.note = "" },
+        .Add { a } => m.mapper.hear(a, .None, .None, m.by_pad),
+        .Learn => if m.active is .Some(i) { m.next = false; m.wizard = .Some(Learn.new(m.pads[i])); m.scrolls[RADIO] = 0.0 },
+        .Forget => if m.active is .Some(i) { let id = m.pads[i].id.clone(); m.sticks.radio.remove(id); let text = m.sticks.radio.text(); m.act(Act.Keep { key: KEPT_RADIO.clone(), text: move text }) },
+        .Next => m.next = true,
+        .Cancel => m.wizard = .None,
+        .Join => { m.cfg.put("online", "yes"); m.save(); m.act(Act.Join) },
+        .Leave => { m.cfg.put("online", "no"); m.save(); m.act(Act.Leave) },
+        .GoTo { id } => m.act(Act.GoTo { id }),
+        .Follow { id } => { let k = ""; for p in m.net.players { if p.id == id { k = p.map.clone() } }; if k != "" { m.pick_map(k) } },
+        .Gear => m.shift_over(), .Lamps => m.lamps_over(), .View => m.next_view(), .Lift => m.lift(), .Reset => m.restart(), .Menu => m.open_menu(),
+        _ => {}
+    }
+}
+priv struct What_no {}
+priv fn What_no.push() -> Push { Push.Button { n: 0 } }
+
+// ---- Mouse and fingers ---------------------------------------------------------------------------------------------------
+
+/// What lies under a point: the last thing drawn there wins, and the page only counts inside its frame.
+fn Menu.under(m: Menu, x: f64, y: f64) -> Option<u64> {
+    for k in 0..m.items.len() {
+        let i = m.items.len() - 1 - k
+        if m.items[i].b.has(x, y) && (m.items[i].area != .Page || m.sec.has(x, y)) { return .Some(i) }
+    }
+    .None
+}
+/// Is this point on the menu's panel?
+fn Menu.on_panel(m: Menu, x: f64, y: f64) -> bool { m.open && x < m.panel_width() && y >= 0.0 }
+fn Menu.panel_width(m: Menu) -> f64 { std.f64.min(if m.tab == HELP { 560.0 } else { PANEL + m.safe.left }, m.w) }
+/// How wide the menu is beside the picture, without what the edge of the screen takes away: seven tabs fit in one line.
+const PANEL: f64 = 450.0
+
+/// A mouse, a finger or a pen, in the page's units. The mouse also moves without being held.
+pub fn Menu.pointer(mut m: Menu, id: u64, when: Moment, x: f64, y: f64, kind: Touching) {
+    if m.stale { m.compose() }
+    let touch = kind == .Finger
+    let at: Option<u64> = .None
+    for i in 0..m.fingers.len() { if m.fingers[i].id == id { at = .Some(i) } }
+    if when == .Move && !touch { if std.f64.hypot(x - m.mouse.x, y - m.mouse.y) > 3.0 || at.is_some() { m.leave_pad() } }
+    if !touch { m.mouse = Pt { x, y }; let o = if m.under(x, y) is .Some(i) && m.list.is_none() { m.items[i].what } else { What.None }; if o != m.over { m.over = o; m.stale = true } } else { m.over = .None }
+    if when == .Move && m.list is .Some(l) { if m.list_row(x, y) is .Some(i) && l.at != i { m.list = .Some(Opened { at: i, ..l }); m.stale = true } }
+    if when == .Down {
+        m.wake()
+        m.leave_pad()
+        m.glide = 0.0
+        if m.list is .Some(l) { let r = m.list_row(x, y); m.list = .None; m.stale = true; if r is .Some(i) { m.choose_option(l.what, i) }; return }
+        let hit = m.under(x, y)
+        let f = Finger { id, x, y, x0: x, y0: y, on: .None, touch, scrolls: false, view: false, at: m.clock, speed: 0.0, grip: 0.0 }
+        if hit is .Some(i) {
+            let it = m.items[i]
+            f.on = it.what
+            f.scrolls = it.area == .Page
+            if it.what == .StickLeft || it.what == .StickRight { m.sticks.source = .Touch; m.push_stick(it.what, it.b, x, y) }
+            else if !it.off {
+                if it.area != .Drive || it.sort == .Range { m.set_focus(it.what, it.sort == .Text) } else { m.unfocus() }
+                if it.sort == .Range && !touch { f.grip = m.grab(i, x); m.slide_to(i, x - f.grip) } else if it.sort == .Range { f.grip = m.grab(i, x) }
+                if it.sort == .Text { m.place_caret(i, x); m.mark = m.caret }
+                if it.sort == .Select && !touch { m.unfold(it.what); f.on = .None }
+            }
+        } else {
+            let on: Option<What> = .None
+            for l in m.labels { if l.0.has(x, y) && m.sec.has(x, y) { on = .Some(l.1) } }
+            if m.focus is .Field { .. } | .Speed { m.unfocus() } else { m.focus = .None }
+            if on is .Some(w) { f.on = w; f.scrolls = true } else if m.on_panel(x, y) { f.scrolls = m.sec.has(x, y) } else { f.view = true }
+        }
+        m.fingers.push(f)
+        if f.view { m.pinch = m.apart() }
+        m.stale = true
+        return
+    }
+    let .Some(k) = at else { return }
+    let f = m.fingers[k]
+    let (dx, dy) = (x - f.x, y - f.y)
+    m.fingers[k].x = x
+    m.fingers[k].y = y
+    if when == .Move {
+        if f.view {
+            if m.views() == 2 { let d = m.apart(); m.zoom *= m.pinch / std.f64.max(d, 1.0); m.pinch = d } else { m.drag = Pt { x: m.drag.x + dx, y: m.drag.y + dy } }
+            return
+        }
+        let it: Option<u64> = m.find(f.on)
+        if f.on == .StickLeft || f.on == .StickRight { if it is .Some(i) { let b = m.items[i].b; m.push_stick(f.on, b, x, y) }; return }
+        let (ox, oy) = (std.f64.abs(x - f.x0), std.f64.abs(y - f.y0))
+        if it is .Some(i) && m.items[i].sort == .Range && !(f.touch && f.speed == -1.0) {
+            // A finger that goes up or down over a slider moves the page.
+            if f.touch && f.scrolls && f.speed == 0.0 && oy > 8.0 && oy > ox { m.fingers[k].on = .None; m.fingers[k].speed = 0.0 } else { if !f.touch || ox > 4.0 || f.speed == 1.0 { m.fingers[k].speed = 1.0; m.slide_to(i, x - f.grip) }; return }
+        }
+        if it is .Some(i) && m.items[i].sort == .Text && !f.touch { m.place_caret(i, x); return }
+        if f.touch && f.scrolls && (m.fingers[k].on == .None || oy > 8.0) {
+            m.fingers[k].on = .None
+            m.scroll_by(-dy)
+            let passed = std.f64.max(m.clock - f.at, 1.0)
+            m.fingers[k].speed = if passed > 100.0 { -dy / 0.016 } else { f.speed * 0.6 - dy / std.f64.max(passed / 1000.0, 0.008) * 0.4 }
+            m.fingers[k].at = m.clock
+        }
+        return
+    }
+    let _ = m.fingers.remove(k) catch { _ => f }
+    m.stale = true
+    if f.view { m.pinch = m.apart(); return }
+    if f.on == .StickLeft { m.sticks.touch[0] = 0.0; return }
+    if f.on == .StickRight { m.sticks.touch[1] = 0.0; return }
+    if f.on == .None { if when == .Up && f.touch && f.scrolls && m.clock - f.at < 60.0 { m.glide = within(f.speed, -4000.0, 4000.0) }; return }
+    if when == .Cancel { return }
+    if m.find(f.on) is .Some(i) {
+        let it = m.items[i]
+        if it.sort == .Range { if f.touch && f.speed == 0.0 { m.slide_to(i, x) }; if f.on == .Speed { m.unfocus() }; return }
+        if it.sort == .Text || it.off { return }
+        let on_label = false
+        for l in m.labels { if l.1 == f.on && l.0.has(x, y) { on_label = true } }
+        if !it.b.has(x, y) && !on_label { return }
+        if it.sort == .Button { m.press(f.on) } else { m.click(f.on) }
+    }
+}
+fn Menu.views(m: Menu) -> u64 { let n: u64 = 0; for f in m.fingers { if f.view { n += 1 } }; n }
+fn Menu.apart(m: Menu) -> f64 {
+    let a: Option<Pt> = .None
+    for f in m.fingers { if f.view { if a is .Some(p) { return std.f64.hypot(f.x - p.x, f.y - p.y) }; a = .Some(Pt { x: f.x, y: f.y }) } }
+    1.0
+}
+/// The wheel, down and right positive. Over the picture it zooms.
+pub fn Menu.wheel(mut m: Menu, x: f64, y: f64, down: f64) {
+    if m.stale { m.compose() }
+    if m.list is .Some(l) { if m.list_box(l).0.has(x, y) { m.list = .Some(Opened { top: std.f64.max(l.top + down, 0.0), ..l }); m.stale = true }; return }
+    if m.on_panel(x, y) { if m.sec.has(x, y) { m.scroll_by(down) }; return }
+    m.zoom *= std.f64.exp(down * 0.001)
+}
+fn Menu.push_stick(mut m: Menu, w: What, b: Box, x: f64, y: f64) {
+    if w == .StickLeft { m.sticks.touch[0] = within((1.0 - (y - b.y) / b.h * 2.0) * 1.25, -1.0, 1.0) } else { m.sticks.touch[1] = within(((x - b.x) / b.w * 2.0 - 1.0) * 1.25, -1.0, 1.0) }
+    m.stale = true
+}
+/// Where on its knob a slider is held; the middle if it was taken beside it.
+fn Menu.grab(m: Menu, i: u64, x: f64) -> f64 { let d = x - m.knob(m.items[i].what, m.items[i].b); if std.f64.abs(d) <= 8.0 { d } else { 0.0 } }
+fn Menu.knob(m: Menu, w: What, b: Box) -> f64 { let (lo, hi, _, v) = m.range_of(w); b.x + 8.0 + within((v - lo) / (hi - lo), 0.0, 1.0) * (b.w - 16.0) }
+fn Menu.slide_to(mut m: Menu, i: u64, x: f64) {
+    let it = m.items[i]
+    let (lo, hi, _, _) = m.range_of(it.what)
+    m.set_range(it.what, lo + within((x - it.b.x - 8.0) / (it.b.w - 16.0), 0.0, 1.0) * (hi - lo))
+}
+fn Menu.scroll_by(mut m: Menu, by: f64) { m.scroll_to(m.scrolls[m.tab] + by) }
+/// How far down the page goes: a browser counts in whole dots.
+fn Menu.farthest(m: Menu) -> f64 { std.f64.max(m.depth - m.paint.px(m.sec.h).to_f64() / m.ratio, 0.0) }
+fn Menu.scroll_to(mut m: Menu, to: f64) { let v = within(to, 0.0, m.farthest()); if v != m.scrolls[m.tab] { m.scrolls[m.tab] = v; m.stale = true } }
+/// A page that was pushed with a finger runs on for a moment.
+fn Menu.glide_on(mut m: Menu, dt: f64) {
+    if m.glide == 0.0 { return }
+    let was = m.scrolls[m.tab]
+    m.scroll_by(m.glide * dt)
+    m.glide *= std.f64.exp(-dt * 3.2)
+    if std.f64.abs(m.glide) < 12.0 || m.scrolls[m.tab] == was { m.glide = 0.0 }
+}
+/// Scrolls the page until a thing is on screen.
+fn Menu.show_item(mut m: Menu, w: What) {
+    let .Some(i) = m.find(w) else { return }
+    let it = m.items[i]
+    if it.area != .Page { return }
+    if it.b.y < m.sec.y + 4.0 { m.scroll_by(it.b.y - m.sec.y - 40.0) } else if it.b.bottom() > m.sec.bottom() - 4.0 { m.scroll_by(it.b.bottom() - m.sec.bottom() + 40.0) }
+}

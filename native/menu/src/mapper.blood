@@ -1,0 +1,167 @@
+/// Mapping the buttons of a controller yourself: which layouts are kept, listening to what you push, and what the
+/// controller says while you drive.
+namespace menu
+
+/// What a mapped controller says right now; `acts` holds the actions whose button went down.
+pub struct Said { forward: f64 = 0.0, steer: f64 = 0.0, x: f64 = 0.0, y: f64 = 0.0, centre: bool = false, step: f64 = 0.0, acts: Vec<u64> = [], moved: bool = false }
+struct Listen { action: u64, at: Option<u64>, queue: Option<Vec<u64>>, ear: Option<Ear> = .None, told: bool = false, pad: bool, since: Option<f64> = .None, left: i64 = -1 }
+struct Mapper {
+    ids: Vec<str>, all: Vec<Binds>, chosen: Option<u64> = .None, chosen_id: str = "", listen: Option<Listen> = .None, note: str = "", was: Vec<f64> = [], sign: str = "",
+    edge: Vec<bool>, held: bool = true, idle: u64 = 0, kept: bool = false, changed: bool = false,
+    /// As for Sticks: another controller just came, and what each action was given then.
+    fresh: bool = true, leans: Vec<f64> = []
+}
+const WAIT: f64 = 8000.0
+
+fn Mapper.new(kept: str) -> Mapper {
+    let m = Mapper { ids: [], all: [], edge: Vec.filled<bool>(ACTIONS, false) }
+    let j = Json.kept(kept)
+    for i in 0..j.keys.len() { m.ids.push(j.keys[i].clone()); m.all.push(Binds.from_json(j.vals[i])) }
+    m
+}
+fn Mapper.text(m: Mapper) -> str { let j = Json.empty(); for i in 0..m.ids.len() { j.set(m.ids[i], m.all[i].json()) }; j.text() }
+fn Mapper.at(m: Mapper, id: str) -> Option<u64> { index_of(m.ids, id) }
+fn Mapper.busy(m: Mapper) -> bool { m.listen.is_some() }
+/// What this controller does, if it is up to this file. `own`: did the player choose their own layout? `radio`: was it set
+/// up under Radio?
+fn Mapper.map(m: Mapper, p: Pad, own: bool, radio: bool) -> Option<Binds> {
+    let got: Option<Binds> = if m.at(p.id) is .Some(i) { .Some(m.all[i].clone()) } else { .None }
+    if own { if got.is_none() && p.standard { return .Some(Binds.ready("sticks")) }; return got }
+    if p.standard || radio { .None } else { got }
+}
+fn Mapper.put(mut m: Mapper, id: str, move b: Binds) {
+    match m.at(id) { .Some(i) => { m.all[i] = move b }, .None => { m.ids.push(id.clone()); m.all.push(move b) } }
+    m.kept = true
+}
+/// Starts your own layout from one of the others.
+fn Mapper.begin(mut m: Mapper, p: Pad, layout: str) { if p.standard && m.at(p.id).is_none() { m.put(p.id, Binds.ready(layout)) } }
+/// The list to change, made from what is in use if there is none yet.
+fn Mapper.edit(mut m: Mapper, p: Pad) -> u64 {
+    if m.at(p.id).is_none() { let b = m.map(p, true, false) ?? Binds.empty(); m.put(p.id, move b) }
+    m.at(p.id) ?? 0
+}
+
+/// Which of several controllers to use, if the player said so.
+fn Mapper.pick(m: Mapper, pads: [Pad]) -> Option<u64> {
+    if m.chosen.is_none() { return .None }
+    for i in 0..pads.len() { if m.chosen == .Some(pads[i].index) && pads[i].id == m.chosen_id { return .Some(i) } }
+    for i in 0..pads.len() { if pads[i].id == m.chosen_id { return .Some(i) } }
+    .None
+}
+
+fn Mapper.read(mut m: Mapper, p: Pad, map: Binds) -> Said {
+    let at = Vec.with_capacity<f64>(ACTIONS)
+    for n in 0..ACTIONS { at.push(p.amount(map.lists[n])) }
+    if m.fresh { m.fresh = false; m.held = true; m.was.clear(); m.leans = at.clone() }
+    for n in 0..m.leans.len() { if m.leans[n] > 0.0 { if at[n] > 0.0 && std.f64.abs(at[n] - m.leans[n]) < 0.25 { at[n] = 0.0 } else { m.leans[n] = 0.0 } } }
+    let o = Said { forward: at[FORWARD] - at[REVERSE], steer: at[RIGHT] - at[LEFT], x: at[CAM_RIGHT] - at[CAM_LEFT], y: at[CAM_UP] - at[CAM_DOWN], centre: at[CENTRE] > 0.5 }
+    // Whatever is held down while you map it, or as you plug it in, only counts once it has been let go.
+    for n in [CENTRE, VIEW, GEAR, LIGHTS, LIFT, FASTER, SLOWER, RESTART, MENU] {
+        let on = at[n] > if m.edge[n] { 0.35 } else { 0.5f64 }
+        if on && !m.edge[n] && !m.held { if n == FASTER { o.step = 1.0 } else if n == SLOWER { o.step = -1.0 } else if n != CENTRE { o.acts.push(n) } }
+        m.edge[n] = on
+    }
+    m.held = false
+    if m.was.len() > 0 { for n in 0..ACTIONS { if std.f64.abs(at[n] - m.was[n]) > 0.05 { o.moved = true } } }
+    // A trigger pulled slowly counts as well.
+    if at[FORWARD] > 0.03 || at[REVERSE] > 0.03 { o.moved = true }
+    m.was = move at
+    if m.listen.is_some() { m.held = true; return Said { moved: o.moved } }
+    o
+}
+
+fn Mapper.signature(m: Mapper, pads: [Pad], active: Option<u64>) -> str {
+    let s = ""
+    for q in pads { s.push("${q.index}${q.id}|") }
+    if active is .Some(i) { s.push(">${pads[i].index}") }
+    s
+}
+fn Mapper.hear(mut m: Mapper, action: u64, at: Option<u64>, move queue: Option<Vec<u64>>, pad: bool) { m.listen = .Some(Listen { action, at, queue: move queue, pad }); m.changed = true }
+fn Mapper.stop(mut m: Mapper) { m.listen = .None; m.held = true; m.changed = true }
+/// On to the next action of the round.
+fn Mapper.next(mut m: Mapper, skip: u64, pad: bool) {
+    let rest: Vec<u64> = []
+    if m.listen is .Some(l) && l.queue is .Some(q) { for n in q { if n != skip { rest.push(n) } } }
+    if rest.len() > 0 { let first = rest[0]; m.hear(first, .None, .Some(rest[1..rest.len()].to_vec()), pad) } else { m.note = "All done. Try it: what you press lights up."; m.stop() }
+}
+/// Every frame while the menu is open. `seen`: is the page with the lines on screen? `own`: as for `map`.
+fn Mapper.watch(mut m: Mapper, pads: [Pad], active: Option<u64>, seen: bool, own: bool, pad: bool, now: f64) {
+    if !seen { if m.listen.is_some() { m.stop() }; return }
+    let sign = m.signature(pads, active)
+    if sign != m.sign { m.sign = move sign; m.listen = .None; m.held = true; m.changed = true; return }
+    let .Some(at) = active else { return }
+    if m.listen.is_none() { return }
+    let .Some(l) = std.mem.replace(mut m.listen, .None) else { return }
+    let since = l.since ?? now
+    l.since = .Some(since)
+    // The button that started this has to be let go first.
+    if l.ear.is_none() {
+        let any = false
+        for q in pads[at].buttons { if q.pressed { any = true } }
+        let map = m.map(pads[at], own, false) ?? Binds.empty()
+        if pads[at].amount(map.lists[CHOOSE]) > 0.3 { any = true }
+        if now - since < 1500.0 && any { m.listen = .Some(move l); return }
+        l.ear = .Some(Ear.new(pads[at]))
+        l.since = .Some(now)
+        since = now
+    }
+    let .Some(ear) = std.mem.replace(mut l.ear, .None) else { return }
+    // No button is free to say "skip" with, so with the controller waiting does it; three times in a row ends the round.
+    if l.pad && !ear.touched() {
+        let left = std.f64.ceil((WAIT - now + since) / 1000.0).to_i64()
+        if left <= 0 {
+            let more = l.queue.is_some()
+            m.listen = .Some(move l)
+            if more { m.idle += 1 }
+            if more && m.idle < 3 { m.next(NONE, pad) } else { m.stop() }
+            return
+        }
+        if left != l.left { l.left = left; m.changed = true }
+    }
+    let got = ear.step(pads[at], now)
+    if ear.touched() && !l.told { l.told = true; m.changed = true }
+    let .Some(x) = got else { l.ear = .Some(move ear); m.listen = .Some(move l); return }
+    m.idle = 0
+    let i = m.edit(pads[at])
+    let queued = l.queue.is_some()
+    let r = m.all[i].assign(l.action, x, if queued { .Some(0u64) } else { l.at }, queued)
+    m.kept = true
+    let me = action(l.action)
+    let note = "${me.label} is ${x.name(pads[at].standard)}."
+    if r.from is .Some(f) { note.push(" It no longer does ${small(action(f).label)}.") }
+    if r.paired { note.push(" The other way does ${small(action(me.other).label)}.") }
+    m.note = move note
+    m.listen = .Some(move l)
+    if queued { m.next(if r.paired { me.other } else { NONE }, pad) } else { m.stop() }
+}
+fn small(s: str) -> str { let out = ""; for i in 0..s.len() { let c = s.byte(i); if c >= 65 && c <= 90 { let low = "abcdefghijklmnopqrstuvwxyz"; let k = (c - 65).to_u64(); out.push(low[k..k + 1]) } else { let e = i + 1; if s.is_char_boundary(i) { while e < s.len() && !s.is_char_boundary(e) { e += 1 }; out.push(s[i..e]) } } }; out }
+
+/// What a controller says to the menu. `up` to `next`: 0 to 1; `hints`: buttons and what they do here.
+struct Hint { icons: Vec<Push>, words: str }
+struct Nav { choose: f64, back: f64, prev: f64, next: f64, ways: [f64; 4], scroll: f64, hints: Vec<Hint> }
+fn Mapper.menu(m: Mapper, p: Pad, own: bool) -> Option<Nav> {
+    let map = if own || !p.standard { let q = m.map(p, own, false); if q.is_none() { if !p.standard { return .None }; Binds.ready("sticks") } else { q ?? Binds.empty() } } else { Binds.ready("sticks") }
+    let (c, b, l, r) = (menu_list(map, p, CHOOSE, VIEW), menu_list(map, p, BACK, LIFT), menu_list(map, p, TAB_PREV, NONE), menu_list(map, p, TAB_NEXT, NONE))
+    let ways: [f64; 4] = if p.standard { [std.f64.max(p.on(12), -p.calm(1)), std.f64.max(p.on(13), p.calm(1)), std.f64.max(p.on(14), -p.calm(0)), std.f64.max(p.on(15), p.calm(0))] } else { [p.either(map, FORWARD, CAM_UP), p.either(map, REVERSE, CAM_DOWN), p.either(map, LEFT, CAM_LEFT), p.either(map, RIGHT, CAM_RIGHT)] }
+    let n = Nav { choose: p.amount(c), back: p.amount(b), prev: p.amount(l), next: p.amount(r), ways, scroll: if p.standard { p.calm(3) } else { 0.0 }, hints: [] }
+    let tabs: Vec<Push> = []
+    if l.len() > 0 { tabs.push(l[0]) }
+    if r.len() > 0 { tabs.push(r[0]) }
+    if c.len() > 0 { n.hints.push(Hint { icons: [c[0]], words: "Choose" }) }
+    if b.len() > 0 { n.hints.push(Hint { icons: [b[0]], words: "Back" }) }
+    if tabs.len() > 0 { n.hints.push(Hint { icons: move tabs, words: "Tabs" }) }
+    if map.lists[MENU].len() > 0 { n.hints.push(Hint { icons: [map.lists[MENU][0]], words: "Drive" }) }
+    .Some(n)
+}
+
+/// Nothing set for the menu: then the buttons that do the usual things there while driving.
+fn menu_list(map: Binds, p: Pad, n: u64, or: u64) -> Vec<Push> {
+    if map.lists[n].len() > 0 { return map.lists[n].clone() }
+    if p.standard { let b = Binds.ready("sticks"); return b.lists[n].clone() }
+    if or != NONE { map.lists[or].clone() } else { [] }
+}
+/// An axis that is not a D-pad in disguise.
+fn Pad.calm(p: Pad, i: u64) -> f64 { if std.f64.abs(p.axis(i)) > 1.05 { 0.0 } else { p.axis(i) } }
+fn Pad.on(p: Pad, i: u64) -> f64 { if p.held(i) { 1.0 } else { 0.0 } }
+fn Pad.pull(p: Pad, i: u64) -> f64 { if i < p.buttons.len() { p.buttons[i].value } else { 0.0 } }
+fn Pad.either(p: Pad, map: Binds, a: u64, b: u64) -> f64 { std.f64.max(p.amount(map.lists[a]), p.amount(map.lists[b])) }

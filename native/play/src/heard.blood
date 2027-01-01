@@ -1,0 +1,38 @@
+/// What a map sounds like: where its water runs and stands, where something burns, and where trees, wind and frogs are.
+namespace play
+
+@derive(Copy)
+struct Heap { x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, w: f64 = 0.0, n: f64 = 0.0 }
+
+/// The water is added up in squares of 30 cm.
+fn heard(p: crawler.Park) -> sound.Land {
+    let l: view crawler.Land = p.land
+    let (wide, tall) = (l.w2 / 15 + 1, l.h2 / 15 + 1)
+    let run = Vec.filled<Heap>(wide * tall, Heap {})
+    let still = Vec.filled<Heap>(wide * tall, Heap {})
+    let m = l.w2 * l.h2
+    let b: u64 = 0
+    while b < l.h2 {
+        let a: u64 = 0
+        while a < l.w2 {
+            let i = b * l.w2 + a
+            if l.level[i] != -32768 && l.level[i] > l.ground[i] {
+                let v = std.f64.hypot(signed(l.flow[i]), signed(l.flow[m + i])) / 60.0
+                let k = b / 15 * wide + a / 15
+                let c = if v > 0.08 { run[k] } else { still[k] }
+                c = Heap { x: c.x + l.x + a.to_f64() * 0.02, y: c.y + l.level[i].to_f64() * l.unit, z: c.z + l.z + b.to_f64() * 0.02, w: c.w + v, n: c.n + 1.0 }
+                if v > 0.08 { run[k] = c } else { still[k] = c }
+            }
+            a += 3
+        }
+        b += 3
+    }
+    let (streams, pools, falls, fires) = (Vec.new<sound.Source>(), Vec.new<sound.Source>(), Vec.new<sound.Source>(), Vec.new<sound.Source>())
+    for c in run { if c.n > 0.0 && c.w / 6.0 > 0.03 { streams.push(sound.Source { x: c.x / c.n, y: c.y / c.n, z: c.z / c.n, w: std.f64.min(1.0, c.w / 6.0) }) } }
+    for c in still { if c.n / 25.0 > 0.03 { pools.push(sound.Source { x: c.x / c.n, y: c.y / c.n, z: c.z / c.n, w: c.n / 25.0 }) } }
+    for f in p.falls { falls.push(sound.Source { x: (f.a[0] + f.b[0]) / 2.0, y: f.bottom + 0.05, z: (f.a[1] + f.b[1]) / 2.0, w: std.f64.min(1.0, 0.35 + f.amount * (f.top - f.bottom)) }) }
+    for f in p.fires { fires.push(sound.Source { x: f[0], y: f[1], z: f[2], w: if f[3] < 0.2 { 1.0 } else { 0.3 } }) }
+    sound.Land { outdoor: p.world.outdoor, falls, streams, pools, fires, green: zoned(p.world.green), open: zoned(p.world.windy), bog: p.world.bog, sea: p.world.sea }
+}
+fn signed(b: u8) -> f64 { let v = b.to_f64(); if v > 127.0 { v - 256.0 } else { v } }
+fn zoned(list: [[f64; 5]]) -> Vec<sound.Zone> { [sound.Zone { a: z[0], b: z[1], c: z[2], d: z[3], w: z[4] } for z in list] }

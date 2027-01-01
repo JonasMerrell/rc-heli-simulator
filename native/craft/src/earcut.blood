@@ -1,0 +1,354 @@
+/// Cuts an outline with holes into triangles. After earcut by Mapbox (ISC licence), as it comes with three.js: the same
+/// steps in the same order, because the order of the triangles decides how a part is shaded.
+namespace craft
+
+const NONE: u32 = 0xFFFF_FFFF
+@derive(Copy)
+struct Ear { i: u32, x: f64, y: f64, prev: u32 = NONE, next: u32 = NONE, z: u32 = 0, prev_z: u32 = NONE, next_z: u32 = NONE, lone: bool = false }
+/// All corners, how fine the grid is that sorts them (0: not sorted), where it starts, and the triangles so far.
+struct Cutter { e: Vec<Ear>, fine: f64, x0: f64, y0: f64, out: Vec<u32> }
+
+fn signed_area(q: [[f64; 2]]) -> f64 {
+    let sum: f64 = 0.0
+    let j = q.len() - 1
+    for i in 0..q.len() { sum += (q[j][0] - q[i][0]) * (q[i][1] + q[j][1]); j = i }
+    sum
+}
+/// Goes round like the hands of a clock.
+fn clockwise(q: [[f64; 2]]) -> bool {
+    let a: f64 = 0.0
+    let p = q.len() - 1
+    for i in 0..q.len() { a += q[p][0] * q[i][1] - q[i][0] * q[p][1]; p = i }
+    a * 0.5 < 0.0
+}
+fn drop_same_end(mut q: Vec<[f64; 2]>) { let l = q.len(); if l > 2 && q[l - 1][0] == q[0][0] && q[l - 1][1] == q[0][1] { q.truncate(l - 1) } }
+
+/// Three numbers for each triangle: places in the outline, then in the holes one after the other.
+fn triangulate(mut outline: Vec<[f64; 2]>, mut holes: Vec<Vec<[f64; 2]>>) -> Vec<u32> {
+    drop_same_end(mut outline)
+    let count = outline.len()
+    for i in 0..holes.len() { drop_same_end(mut holes[i]); count += holes[i].len() }
+    let c = Cutter { e: Vec.with_capacity<Ear>(count * 2 + 16), fine: 0.0, x0: 0.0, y0: 0.0, out: Vec.with_capacity<u32>(count * 3) }
+    let outer = c.ring(outline, 0, true)
+    if outer == NONE || c.e[outer.to_u64()].next == c.e[outer.to_u64()].prev { return c.out }
+    if holes.len() > 0 {
+        let queue = Vec.new<u32>()
+        let from = outline.len()
+        for h in holes {
+            let list = c.ring(h, from.to_u32(), false)
+            if list == c.next(list) { c.e[list.to_u64()].lone = true }
+            queue.push(c.leftmost(list))
+            from += h.len()
+        }
+        // From left to right; a stable sort, as in JavaScript.
+        for i in 1..queue.len() {
+            let j = i
+            while j > 0 && c.before(queue[j], queue[j - 1]) { let t = queue[j]; queue[j] = queue[j - 1]; queue[j - 1] = t; j -= 1 }
+        }
+        for h in queue { outer = c.join_hole(h, outer) }
+    }
+    if count > 80 {
+        let (x0, y0, x1, y1) = (outline[0][0], outline[0][1], outline[0][0], outline[0][1])
+        for q in outline { x0 = min(x0, q[0]); y0 = min(y0, q[1]); x1 = max(x1, q[0]); y1 = max(y1, q[1]) }
+        let size = max(x1 - x0, y1 - y0)
+        c.x0 = x0
+        c.y0 = y0
+        c.fine = if size != 0.0 { 32767.0 / size } else { 0.0 }
+    }
+    c.cut(outer, 0)
+    c.out
+}
+fn Cutter.next(c: Cutter, p: u32) -> u32 { c.e[p.to_u64()].next }
+fn Cutter.prev(c: Cutter, p: u32) -> u32 { c.e[p.to_u64()].prev }
+fn Cutter.ring(mut c: Cutter, q: [[f64; 2]], first: u32, round: bool) -> u32 {
+    let last = NONE
+    let n = q.len()
+    let ahead = round == (signed_area(q) > 0.0)
+    for k in 0..n { let i = if ahead { k } else { n - 1 - k }; last = c.insert(first + i.to_u32(), q[i][0], q[i][1], last) }
+    if last != NONE && c.same(last, c.next(last)) { c.remove(last); last = c.next(last) }
+    last
+}
+fn Cutter.insert(mut c: Cutter, i: u32, x: f64, y: f64, last: u32) -> u32 {
+    let p = c.e.len().to_u32()
+    c.e.push(Ear { i, x, y, prev: p, next: p })
+    if last != NONE {
+        let after = c.next(last)
+        c.e[p.to_u64()].next = after
+        c.e[p.to_u64()].prev = last
+        c.e[after.to_u64()].prev = p
+        c.e[last.to_u64()].next = p
+    }
+    p
+}
+fn Cutter.remove(mut c: Cutter, p: u32) {
+    let o = c.e[p.to_u64()]
+    c.e[o.next.to_u64()].prev = o.prev
+    c.e[o.prev.to_u64()].next = o.next
+    if o.prev_z != NONE { c.e[o.prev_z.to_u64()].next_z = o.next_z }
+    if o.next_z != NONE { c.e[o.next_z.to_u64()].prev_z = o.prev_z }
+}
+fn Cutter.same(c: Cutter, a: u32, b: u32) -> bool { let (p, q) = (c.e[a.to_u64()], c.e[b.to_u64()]); p.x == q.x && p.y == q.y }
+fn Cutter.area(c: Cutter, a: u32, b: u32, d: u32) -> f64 { let (p, q, r) = (c.e[a.to_u64()], c.e[b.to_u64()], c.e[d.to_u64()]); (q.y - p.y) * (r.x - q.x) - (q.x - p.x) * (r.y - q.y) }
+/// Takes out corners that lie on a straight line or on each other.
+fn Cutter.tidy(mut c: Cutter, start: u32, stop: u32 = NONE) -> u32 {
+    if start == NONE { return start }
+    let end = if stop == NONE { start } else { stop }
+    let p = start
+    while true {
+        let again = false
+        let (a, b) = (c.prev(p), c.next(p))
+        if !c.e[p.to_u64()].lone && (c.same(p, b) || c.area(a, p, b) == 0.0) {
+            c.remove(p)
+            p = c.prev(p)
+            end = p
+            if p == c.next(p) { break }
+            again = true
+        } else { p = b }
+        if !again && p == end { break }
+    }
+    end
+}
+fn Cutter.cut(mut c: Cutter, from: u32, pass: u64) {
+    let ear = from
+    if ear == NONE { return }
+    if pass == 0 && c.fine != 0.0 { c.index(ear) }
+    let stop = ear
+    while c.prev(ear) != c.next(ear) {
+        let (prev, next) = (c.prev(ear), c.next(ear))
+        if if c.fine != 0.0 { c.is_ear_sorted(ear) } else { c.is_ear(ear) } {
+            c.triangle(prev, ear, next)
+            c.remove(ear)
+            ear = c.next(next)
+            stop = ear
+            continue
+        }
+        ear = next
+        if ear == stop {
+            if pass == 0 { let t = c.tidy(ear); c.cut(t, 1) } else if pass == 1 { let t = c.tidy(ear); ear = c.cure(t); c.cut(ear, 2) } else { c.split(ear) }
+            break
+        }
+    }
+}
+fn Cutter.triangle(mut c: Cutter, a: u32, b: u32, d: u32) { for p in [a, b, d] { c.out.push(c.e[p.to_u64()].i) } }
+fn in_triangle(a: Ear, b: Ear, c: Ear, p: Ear) -> bool { inside(a.x, a.y, b.x, b.y, c.x, c.y, p.x, p.y) }
+fn inside(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, px: f64, py: f64) -> bool {
+    (cx - px) * (ay - py) >= (ax - px) * (cy - py) && (ax - px) * (by - py) >= (bx - px) * (ay - py) && (bx - px) * (cy - py) >= (cx - px) * (by - py)
+}
+/// The corner `q` lies in the triangle a, b, c and is in the way.
+fn Cutter.blocks(c: Cutter, a: Ear, b: Ear, d: Ear, q: u32) -> bool {
+    let p = c.e[q.to_u64()]
+    p.x >= min(a.x, min(b.x, d.x)) && p.x <= max(a.x, max(b.x, d.x)) && p.y >= min(a.y, min(b.y, d.y)) && p.y <= max(a.y, max(b.y, d.y)) && !(a.x == p.x && a.y == p.y) && in_triangle(a, b, d, p) && c.area(p.prev, q, p.next) >= 0.0
+}
+fn Cutter.is_ear(c: Cutter, ear: u32) -> bool {
+    let (ai, ci) = (c.prev(ear), c.next(ear))
+    if c.area(ai, ear, ci) >= 0.0 { return false }
+    let (a, b, d) = (c.e[ai.to_u64()], c.e[ear.to_u64()], c.e[ci.to_u64()])
+    let p = d.next
+    while p != ai { if c.blocks(a, b, d, p) { return false }; p = c.next(p) }
+    true
+}
+fn Cutter.is_ear_sorted(c: Cutter, ear: u32) -> bool {
+    let (ai, ci) = (c.prev(ear), c.next(ear))
+    if c.area(ai, ear, ci) >= 0.0 { return false }
+    let (a, b, d) = (c.e[ai.to_u64()], c.e[ear.to_u64()], c.e[ci.to_u64()])
+    let low = c.order(min(a.x, min(b.x, d.x)), min(a.y, min(b.y, d.y)))
+    let high = c.order(max(a.x, max(b.x, d.x)), max(a.y, max(b.y, d.y)))
+    let p = b.prev_z
+    while p != NONE && c.e[p.to_u64()].z >= low { if p != ai && p != ci && c.blocks(a, b, d, p) { return false }; p = c.e[p.to_u64()].prev_z }
+    let n = b.next_z
+    while n != NONE && c.e[n.to_u64()].z <= high { if n != ai && n != ci && c.blocks(a, b, d, n) { return false }; n = c.e[n.to_u64()].next_z }
+    true
+}
+fn Cutter.cure(mut c: Cutter, from: u32) -> u32 {
+    let start = from
+    let p = from
+    while true {
+        let (a, n) = (c.prev(p), c.next(p))
+        let b = c.next(n)
+        if !c.same(a, b) && c.crosses(a, p, n, b) && c.looks_in(a, b) && c.looks_in(b, a) {
+            c.triangle(a, p, b)
+            c.remove(p)
+            c.remove(n)
+            p = b
+            start = b
+        }
+        p = c.next(p)
+        if p == start { break }
+    }
+    c.tidy(p)
+}
+fn Cutter.split(mut c: Cutter, start: u32) {
+    let a = start
+    while true {
+        let b = c.next(c.next(a))
+        while b != c.prev(a) {
+            if c.e[a.to_u64()].i != c.e[b.to_u64()].i && c.may_split(a, b) {
+                let d = c.part(a, b)
+                a = c.tidy(a, c.next(a))
+                d = c.tidy(d, c.next(d))
+                c.cut(a, 0)
+                c.cut(d, 0)
+                return
+            }
+            b = c.next(b)
+        }
+        a = c.next(a)
+        if a == start { break }
+    }
+}
+/// `a` comes before `b` in the order in which holes are joined.
+fn Cutter.before(c: Cutter, a: u32, b: u32) -> bool {
+    let (p, q) = (c.e[a.to_u64()], c.e[b.to_u64()])
+    if p.x != q.x { return p.x < q.x }
+    if p.y != q.y { return p.y < q.y }
+    let (n, m) = (c.e[p.next.to_u64()], c.e[q.next.to_u64()])
+    (n.y - p.y) / (n.x - p.x) < (m.y - q.y) / (m.x - q.x)
+}
+fn Cutter.join_hole(mut c: Cutter, hole: u32, outer: u32) -> u32 {
+    let bridge = c.bridge(hole, outer)
+    if bridge == NONE { return outer }
+    let back = c.part(bridge, hole)
+    c.tidy(back, c.next(back))
+    c.tidy(bridge, c.next(bridge))
+}
+/// The corner of the outline that a hole gets joined to.
+fn Cutter.bridge(c: Cutter, hole: u32, outer: u32) -> u32 {
+    let p = outer
+    let (hx, hy) = (c.e[hole.to_u64()].x, c.e[hole.to_u64()].y)
+    let qx = std.f64.NEG_INFINITY
+    let m = NONE
+    if c.same(hole, p) { return p }
+    while true {
+        let (a, n) = (c.e[p.to_u64()], c.next(p))
+        let b = c.e[n.to_u64()]
+        if c.same(hole, n) { return n }
+        if hy <= a.y && hy >= b.y && b.y != a.y {
+            let x = a.x + (hy - a.y) * (b.x - a.x) / (b.y - a.y)
+            if x <= hx && x > qx { qx = x; m = if a.x < b.x { p } else { n }; if x == hx { return m } }
+        }
+        p = n
+        if p == outer { break }
+    }
+    if m == NONE { return m }
+    let stop = m
+    let (mx, my) = (c.e[m.to_u64()].x, c.e[m.to_u64()].y)
+    let least = std.f64.INFINITY
+    p = m
+    while true {
+        let a = c.e[p.to_u64()]
+        if hx >= a.x && a.x >= mx && hx != a.x && inside(if hy < my { hx } else { qx }, hy, mx, my, if hy < my { qx } else { hx }, hy, a.x, a.y) {
+            let t = abs(hy - a.y) / (hx - a.x)
+            let now = c.e[m.to_u64()]
+            if c.looks_in(p, hole) && (t < least || (t == least && (a.x > now.x || (a.x == now.x && c.area(now.prev, m, a.prev) < 0.0 && c.area(a.next, m, now.next) < 0.0)))) { m = p; least = t }
+        }
+        p = a.next
+        if p == stop { break }
+    }
+    m
+}
+/// Sorts the corners along a winding line through the plane, so that near ones are near in the list.
+fn Cutter.index(mut c: Cutter, start: u32) {
+    let list = Vec.new<u32>()
+    let p = start
+    while true {
+        let a = c.e[p.to_u64()]
+        if a.z == 0 { c.e[p.to_u64()].z = c.order(a.x, a.y) }
+        list.push(p)
+        p = a.next
+        if p == start { break }
+    }
+    let sorted = c.sorted(list)
+    for i in 0..sorted.len() {
+        c.e[sorted[i].to_u64()].prev_z = if i > 0 { sorted[i - 1] } else { NONE }
+        c.e[sorted[i].to_u64()].next_z = if i + 1 < sorted.len() { sorted[i + 1] } else { NONE }
+    }
+}
+/// Merge sort that keeps equal ones in their order.
+fn Cutter.sorted(c: Cutter, list: [u32]) -> Vec<u32> {
+    let a = std.slice.to_vec(list)
+    let size: u64 = 1
+    while size < a.len() {
+        let b = Vec.with_capacity<u32>(a.len())
+        let at: u64 = 0
+        while at < a.len() {
+            let mid = std.num.min(at + size, a.len())
+            let end = std.num.min(at + size * 2, a.len())
+            let (i, j) = (at, mid)
+            while i < mid || j < end { if i < mid && (j >= end || c.e[a[i].to_u64()].z <= c.e[a[j].to_u64()].z) { b.push(a[i]); i += 1 } else { b.push(a[j]); j += 1 } }
+            at = end
+        }
+        a = b
+        size *= 2
+    }
+    a
+}
+fn spread(v: u32) -> u32 {
+    let x = v
+    x = (x | (x << 8)) & 0x00FF_00FF
+    x = (x | (x << 4)) & 0x0F0F_0F0F
+    x = (x | (x << 2)) & 0x3333_3333
+    (x | (x << 1)) & 0x5555_5555
+}
+fn Cutter.order(c: Cutter, x: f64, y: f64) -> u32 { spread(((x - c.x0) * c.fine).to_i32().cast_unsigned()) | (spread(((y - c.y0) * c.fine).to_i32().cast_unsigned()) << 1) }
+fn Cutter.leftmost(c: Cutter, start: u32) -> u32 {
+    let p = start
+    let best = start
+    while true {
+        let (a, b) = (c.e[p.to_u64()], c.e[best.to_u64()])
+        if a.x < b.x || (a.x == b.x && a.y < b.y) { best = p }
+        p = a.next
+        if p == start { break }
+    }
+    best
+}
+fn Cutter.may_split(c: Cutter, a: u32, b: u32) -> bool {
+    let (p, q) = (c.e[a.to_u64()], c.e[b.to_u64()])
+    c.e[p.next.to_u64()].i != q.i && c.e[p.prev.to_u64()].i != q.i && !c.crosses_any(a, b) && (c.looks_in(a, b) && c.looks_in(b, a) && c.middle_in(a, b) && (c.area(p.prev, a, q.prev) != 0.0 || c.area(a, q.prev, b) != 0.0) || c.same(a, b) && c.area(p.prev, a, p.next) > 0.0 && c.area(q.prev, b, q.next) > 0.0)
+}
+fn Cutter.on_line(c: Cutter, a: u32, b: u32, d: u32) -> bool { let (p, q, r) = (c.e[a.to_u64()], c.e[b.to_u64()], c.e[d.to_u64()]); q.x <= max(p.x, r.x) && q.x >= min(p.x, r.x) && q.y <= max(p.y, r.y) && q.y >= min(p.y, r.y) }
+fn Cutter.crosses(c: Cutter, p1: u32, q1: u32, p2: u32, q2: u32) -> bool {
+    let (o1, o2, o3, o4) = (sign(c.area(p1, q1, p2)), sign(c.area(p1, q1, q2)), sign(c.area(p2, q2, p1)), sign(c.area(p2, q2, q1)))
+    (o1 != o2 && o3 != o4) || (o1 == 0.0 && c.on_line(p1, p2, q1)) || (o2 == 0.0 && c.on_line(p1, q2, q1)) || (o3 == 0.0 && c.on_line(p2, p1, q2)) || (o4 == 0.0 && c.on_line(p2, q1, q2))
+}
+fn Cutter.crosses_any(c: Cutter, a: u32, b: u32) -> bool {
+    let (ia, ib) = (c.e[a.to_u64()].i, c.e[b.to_u64()].i)
+    let p = a
+    while true {
+        let n = c.next(p)
+        let (i, j) = (c.e[p.to_u64()].i, c.e[n.to_u64()].i)
+        if i != ia && j != ia && i != ib && j != ib && c.crosses(p, n, a, b) { return true }
+        p = n
+        if p == a { break }
+    }
+    false
+}
+fn Cutter.looks_in(c: Cutter, a: u32, b: u32) -> bool {
+    let (p, n) = (c.prev(a), c.next(a))
+    if c.area(p, a, n) < 0.0 { c.area(a, b, n) >= 0.0 && c.area(a, p, b) >= 0.0 } else { c.area(a, b, p) < 0.0 || c.area(a, n, b) < 0.0 }
+}
+fn Cutter.middle_in(c: Cutter, a: u32, b: u32) -> bool {
+    let p = a
+    let inner = false
+    let (x, y) = ((c.e[a.to_u64()].x + c.e[b.to_u64()].x) / 2.0, (c.e[a.to_u64()].y + c.e[b.to_u64()].y) / 2.0)
+    while true {
+        let q = c.e[p.to_u64()]
+        let n = c.e[q.next.to_u64()]
+        if (q.y > y) != (n.y > y) && n.y != q.y && x < (n.x - q.x) * (y - q.y) / (n.y - q.y) + q.x { inner = !inner }
+        p = q.next
+        if p == a { break }
+    }
+    inner
+}
+/// Joins two corners with a line there and back; gives the start of the other half.
+fn Cutter.part(mut c: Cutter, a: u32, b: u32) -> u32 {
+    let (p, q) = (c.e[a.to_u64()], c.e[b.to_u64()])
+    let a2 = c.e.len().to_u32()
+    let b2 = a2 + 1
+    c.e.push(Ear { i: p.i, x: p.x, y: p.y, prev: b2, next: p.next })
+    c.e.push(Ear { i: q.i, x: q.x, y: q.y, prev: q.prev, next: a2 })
+    c.e[a.to_u64()].next = b
+    c.e[b.to_u64()].prev = a
+    c.e[p.next.to_u64()].prev = a2
+    c.e[q.prev.to_u64()].next = b2
+    b2
+}

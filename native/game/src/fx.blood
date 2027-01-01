@@ -1,0 +1,303 @@
+/// The camera and the air in front of it. The scene is drawn in high dynamic range and then goes through what a modern game
+/// does before it reaches the screen: ambient occlusion, contact shadows, light in dusty air, reflections from the last frame,
+/// bloom, eyes that get used to the dark, a film curve, sharpening and grain.
+namespace crawler
+
+const PASS: str = r#"
+layout(location = 0) out vec4 o; in vec2 uv0; uniform vec4 paint, look, extra;
+#define texture2D texture
+#define gl_FragColor o
+"#
+const AT: str = r#"
+uniform highp sampler2D depth; uniform mat4 unproject;
+vec3 at(vec2 uv){ float d = texture2D(depth, uv).r; vec4 q = unproject * vec4(vec3(uv, d) * 2. - 1., 1.); return q.xyz / q.w; }
+float ign(vec2 p){ return fract(52.9829189 * fract(dot(p, vec2(.06711056, .00583715)))); }
+"#
+const SHADE: str = r#"
+uniform mat4 toShadow; uniform highp sampler2DShadow shadowMap;
+#define px look.xy
+#define haze look.z
+#define reach look.w
+#define toSun sunDirection.xyz
+#define project projectionMatrix
+void main(){
+  float d = texture2D(depth, uv0).r; vec3 p = at(uv0); float z = -p.z, n1 = ign(gl_FragCoord.xy); float ao = 1., contact = 1.;
+  if (d < 1. && extra.x > 0.) {
+    vec3 l = p - at(uv0 - vec2(px.x, 0.)), r = at(uv0 + vec2(px.x, 0.)) - p, b = p - at(uv0 - vec2(0., px.y)), t = at(uv0 + vec2(0., px.y)) - p;
+    vec3 n = normalize(cross(abs(l.z) < abs(r.z) ? l : r, abs(b.z) < abs(t.z) ? b : t)), v = normalize(-p); if (dot(n, v) < 0.) n = -n;
+    // Horizon-based occlusion: how much of the sky each pair of directions still sees.
+    float R = reach * z, sum = 0.; vec2 step1 = R * vec2(project[0][0], project[1][1]) * .5 / z / 5.;
+    for (int i = 0; i < 3; i++) {
+      float a = (float(i) + n1) * 1.0471976; vec2 o = vec2(cos(a), sin(a)); vec3 dir = vec3(o, 0.), ortho = dir - dot(dir, v) * v, axis = normalize(cross(ortho, v)), pn = n - axis * dot(n, axis); float len = max(length(pn), 1e-4);
+      float g = sign(dot(ortho, pn)) * acos(clamp(dot(pn, v) / len, -1., 1.)); vec2 h = vec2(-1.);
+      for (int k = 0; k < 5; k++) { float s = (float(k) + fract(n1 * 7.3 + float(i) * .37)); s = s * (.35 + .13 * s) + .4; vec2 off = o * step1 * s * 1.4;
+        vec3 e = at(uv0 + off) - p, f = at(uv0 - off) - p; float le = length(e), lf = length(f);
+        h.x = max(h.x, mix(dot(e, v) / le, -1., smoothstep(R * .5, R * 1.3, le))); h.y = max(h.y, mix(dot(f, v) / lf, -1., smoothstep(R * .5, R * 1.3, lf))); }
+      float h1 = g + max(-acos(h.y) - g, -1.5708), h2 = g + min(acos(h.x) - g, 1.5708), sg = sin(g), cg = cos(g);
+      sum += len * .25 * (cg + 2. * h1 * sg - cos(2. * h1 - g) + cg + 2. * h2 * sg - cos(2. * h2 - g));
+    }
+    ao = clamp(sum / 3., 0., 1.);
+    // Short march towards the light, for the shadows under small things that a shadow map misses.
+    if (dot(n, toSun) > .02) { float L = .022 * z, hit = 0.; vec3 q = p + n * .0012 * z;
+      for (int i = 0; i < 9; i++) { vec3 s = q + toSun * L * (float(i) + n1) / 9.; vec4 c = project * vec4(s, 1.); vec2 w = c.xy / c.w * .5 + .5; if (w.x < 0. || w.y < 0. || w.x > 1. || w.y > 1.) break; float gap = -s.z + at(w).z; if (gap > .0006 * z && gap < .02 * z) { hit = 1. - float(i) / 12.; break; } }
+      contact = 1. - hit; }
+  }
+  // Dust in the air, where the light gets through.
+  float shaft = 0.; if (haze > 0.) { float far = min(length(p), 9.); vec3 dir = normalize(p); for (int i = 0; i < 14; i++) { float s = far * (float(i) + n1) / 14.; vec4 c = toShadow * vec4(dir * s, 1.); shaft += texture(shadowMap, c.xyz / c.w - vec3(0., 0., .0004)); } shaft *= far / 14. / 9.; }
+  gl_FragColor = vec4(ao, contact, shaft, 1.);
+}"#
+const BLUR: str = r#"uniform sampler2D src;
+void main(){ float z = at(uv0).z, w = 1.; vec4 c = texture2D(src, uv0); for (int i = -3; i <= 3; i++) { if (i == 0) continue; vec2 q = uv0 + look.xy * float(i); float k = exp(-abs(at(q).z - z) / (.012 * -z) - float(i * i) * .12); c += texture2D(src, q) * k; w += k; } gl_FragColor = c / w; }"#
+const JOIN: str = r#"uniform sampler2D src, shades; // look: colour of the dust and how much; extra.x: share of the direct light
+void main(){ vec4 c = texture2D(src, uv0); vec3 s = texture2D(shades, uv0).rgb; float l = dot(c.rgb, vec3(.3, .6, .1)), keep = smoothstep(2., 5., l);
+  // Light that bounces around in a corner takes on the colour of the corner.
+  vec3 alb = clamp(c.rgb / (l + .15) * .5, 0., .9), ao = max(vec3(s.r), ((s.r * (2.04 * alb - .33) + (.59 * -4.8 * alb + .64)) * s.r + 2.76 * alb + .69) * s.r * step(0., s.r));
+  ao = mix(vec3(s.r), clamp(ao, 0., 1.), .6); c.rgb *= mix(ao * mix(1. - extra.x, 1., s.g), vec3(1.), keep); c.rgb += look.rgb * look.w * s.b;
+  gl_FragColor = vec4(min(c.rgb, vec3(60.)), -at(uv0).z); }"#
+const DOWN: str = r#"uniform sampler2D src; // look: size of a dot, and from where on things glow
+vec3 t(float x, float y){ vec3 c = texture2D(src, uv0 + look.xy * vec2(x, y)).rgb; if (look.z > 0.) { c = min(c, vec3(30.)); float l = max(c.r, max(c.g, c.b)); c *= max(l - look.z, 0.) / max(l, 1e-4); c /= 1. + l * .1; } return c; }
+void main(){ gl_FragColor = vec4(t(0., 0.) * .125 + (t(-2., -2.) + t(2., -2.) + t(-2., 2.) + t(2., 2.)) * .03125 + (t(0., -2.) + t(0., 2.) + t(-2., 0.) + t(2., 0.)) * .0625 + (t(-1., -1.) + t(1., -1.) + t(-1., 1.) + t(1., 1.)) * .125, 1.); }"#
+const RISE: str = r#"uniform sampler2D src;
+vec3 t(float x, float y){ return texture2D(src, uv0 + look.xy * vec2(x, y)).rgb; } void main(){ gl_FragColor = vec4((t(0., 0.) * 4. + (t(-1., 0.) + t(1., 0.) + t(0., -1.) + t(0., 1.)) * 2. + t(-1., -1.) + t(1., -1.) + t(-1., 1.) + t(1., 1.)) / 16., 1.); }"#
+const FILM: str = r#"uniform sampler2D src, glow, seen;
+#define px look.xy
+#define exposure look.z
+#define adapt look.w
+#define shine extra.x
+#define frame extra.y
+#define sharp extra.z
+#define grain extra.w
+float h(vec2 p){ vec3 q = fract(vec3(p.xyx) * .1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+// Film: ACES as fitted by Stephen Hill.
+vec3 curve(vec3 c){ c = mat3(.59719, .076, .0284, .35458, .90834, .13383, .04823, .01566, .83777) * c; c = (c * (c + .0245786) - .000090537) / (c * (.983729 * c + .432951) + .238081); return clamp(mat3(1.60475, -.10208, -.00327, -.53108, 1.10813, -.07276, -.07367, -.00605, 1.07602) * c, 0., 1.); }
+vec3 see(vec2 uv){ return texture2D(src, uv).rgb; }
+void main(){ vec2 r = uv0 - .5; float edge = dot(r, r); vec3 c = see(uv0);
+  if (paint.x > 0.) { c.r = see(uv0 - r * edge * .002).r; c.b = see(uv0 + r * edge * .002).b; }
+  if (sharp > 0.) { vec3 n = see(uv0 + vec2(0., px.y)), o = see(uv0 - vec2(0., px.y)), e = see(uv0 + vec2(px.x, 0.)), w = see(uv0 - vec2(px.x, 0.)); vec3 lo = min(c, min(min(n, o), min(e, w))), hi = max(c, max(max(n, o), max(e, w))); c = clamp(c + (c * 4. - n - o - e - w) * sharp, lo, hi); }
+  c += texture2D(glow, uv0).rgb * shine; if (adapt > 0.) c *= clamp(pow(.16 / max(texture2D(seen, vec2(.5)).r, .002), .42), .8, 2.1); c = curve(c * exposure * (1. - edge * .55 * paint.x));
+  c = mix(c * 12.92, 1.055 * pow(max(c, vec3(0.)), vec3(1. / 2.4)) - .055, step(.0031308, c));
+  float l = dot(c, vec3(.3, .59, .11)); c = mix(vec3(l), c, 1.06); c += (1. - l) * (1. - l) * vec3(-.004, .001, .008) + l * vec3(.012, .004, -.014) * l;
+  c += (h(gl_FragCoord.xy + frame * 17.3) - .5) * (grain * (1.2 - dot(c, vec3(.33))) + 1. / 255.); gl_FragColor = vec4(c, 1.); }"#
+// The eye gets used to the dark in a cave, and to the light again outside.
+const EYES: str = r#"uniform sampler2D src, was; void main(){ float l = 0.; for (int i = 0; i < 9; i++) l += log(dot(min(textureLod(src, vec2(.3 + .2 * float(i % 3), .3 + .2 * float(i / 3)), 7.).rgb, vec3(4.)), vec3(.3, .6, .1)) + .004); gl_FragColor = vec4(mix(texture2D(was, vec2(.5)).r, exp(l / 9.), look.x), 0., 0., 1.); }"#
+// The same from a picture without smaller copies of itself: more looks at it.
+const GLANCE: str = r#"uniform sampler2D src, was; void main(){ float l = 0.; for (int i = 0; i < 100; i++) l += log(dot(min(textureLod(src, vec2(.23 + .06 * float(i % 10), .23 + .06 * float(i / 10)), 0.).rgb, vec3(4.)), vec3(.3, .6, .1)) + .004); gl_FragColor = vec4(mix(texture2D(was, vec2(.5)).r, exp(l / 100.), look.x), 0., 0., 1.); }"#
+/// With every effect off the picture goes straight to the screen, in the same colours.
+const PLAIN: str = r#"uniform sampler2D src, seen;
+vec3 curve(vec3 c){ c = mat3(.59719, .076, .0284, .35458, .90834, .13383, .04823, .01566, .83777) * c; c = (c * (c + .0245786) - .000090537) / (c * (.983729 * c + .432951) + .238081); return clamp(mat3(1.60475, -.10208, -.00327, -.53108, 1.10813, -.07276, -.07367, -.00605, 1.07602) * c, 0., 1.); }
+void main(){ vec3 c = curve(texture2D(src, uv0).rgb * look.z * clamp(pow(.16 / max(texture2D(seen, vec2(.5)).r, .002), .42), .8, 2.1));
+  c = mix(c * 12.92, 1.055 * pow(max(c, vec3(0.)), vec3(1. / 2.4)) - .055, step(.0031308, c));
+  float l = dot(c, vec3(.3, .59, .11)); c = mix(vec3(l), c, 1.06); c += (1. - l) * (1. - l) * vec3(-.004, .001, .008) + l * vec3(.012, .004, -.014) * l; gl_FragColor = vec4(c, 1.); }"#
+const COPY_IT: str = "uniform sampler2D src; void main(){ gl_FragColor = texture2D(src, uv0); }"
+
+/// A picture to draw into.
+@derive(Copy)
+struct Sheet { target: u32, texture: u32, w: i32, h: i32 }
+fn Sheet.new(w: i32, h: i32, inside: u32, levels: i32) -> Sheet needs { Gl } {
+    let (w, h) = (std.num.max(w, 1), std.num.max(h, 1))
+    let (t, f) = (new_texture(), new_target())
+    bind(15, FLAT, t)
+    Gl.storage(FLAT, levels, inside, w, h)
+    options(FLAT, if levels > 1 { MIPS } else { LINEAR }, LINEAR, CLAMP)
+    Gl.bind_target(TARGET, f)
+    Gl.target_texture(TARGET, COLOR0, FLAT, t, 0)
+    Sheet { target: f, texture: t, w, h }
+}
+fn Sheet.drop(s: Sheet) needs { Gl } { Gl.drop_targets(1, [s.target]); Gl.drop_textures(1, [s.texture]) }
+fn Sheet.open(s: Sheet) needs { Gl } { Gl.bind_target(TARGET, s.target); Gl.viewport(0, 0, s.w, s.h) }
+
+/// Everything that depends on how big the picture is.
+struct Sheets { w: i32, h: i32, many: u32, color: u32, deep: u32, scene: Sheet, depth: u32, full: Sheet, shade_a: Sheet, shade_b: Sheet, last: Sheet, glow: [Sheet; 6] }
+struct Pass { p: Program, unproject: i32, to_shadow: i32 }
+fn Pass.make(frag: str, deep: bool) -> Pass needs { Gl } fails { Broken } {
+    let p = Program.make("$HEAD$FULL_VERT", if deep { "$HEAD$PASS$AT$frag" } else { "$HEAD$PASS$frag" })?
+    let (a, b) = (p.at("unproject"), p.at("toShadow"))
+    Pass { p, unproject: a, to_shadow: b }
+}
+pub struct Fx { shade: Pass, blur: Pass, join: Pass, down: Pass, rise: Pass, film: Pass, eyes: Pass, glance: Pass, copy: Pass, plain: Pass, empty: u32, sheets: Option<Sheets>, seen: Sheet, was: Sheet, fresh: bool, last_view: Mat, last_lens: Mat, mirror: bool, count: u64
+    /// What the player wants of it.
+    look: Finery }
+
+pub fn Fx.build() -> Fx needs { Gl } fails { Broken } {
+    Fx {
+        shade: Pass.make(SHADE, true)?, blur: Pass.make(BLUR, true)?, join: Pass.make(JOIN, true)?, down: Pass.make(DOWN, false)?, rise: Pass.make(RISE, false)?, film: Pass.make(FILM, false)?, eyes: Pass.make(EYES, false)?, glance: Pass.make(GLANCE, false)?, copy: Pass.make(COPY_IT, false)?, plain: Pass.make(PLAIN, false)?,
+        empty: new_array(), sheets: .None, seen: Sheet.new(1, 1, RGBA16F, 1), was: Sheet.new(1, 1, RGBA16F, 1), fresh: true, last_view: Mat.unit(), last_lens: Mat.unit(), mirror: false, count: 0, look: Finery {},
+    }
+}
+fn Fx.take(mut f: Fx, look: Finery) needs { Gl } {
+    if look.smooth != f.look.smooth { if f.sheets is .Some(s) { s.drop() }; f.sheets = .None; f.mirror = false }
+    f.look = look
+}
+fn Sheets.new(w: i32, h: i32, samples: i32) -> Sheets needs { Gl } {
+    let (many, stores) = (new_target(), { let s: [u32; 2] = [0, 0]; Gl.gen_stores(2, mut s); s })
+    Gl.bind_store(STORE, stores[0])
+    Gl.store_samples(STORE, samples, RGBA16F, w, h)
+    Gl.bind_store(STORE, stores[1])
+    Gl.store_samples(STORE, samples, DEPTH24, w, h)
+    Gl.bind_target(TARGET, many)
+    Gl.target_store(TARGET, COLOR0, STORE, stores[0])
+    Gl.target_store(TARGET, DEPTH_AT, STORE, stores[1])
+    let scene = Sheet.new(w, h, RGBA16F, 1)
+    let depth = new_texture()
+    bind(15, FLAT, depth)
+    Gl.storage(FLAT, 1, DEPTH24, w, h)
+    options(FLAT, NEAREST, NEAREST, CLAMP)
+    Gl.target_texture(TARGET, DEPTH_AT, FLAT, depth, 0)
+    let (a, b) = (w / 2, h / 2)
+    let small = { let s = [scene; 6]; for i in 0..6i32 { s[i.to_u64()] = Sheet.new(w >> (i + 1), h >> (i + 1), RGBA16F, 1) }; s }
+    Sheets { w, h, many, color: stores[0], deep: stores[1], scene, depth, full: Sheet.new(w, h, RGBA16F, 1), shade_a: Sheet.new(a, b, RGBA8, 1), shade_b: Sheet.new(a, b, RGBA8, 1), last: Sheet.new(a, b, RGBA16F, levels(std.num.max(a, 1).to_u64(), std.num.max(b, 1).to_u64())), glow: small }
+}
+fn Sheets.drop(s: Sheets) needs { Gl } {
+    Gl.drop_targets(1, [s.many])
+    Gl.drop_stores(2, [s.color, s.deep])
+    Gl.drop_textures(1, [s.depth])
+    for x in [s.scene, s.full, s.shade_a, s.shade_b, s.last] { x.drop() }
+    for x in s.glow { x.drop() }
+}
+/// Makes room for a picture of this size and opens it to draw in.
+pub fn Fx.open(mut f: Fx, w: i32, h: i32) needs { Gl } {
+    let same = if f.sheets is .Some(s) { s.w == w && s.h == h } else { false }
+    if !same {
+        if f.sheets is .Some(s) { s.drop() }
+        f.sheets = .Some(Sheets.new(w, h, f.look.smooth))
+        f.mirror = false
+    }
+    if f.sheets is .Some(s) { Gl.bind_target(TARGET, s.many); Gl.viewport(0, 0, w, h) }
+    f.count += 1
+}
+/// A copy of the picture so far, colour and depth, for water to look through. Drawing goes on in the picture itself.
+fn Fx.peek(f: Fx) -> (u32, u32) needs { Gl } {
+    let .Some(s) = f.sheets else { return (0, 0) }
+    Gl.bind_target(READ, s.many)
+    Gl.bind_target(DRAW, s.scene.target)
+    Gl.copy(0, 0, s.w, s.h, 0, 0, s.w, s.h, COLOR_BIT | DEPTH_BIT, 0x2600)
+    Gl.bind_target(TARGET, s.many)
+    (s.scene.texture, s.depth)
+}
+/// What the scene's own shaders may use: last frame's picture and depth, for reflections.
+fn Fx.mirror_picture(f: Fx) needs { Gl } { if f.sheets is .Some(s) { bind(10, FLAT, s.last.texture) } }
+
+fn Pass.on(p: Pass, back: [f32; 16], look: [f32; 4], extra: [f32; 4]) needs { Gl } {
+    Gl.use_program(p.p.id)
+    if p.unproject >= 0 { Gl.set_matrix(p.unproject, 1, 0, back) }
+    if p.p.look >= 0 { Gl.set_vec4(p.p.look, look[0], look[1], look[2], look[3]) }
+    if p.p.extra >= 0 { Gl.set_vec4(p.p.extra, extra[0], extra[1], extra[2], extra[3]) }
+}
+fn one(n: i32) -> f32 { 1.0f32 / n.to_f32() }
+
+/// What the air and the light are like: dust, how far corners darken, how bright the film is.
+@derive(Copy)
+pub struct Air { haze: f64, reach: f64 = 0.075, exposure: f64 = 1.75, sun: heli.Vec3, sun_matrix: Mat }
+
+/// Brings the scene to the screen, or to the target `to`.
+pub fn Fx.finish(mut f: Fx, eye: Eye, air: Air, dt: f64, to: u32, tw: i32, th: i32) needs { Gl } {
+    let .Some(s) = f.sheets else { return }
+    let (w, h) = (s.w, s.h)
+    Gl.bind_target(READ, s.many)
+    Gl.bind_target(DRAW, s.scene.target)
+    Gl.copy(0, 0, w, h, 0, 0, w, h, COLOR_BIT | DEPTH_BIT, 0x2600)
+    Gl.throw_away(READ, 2, [COLOR0, DEPTH_AT])
+    Gl.disable(DEPTH_TEST)
+    Gl.disable(CULLING)
+    Gl.disable(BLENDING)
+    Gl.depth_mask(0)
+    Gl.bind_array(f.empty)
+    let none: [f32; 4] = [0.0; 4]
+    let (view, lens) = (eye.view(), eye.lens())
+    let back = lens.inverse().gpu()
+    let l = f.look
+    if !l.corners && !l.glow && !l.mirror && !l.haze && !l.film {
+        f.mirror = false
+        f.glance.on(back, [(if f.fresh { 1.0 } else { 1.0 - std.f64.exp(-dt * 1.6) }).to_f32(), 0.0, 0.0, 0.0], none)
+        bind(0, FLAT, s.scene.texture)
+        bind(1, FLAT, f.seen.texture)
+        f.was.open()
+        Gl.draw(TRIANGLES, 0, 3)
+        let swap = f.seen
+        f.seen = f.was
+        f.was = swap
+        f.fresh = false
+        f.plain.on(back, [0.0, 0.0, air.exposure.to_f32(), 0.0], none)
+        bind(4, FLAT, f.seen.texture)
+        Gl.bind_target(TARGET, to)
+        Gl.viewport(0, 0, tw, th)
+        Gl.draw(TRIANGLES, 0, 3)
+        Gl.depth_mask(1)
+        return
+    }
+    let haze = (if l.haze { air.haze } else { 0.0 }).to_f32()
+    bind(15, FLAT, s.depth)
+    if l.corners || l.haze {
+    f.shade.on(back, [2.0f32 * one(w), 2.0f32 * one(h), haze, air.reach.to_f32()], [if l.corners { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0])
+    Gl.set_matrix(f.shade.to_shadow, 1, 0, air.sun_matrix.mul(view.inverse()).gpu())
+    s.shade_a.open()
+    Gl.draw(TRIANGLES, 0, 3)
+    f.blur.on(back, [2.0f32 * one(w), 0.0, 0.0, 0.0], none)
+    bind(0, FLAT, s.shade_a.texture)
+    s.shade_b.open()
+    Gl.draw(TRIANGLES, 0, 3)
+    Gl.set_vec4(f.blur.p.look, 0.0, 2.0f32 * one(h), 0.0, 0.0)
+    bind(0, FLAT, s.shade_b.texture)
+    s.shade_a.open()
+    Gl.draw(TRIANGLES, 0, 3)
+    } else {
+        // Light everywhere, and no dust.
+        s.shade_a.open()
+        Gl.clear_color(1.0, 1.0, 0.0, 1.0)
+        Gl.clear(COLOR_BIT)
+    }
+    f.join.on(back, [(air.sun.x * 0.1).to_f32(), (air.sun.y * 0.1).to_f32(), (air.sun.z * 0.1).to_f32(), haze], [0.6, 0.0, 0.0, 0.0])
+    bind(0, FLAT, s.scene.texture)
+    bind(1, FLAT, s.shade_a.texture)
+    s.full.open()
+    Gl.draw(TRIANGLES, 0, 3)
+    // The picture for the next frame's reflections, and how bright it is.
+    f.mirror = l.mirror
+    f.copy.on(back, none, none)
+    bind(0, FLAT, s.full.texture)
+    s.last.open()
+    Gl.draw(TRIANGLES, 0, 3)
+    bind(0, FLAT, s.last.texture)
+    Gl.mipmap(FLAT)
+    f.last_view = view
+    f.last_lens = lens
+    f.eyes.on(back, [(if f.fresh { 1.0 } else { 1.0 - std.f64.exp(-dt * 1.6) }).to_f32(), 0.0, 0.0, 0.0], none)
+    bind(1, FLAT, f.seen.texture)
+    f.was.open()
+    Gl.draw(TRIANGLES, 0, 3)
+    let swap = f.seen
+    f.seen = f.was
+    f.was = swap
+    f.fresh = false
+    // Bright things glow.
+    if l.glow {
+    let from = s.full
+    for i in 0..6u64 {
+        f.down.on(back, [one(from.w), one(from.h), if i == 0 { 0.7 } else { 0.0 }, 0.0], none)
+        bind(0, FLAT, from.texture)
+        s.glow[i].open()
+        Gl.draw(TRIANGLES, 0, 3)
+        from = s.glow[i]
+    }
+    Gl.enable(BLENDING)
+    Gl.blend(1, 1)
+    for k in 0..5u64 {
+        let g = s.glow[5 - k]
+        f.rise.on(back, [one(g.w), one(g.h), 0.0, 0.0], none)
+        bind(0, FLAT, g.texture)
+        s.glow[4 - k].open()
+        Gl.draw(TRIANGLES, 0, 3)
+    }
+    Gl.disable(BLENDING)
+    }
+    let film: f32 = if l.film { 1.0 } else { 0.0 }
+    f.film.on(back, [one(w), one(h), air.exposure.to_f32(), 1.0], [if l.glow { 0.07 } else { 0.0 }, (f.count % 64).to_f32(), (0.1 + (1.0 - std.num.min(w.to_f64() / tw.to_f64(), 1.0)) * 0.5).to_f32(), 0.02f32 * film])
+    Gl.set_vec4(f.film.p.paint, film, 0.0, 0.0, 0.0)
+    bind(0, FLAT, s.full.texture)
+    bind(2, FLAT, s.glow[0].texture)
+    bind(4, FLAT, f.seen.texture)
+    Gl.bind_target(TARGET, to)
+    Gl.viewport(0, 0, tw, th)
+    Gl.draw(TRIANGLES, 0, 3)
+    Gl.depth_mask(1)
+}

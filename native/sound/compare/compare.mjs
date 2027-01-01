@@ -1,0 +1,22 @@
+// Holds the Blood version against the browser version: loudness in thirds of an octave, every half second, for each ear.
+//   node compare.mjs <folder> [scene ...]     reads <folder>/browser and <folder>/blood, writes a WAV file next to each
+import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
+const [dir, ...only] = process.argv.slice(2), RATE = 44100, N = 8192, load = (f) => { const b = readFileSync(f); return new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.length)); }, dB = (e) => 10 * Math.log10(e + 1e-14);
+function wav(file, x) { const b = Buffer.alloc(44 + x.length * 2); b.write('RIFF', 0); b.writeUInt32LE(36 + x.length * 2, 4); b.write('WAVEfmt ', 8); b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(2, 22); b.writeUInt32LE(RATE, 24); b.writeUInt32LE(RATE * 4, 28); b.writeUInt16LE(4, 32); b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(x.length * 2, 40); x.forEach((v, i) => b.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(v * 32767))), 44 + i * 2)); writeFileSync(file, b); }
+const C = Array.from({ length: N / 2 }, (_, i) => [Math.cos(2 * Math.PI * i / N), -Math.sin(2 * Math.PI * i / N)]), W = Float64Array.from({ length: N }, (_, i) => 0.5 - 0.5 * Math.cos(2 * Math.PI * i / N));
+function fft(re, im) { for (let i = 1, j = 0; i < N; i++) { let b = N >> 1; for (; j & b; b >>= 1) j ^= b; j ^= b; if (i < j) { [re[i], re[j]] = [re[j], re[i]]; } } for (let h = 1; h < N; h *= 2) for (let s = 0; s < N; s += 2 * h) for (let k = 0; k < h; k++) { const [c, d] = C[k * N / 2 / h], p = s + k, q = p + h, a = re[q] * c - im[q] * d, b = re[q] * d + im[q] * c; re[q] = re[p] - a; im[q] = im[p] - b; re[p] += a; im[p] += b; } }
+const BANDS = Array.from({ length: 29 }, (_, i) => 1000 * 2 ** ((i - 15) / 3)); // 31 Hz to 20 kHz
+/** Energy in each band, for the piece that starts at `from`. */
+function bands(x, ear, from, len) { const o = new Float64Array(BANDS.length); let n = 0; for (let s = from; s + N <= from + len; s += N / 2, n++) { const re = new Float64Array(N), im = new Float64Array(N); for (let i = 0; i < N; i++) re[i] = x[2 * (s + i) + ear] * W[i]; fft(re, im); BANDS.forEach((f, b) => { for (let k = Math.max(1, Math.ceil(f * 2 ** (-1 / 6) * N / RATE)); k < Math.min(N / 2, f * 2 ** (1 / 6) * N / RATE); k++) o[b] += (re[k] ** 2 + im[k] ** 2) * 2 / (N * N * 0.375); }); } return o.map((v) => v / n); }
+const energy = (x, y) => { let e = 0; for (let i = 0; i < x.length; i++) e += (x[i] - (y ? y[i] : 0)) ** 2; return dB(e / x.length); };
+let worst = 0; console.log('scene'.padEnd(16), 'loudness', '  other by', ' rest', '  worst third of an octave in half a second / over all');
+for (const f of readdirSync(`${dir}/browser`).filter((f) => f.endsWith('.f32')).sort()) {
+  const name = f.slice(0, -4); if (only.length && !only.includes(name)) continue; const x = load(`${dir}/browser/${f}`), y = load(`${dir}/blood/${f}`); wav(`${dir}/browser/${name}.wav`, x); wav(`${dir}/blood/${name}.wav`, y); if (x.length !== y.length) console.log(name, 'has another length', x.length, y.length);
+  const len = RATE >> 1; let most = [0], sumX = [0, 1].map(() => new Float64Array(BANDS.length)), sumY = [0, 1].map(() => new Float64Array(BANDS.length));
+  // A band counts where it can be heard: not far below the loudest one, and not near silence.
+  const audible = (a, b, i) => dB(a[i]) > Math.max(-80, dB(Math.max(...a)) - 45) || dB(b[i]) > Math.max(-80, dB(Math.max(...b)) - 45);
+  for (let s = 0; s + len <= x.length / 2; s += len) for (const e of [0, 1]) { const a = bands(x, e, s, len), b = bands(y, e, s, len); a.forEach((v, i) => { sumX[e][i] += v; sumY[e][i] += b[i]; if (!audible(a, b, i)) return; const d = dB(b[i]) - dB(v); if (Math.abs(d) > Math.abs(most[0])) most = [d, `${Math.round(BANDS[i])} Hz, ${(s / RATE).toFixed(1)} s, ${'LR'[e]}, ${dB(v).toFixed(0)} dB`]; }); }
+  let all = [0]; for (const e of [0, 1]) sumX[e].forEach((v, i) => { if (!audible(sumX[e], sumY[e], i)) return; const d = dB(sumY[e][i]) - dB(v); if (Math.abs(d) > Math.abs(all[0])) all = [d, `${Math.round(BANDS[i])} Hz`]; });
+  worst = Math.max(worst, Math.abs(most[0])); console.log(name.padEnd(16), energy(x).toFixed(2).padStart(7), (energy(y) - energy(x)).toFixed(2).padStart(9), (energy(x, y) - energy(x)).toFixed(0).padStart(6), ' ', most[0].toFixed(2), `(${most[1]})  /`, all[0].toFixed(2), `(${all[1]})`);
+}
+console.log('largest difference', worst.toFixed(2), 'dB');

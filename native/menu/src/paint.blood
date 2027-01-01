@@ -1,0 +1,369 @@
+/// The list of triangles a frame of the menu is made of, and the one picture that holds its letters and shapes.
+namespace menu
+
+/// Red, green, blue and alpha as in a style sheet, 0 to 1, not multiplied.
+@derive(Copy, Eq) pub struct Ink { r: f64, g: f64, b: f64, a: f64 = 1.0 }
+@derive(Copy, Eq) pub struct Box { x: f64, y: f64, w: f64, h: f64 }
+/// What a run of triangles takes its dots from: the sheet of letters and shapes (one byte a dot, `ink * dot`), or a
+/// picture by name (`ink * colour`).
+@derive(Eq) pub enum Tex { Sheet, Picture { name: str } }
+/// Triangles that share a texture and a clip rectangle. `clip`: left, top, right and bottom in dots of the screen, from its
+/// top left corner.
+pub struct Run { first: u64, count: u64, tex: Tex, clip: [i64; 4] }
+/// A frame. `verts` has 8 numbers a corner: x and y in dots of the screen from the top left, u, v, and red, green, blue and
+/// alpha, already multiplied with alpha. Draw the runs in order with blending ONE, ONE_MINUS_SRC_ALPHA into a picture that
+/// is not sRGB-coded, as a browser mixes its colours. `marks` has 3 numbers a triangle.
+pub struct List { w: i64, h: i64, verts: Vec<f32>, marks: Vec<u32>, runs: Vec<Run> }
+/// The sheet: SHEET by SHEET dots of one byte. Upload the rows from `from` to `to` when `revision` changed.
+pub struct Sheet { dots: Vec<u8>, revision: u64, from: u64, to: u64 }
+pub const SHEET: u64 = 2048
+
+@derive(Copy) struct Slot { x: u32, y: u32, w: u32, h: u32, left: i32, top: i32 }
+@derive(Copy) struct Shelf { y: u64, h: u64, x: u64 }
+/// How text looks. `even`: figures of one width. `shade`: the soft shadow of the text on the picture.
+@derive(Copy) struct Type { size: f64, bold: bool = false, even: bool = false, shade: bool = false }
+
+pub struct Paint {
+    fonts: Fonts, list: List, sheet: Sheet, slots: Map<u64, Slot>, shelves: Vec<Shelf>, full: bool,
+    ratio: f64, clips: Vec<[i64; 4]>, fade: f64, puts: Vec<Put>,
+    /// Every line of text and where it stands, while `notes` is on: for tests and for comparing with the browser.
+    notes: bool = false, said: Vec<(str, Box)> = []
+}
+
+fn ink(hex: u32) -> Ink { ink_a(hex, 1.0) }
+fn ink_a(hex: u32, a: f64) -> Ink { Ink { r: (hex >> 16).to_f64() / 255.0, g: ((hex >> 8) & 255).to_f64() / 255.0, b: (hex & 255).to_f64() / 255.0, a } }
+fn white(a: f64) -> Ink { Ink { r: 1.0, g: 1.0, b: 1.0, a } }
+/// Reads #rrggbb.
+pub fn Ink.hex(s: str) -> Ink { if s.len() == 7 { ink(hex_of(s)) } else { ink(0x888888) } }
+fn hex_of(s: str) -> u32 {
+    let v: u32 = 0
+    for i in 1..s.len() { let c = s.byte(i).to_u32(); v = v * 16 + if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 48 && c <= 57 { c - 48 } else { 0 } }
+    v
+}
+fn box_of(x: f64, y: f64, w: f64, h: f64) -> Box { Box { x, y, w, h } }
+fn Box.has(b: Box, x: f64, y: f64) -> bool { x >= b.x && y >= b.y && x < b.x + b.w && y < b.y + b.h }
+fn Box.right(b: Box) -> f64 { b.x + b.w }
+fn Box.bottom(b: Box) -> f64 { b.y + b.h }
+fn Box.grown(b: Box, by: f64) -> Box { Box { x: b.x - by, y: b.y - by, w: b.w + by * 2.0, h: b.h + by * 2.0 } }
+fn Box.meet(a: Box, b: Box) -> Box {
+    let (x, y) = (std.f64.max(a.x, b.x), std.f64.max(a.y, b.y))
+    Box { x, y, w: std.f64.max(std.f64.min(a.right(), b.right()) - x, 0.0), h: std.f64.max(std.f64.min(a.bottom(), b.bottom()) - y, 0.0) }
+}
+
+/// A number for a shape and its size, to find it again on the sheet.
+fn mix(h: u64, v: u64) -> u64 { let x = (h ^ v).wrapping_mul(0x9E3779B97F4A7C15); x ^ (x >> 29) }
+fn mix_f(h: u64, v: f64) -> u64 { mix(h, (v * 256.0 + 1.0e6).to_u64()) }
+fn mix_s(h: u64, s: str) -> u64 { let x = h; for i in 0..s.len() { x = mix(x, s.byte(i).to_u64() + 256) }; x }
+
+pub fn Paint.new() -> Paint {
+    let p = Paint {
+        fonts: Fonts.new(), list: List { w: 0, h: 0, verts: [], marks: [], runs: [] },
+        sheet: Sheet { dots: Vec.filled<u8>(SHEET * SHEET, 0), revision: 0, from: 0, to: 0 },
+        slots: Map.new<u64, Slot>(), shelves: [], full: false, ratio: 1.0, clips: [], fade: 1.0, puts: []
+    }
+    p.wipe()
+    p
+}
+/// Empties the sheet; its first dots are always full, for plain areas.
+fn Paint.wipe(mut p: Paint) {
+    p.slots.clear()
+    p.shelves.clear()
+    for i in 0..p.sheet.dots.len() { p.sheet.dots[i] = 0 }
+    for y in 0..4u64 { for x in 0..4u64 { p.sheet.dots[y * SHEET + x] = 255 } }
+    p.shelves.push(Shelf { y: 0, h: 5, x: 5 })
+    p.sheet.revision += 1
+    p.sheet.from = 0
+    p.sheet.to = SHEET
+    p.full = false
+}
+fn Paint.begin(mut p: Paint, w: f64, h: f64, ratio: f64) {
+    p.ratio = ratio
+    p.list.w = p.px(w)
+    p.list.h = p.px(h)
+    p.list.verts.clear()
+    p.list.marks.clear()
+    p.list.runs.clear()
+    p.said.clear()
+    p.clips.clear()
+    p.clips.push([0, 0, p.list.w, p.list.h])
+    p.fade = 1.0
+}
+/// The place of a drawing that begins on the nearest dot, as a browser puts it.
+fn Paint.on_dots(p: Paint, x: f64, y: f64, scale: f64) -> Turn { Turn { e: p.px(x).to_f64() / p.ratio, f: p.px(y).to_f64() / p.ratio, ..Turn.scaled(scale) } }
+/// The nearest edge between two dots.
+fn Paint.px(p: Paint, v: f64) -> i64 { std.f64.floor(v * p.ratio + 0.5).to_i64() }
+
+fn Paint.keep(mut p: Paint, key: u64, move m: Mask) -> Slot {
+    let s = Slot { x: 0, y: 0, w: m.w.to_u32(), h: m.h.to_u32(), left: m.left.to_i32(), top: m.top.to_i32() }
+    if m.w == 0 || m.h == 0 || m.w + 1 > SHEET { s.w = 0; p.slots.insert(key, s); return s }
+    let best: Option<u64> = .None
+    let end: u64 = 0
+    for i in 0..p.shelves.len() {
+        let q = p.shelves[i]
+        end = std.num.max(end, q.y + q.h)
+        if q.h > m.h && q.h <= m.h + 4 + m.h / 4 && q.x + m.w + 1 <= SHEET { if best is .None || q.h < p.shelves[best ?? 0].h { best = .Some(i) } }
+    }
+    if best is .None {
+        // A little higher than it has to be, so that the border of a shape fits next to the shape.
+        let high = std.num.max(m.h + 1, std.num.min(m.h + 1 + m.h / 16, SHEET - std.num.min(end, SHEET)))
+        if end + m.h + 1 > SHEET { p.full = true; s.w = 0; return s }
+        best = .Some(p.shelves.len())
+        p.shelves.push(Shelf { y: end, h: high, x: 0 })
+    }
+    let i = best ?? 0
+    let (x, y) = (p.shelves[i].x, p.shelves[i].y)
+    p.shelves[i].x += m.w + 1
+    for r in 0..m.h { for c in 0..m.w { p.sheet.dots[(y + r) * SHEET + x + c] = m.data[r * m.w + c] } }
+    if p.sheet.from >= p.sheet.to { p.sheet.from = y; p.sheet.to = y + m.h } else { p.sheet.from = std.num.min(p.sheet.from, y); p.sheet.to = std.num.max(p.sheet.to, y + m.h) }
+    p.sheet.revision += 1
+    s.x = x.to_u32()
+    s.y = y.to_u32()
+    p.slots.insert(key, s)
+    s
+}
+
+fn Paint.run(mut p: Paint, tex: Tex, count: u64) {
+    let clip = p.clips[p.clips.len() - 1]
+    let n = p.list.runs.len()
+    let first = p.list.marks.len()
+    if n > 0 && p.list.runs[n - 1].clip == clip && p.list.runs[n - 1].tex == tex { p.list.runs[n - 1].count += count; return }
+    p.list.runs.push(Run { first, count, tex: tex.clone(), clip })
+}
+fn Paint.corner(mut p: Paint, x: f64, y: f64, u: f64, v: f64, c: Ink) {
+    let a = c.a * p.fade
+    p.list.verts.push(x.to_f32())
+    p.list.verts.push(y.to_f32())
+    p.list.verts.push(u.to_f32())
+    p.list.verts.push(v.to_f32())
+    p.list.verts.push((c.r * a).to_f32())
+    p.list.verts.push((c.g * a).to_f32())
+    p.list.verts.push((c.b * a).to_f32())
+    p.list.verts.push(a.to_f32())
+}
+fn Paint.tri(mut p: Paint, a: u64, b: u64, c: u64) { p.list.marks.push(a.to_u32()); p.list.marks.push(b.to_u32()); p.list.marks.push(c.to_u32()) }
+/// A rectangle in dots of the screen, from a rectangle of the sheet, one ink at the top and one at the bottom.
+fn Paint.quad(mut p: Paint, x0: f64, y0: f64, x1: f64, y1: f64, u0: f64, v0: f64, u1: f64, v1: f64, top: Ink, low: Ink) {
+    let clip = p.clips[p.clips.len() - 1]
+    if x1 <= x0 || y1 <= y0 || x1 <= clip[0].to_f64() || y1 <= clip[1].to_f64() || x0 >= clip[2].to_f64() || y0 >= clip[3].to_f64() { return }
+    p.run(Tex.Sheet, 6)
+    let k = SHEET.to_f64()
+    let n = p.list.verts.len() / 8
+    p.corner(x0, y0, u0 / k, v0 / k, top)
+    p.corner(x1, y0, u1 / k, v0 / k, top)
+    p.corner(x1, y1, u1 / k, v1 / k, low)
+    p.corner(x0, y1, u0 / k, v1 / k, low)
+    p.tri(n, n + 1, n + 2)
+    p.tri(n, n + 2, n + 3)
+}
+fn Paint.plain(mut p: Paint, x0: i64, y0: i64, x1: i64, y1: i64, top: Ink, low: Ink) { p.quad(x0.to_f64(), y0.to_f64(), x1.to_f64(), y1.to_f64(), 2.0, 2.0, 2.0, 2.0, top, low) }
+fn Paint.put(mut p: Paint, s: Slot, x: i64, y: i64, c: Ink) {
+    if s.w == 0 { return }
+    let (a, b) = ((x + s.left.to_i64()).to_f64(), (y + s.top.to_i64()).to_f64())
+    let (u, v, w, h) = (s.x.to_f64(), s.y.to_f64(), s.w.to_f64(), s.h.to_f64())
+    p.quad(a, b, a + w, b + h, u, v, u + w, v + h, c, c)
+}
+
+fn Paint.clip(mut p: Paint, b: Box) {
+    let c = p.clips[p.clips.len() - 1]
+    let (x0, y0, x1, y1) = (std.num.max(c[0], p.px(b.x)), std.num.max(c[1], p.px(b.y)), std.num.min(c[2], p.px(b.right())), std.num.min(c[3], p.px(b.bottom())))
+    p.clips.push([x0, y0, std.num.max(x0, x1), std.num.max(y0, y1)])
+}
+fn Paint.unclip(mut p: Paint) { p.clips.truncate(p.clips.len() - 1) }
+
+fn Paint.area(mut p: Paint, b: Box, c: Ink) { if c.a > 0.0 { p.plain(p.px(b.x), p.px(b.y), p.px(b.right()), p.px(b.bottom()), c, c) } }
+fn Paint.slope(mut p: Paint, b: Box, top: Ink, low: Ink) { p.plain(p.px(b.x), p.px(b.y), p.px(b.right()), p.px(b.bottom()), top, low) }
+
+/// A corner of a filled shape (`line` 0) or of its border, in the top left; the others are turned from it.
+fn Paint.corner_slot(mut p: Paint, r: f64, line: f64, which: u64) -> Slot {
+    let key = mix(mix_f(mix_f(mix(0x7000000, which), r), line), 11)
+    if p.slots.lookup(key) is .Some(s) { return s }
+    let q = Path.new()
+    q.round_box(0.0, 0.0, r * 2.0, r * 2.0, r, 1.0)
+    if line > 0.0 {
+        let inner = Path.new()
+        inner.round_box(line, line, (r - line) * 2.0, (r - line) * 2.0, r - line, 1.0)
+        let n = q.pts.len()
+        q.starts.push(n)
+        q.closed.push(true)
+        for i in 0..inner.pts.len() { q.pts.push(inner.pts[inner.pts.len() - 1 - i]) }
+    }
+    let m = q.mask()
+    // Only one quarter of the round is kept.
+    let n = std.f64.ceil(r).to_u64()
+    let d = std.f64.floor(r * 2.0 + 0.5).to_u64()
+    let data = Vec.with_capacity<u8>(n * n)
+    for y in 0..n { for x in 0..n {
+        let (a, b) = (if which % 2 == 1 { d - n + x } else { x }, if which >= 2 { d - n + y } else { y })
+        data.push(if a < m.w && b < m.h { m.data[b * m.w + a] } else { 0 })
+    } }
+    p.keep(key, Mask { w: n, h: n, left: 0, top: 0, data: move data })
+}
+/// A box with round corners, filled or as a border `line` wide. Sides in `open` (1 left, 2 right) have square corners.
+fn Paint.round(mut p: Paint, b: Box, radius: f64, line: f64, c: Ink, open: u64) {
+    if c.a <= 0.0 { return }
+    let (x0, y0, x1, y1) = (p.px(b.x), p.px(b.y), p.px(b.right()), p.px(b.bottom()))
+    if x1 <= x0 || y1 <= y0 { return }
+    let small = std.num.min(x1 - x0, y1 - y0).to_f64() / 2.0
+    let r = std.f64.min(radius * p.ratio, small)
+    let l = if line > 0.0 { std.f64.max(std.f64.floor(line * p.ratio), 1.0) } else { 0.0 }
+    let n = std.f64.ceil(r).to_i64()
+    let k = l.to_i64()
+    for w in 0..4u64 {
+        let (right, low) = (w % 2 == 1, w >= 2)
+        let square = (open == 1 && !right) || (open == 2 && right)
+        let (x, y) = (if right { x1 - n } else { x0 }, if low { y1 - n } else { y0 })
+        if !square { let s = p.corner_slot(r, l, w); p.put(s, x, y, c) }
+        else if k == 0 { p.plain(x, y, x + n, y + n, c, c) }
+        else {
+            p.plain(x, if low { y + n - k } else { y }, x + n, if low { y + n } else { y + k }, c, c)
+            p.plain(if right { x + n - k } else { x }, if low { y } else { y + k }, if right { x + n } else { x + k }, if low { y + n - k } else { y + n }, c, c)
+        }
+    }
+    if k == 0 {
+        p.plain(x0 + n, y0, x1 - n, y0 + n, c, c)
+        p.plain(x0, y0 + n, x1, y1 - n, c, c)
+        p.plain(x0 + n, y1 - n, x1 - n, y1, c, c)
+    } else {
+        p.plain(x0 + n, y0, x1 - n, y0 + k, c, c)
+        p.plain(x0 + n, y1 - k, x1 - n, y1, c, c)
+        p.plain(x0, y0 + n, x0 + k, y1 - n, c, c)
+        p.plain(x1 - k, y0 + n, x1, y1 - n, c, c)
+    }
+}
+
+/// A shape of an SVG path under a turn that ends in the page's own units; `line` 0 fills it.
+fn Paint.svg(mut p: Paint, d: str, t: Turn, line: f64, round: bool, c: Ink) {
+    let key = mix(mix_s(if round { 23 } else { 29 }, d), 1)
+    p.shape(key, t, line, round, c, d, Pt { x: 0.0, y: 0.0 }, 0.0)
+}
+fn Paint.disc(mut p: Paint, x: f64, y: f64, r: f64, t: Turn, line: f64, c: Ink) { p.shape(mix_f(31, r), Turn { e: t.a * x + t.c * y + t.e, f: t.b * x + t.d * y + t.f, ..t }, line, false, c, "", Pt { x: 0.0, y: 0.0 }, r) }
+/// A box with round corners that need not lie on the dots, as in a drawing.
+fn Paint.tile(mut p: Paint, b: Box, r: f64, t: Turn, line: f64, c: Ink) {
+    p.shape(mix_f(mix_f(mix_f(37, b.w), b.h), r), Turn { e: t.a * b.x + t.c * b.y + t.e, f: t.b * b.x + t.d * b.y + t.f, ..t }, line, false, c, "", Pt { x: b.w, y: b.h }, r)
+}
+fn Paint.shape(mut p: Paint, key0: u64, t: Turn, line: f64, round: bool, c: Ink, d: str, tile: Pt, r: f64) {
+    if c.a <= 0.0 { return }
+    let k = p.ratio
+    // Whole dots stay out of the shape, so that scrolling does not draw it again.
+    let (ex, ey) = (std.f64.floor(t.e * k * 8.0 + 0.5) / 8.0, std.f64.floor(t.f * k * 8.0 + 0.5) / 8.0)
+    let (ix, iy) = (std.f64.floor(ex), std.f64.floor(ey))
+    let key = mix_f(mix_f(mix_f(mix_f(mix_f(mix_f(mix_f(key0, t.a * k), t.b * k), t.c * k), t.d * k), ex - ix), ey - iy), line)
+    let s = p.slots.lookup(key) ?? {
+        let fine = k * std.f64.hypot(t.a, t.b)
+        let q = if d.len() > 0 { Path.svg(d, fine) } else { let q = Path.new(); if tile.x > 0.0 { q.round_box(0.0, 0.0, tile.x, tile.y, r, fine) } else { q.circle(0.0, 0.0, r, fine) }; q }
+        if line > 0.0 { q = q.outline(line, round, fine) }
+        let m = q.turned(Turn { a: t.a * k, b: t.b * k, c: t.c * k, d: t.d * k, e: ex - ix, f: ey - iy }).mask()
+        p.keep(key, move m)
+    }
+    p.put(s, ix.to_i64(), iy.to_i64(), c)
+}
+
+/// A picture in a box with round corners, as big as fills it (`cover`), `wide` being its width against its height.
+fn Paint.picture(mut p: Paint, name: str, b: Box, radius: f64, wide: f64) {
+    let (x0, y0, x1, y1) = (p.px(b.x).to_f64(), p.px(b.y).to_f64(), p.px(b.right()).to_f64(), p.px(b.bottom()).to_f64())
+    let clip = p.clips[p.clips.len() - 1]
+    if x1 <= x0 || y1 <= y0 || y1 <= clip[1].to_f64() || y0 >= clip[3].to_f64() { return }
+    let r = radius * p.ratio
+    let own = (x1 - x0) / (y1 - y0)
+    let (su, sv) = if wide > own { (own / wide, 1.0f64) } else { (1.0f64, wide / own) }
+    // The edge fades out over one dot.
+    let rim: Vec<Pt> = []
+    let step: u64 = 8
+    for q in 0..4u64 {
+        let (cx, cy) = (if q == 0 || q == 3 { x0 + r } else { x1 - r }, if q < 2 { y0 + r } else { y1 - r })
+        for i in 0..=step { let (s, c) = std.f64.sin_cos((180.0 + q.to_f64() * 90.0 + i.to_f64() * 90.0 / step.to_f64()) * std.f64.PI / 180.0); rim.push(Pt { x: c, y: s }); rim.push(Pt { x: cx, y: cy }) }
+    }
+    let n = rim.len() / 2
+    p.run(Tex.Picture { name: name.clone() }, (n * 9 - 6))
+    let first = p.list.verts.len() / 8
+    for ring in 0..2u64 {
+        for i in 0..n {
+            let (d, o) = (rim[i * 2], rim[i * 2 + 1])
+            let l = if ring == 0 { r - 0.5 } else { r + 0.5 }
+            let (x, y) = (o.x + d.x * l, o.y + d.y * l)
+            p.corner(x, y, 0.5 + ((x - x0) / (x1 - x0) - 0.5) * su, 0.5 + ((y - y0) / (y1 - y0) - 0.5) * sv, white(if ring == 0 { 1.0 } else { 0.0 }))
+        }
+    }
+    for i in 1..n - 1 { p.tri(first, first + i, first + i + 1) }
+    for i in 0..n { let j = (i + 1) % n; p.tri(first + i, first + n + i, first + n + j); p.tri(first + i, first + n + j, first + j) }
+}
+
+fn Paint.wide(mut p: Paint, text: str, t: Type) -> f64 { p.fonts.face(t.bold).line_up(text, t.even, mut p.puts) * t.size }
+fn Paint.wrap(mut p: Paint, text: str, t: Type, room: f64) -> Vec<Bit> { p.fonts.face(t.bold).wrap(text, t.size, room, t.even, mut p.puts) }
+/// Writes one line; `y` is the line the letters stand on. Gives its width.
+fn Paint.text(mut p: Paint, text: str, x: f64, y: f64, t: Type, c: Ink) -> f64 {
+    let w = p.wide(text, t)
+    if p.notes { let up = std.f64.floor(t.size * p.ratio + 0.5) / p.ratio; p.said.push(("$text", box_of(x, y - up, w, t.size * 1.2))) }
+    if t.shade { p.letters(x, y + 1.0, t, ink_a(0, 0.75 * c.a), true) }
+    p.letters(x, y, t, c, false)
+    w
+}
+/// The letters that `wide` lined up last.
+fn Paint.letters(mut p: Paint, x: f64, y: f64, t: Type, c: Ink, soft: bool) {
+    let clip = p.clips[p.clips.len() - 1]
+    let (size, base) = (t.size * p.ratio, p.px(y))
+    if base.to_f64() - size * 1.2 > clip[3].to_f64() || base.to_f64() + size * 0.4 < clip[1].to_f64() { return }
+    let steps: f64 = if size > 44.0 || soft { 1.0 } else { 4.0 }
+    for i in 0..p.puts.len() {
+        let q = p.puts[i]
+        let at = std.f64.floor((x + q.x * t.size) * p.ratio * steps + 0.5) / steps
+        let whole = std.f64.floor(at)
+        let key = mix(mix_f(mix_f(mix(if soft { 0x3000000 } else { 0x5000000 }, q.glyph.to_u64() * 2 + if t.bold { 1 } else { 0 }), size), at - whole), 13)
+        let s = p.slots.lookup(key) ?? {
+            let m = p.fonts.face(t.bold).outline(q.glyph, size, at - whole).mask()
+            // A browser makes the edges of its letters a little stronger than they are, too.
+            if soft && m.w > 0 { m = m.blurred(1.5 * p.ratio) } else { for k in 0..m.data.len() { let v = m.data[k].to_f64(); m.data[k] = (v + v * (255.0 - v) / 255.0 * 0.2 + 0.5).to_u8() } }
+            p.keep(key, move m)
+        }
+        p.put(s, whole.to_i64(), base, c)
+    }
+}
+/// A round box whose colour runs from its top left to its bottom right.
+fn Paint.slant(mut p: Paint, b: Box, radius: f64, from: Ink, to: Ink) {
+    let (x0, y0, x1, y1) = (p.px(b.x).to_f64(), p.px(b.y).to_f64(), p.px(b.right()).to_f64(), p.px(b.bottom()).to_f64())
+    let r = radius * p.ratio
+    let n: u64 = 48
+    p.run(Tex.Sheet, n * 9)
+    let k = SHEET.to_f64()
+    let first = p.list.verts.len() / 8
+    let mid = Ink { r: (from.r + to.r) / 2.0, g: (from.g + to.g) / 2.0, b: (from.b + to.b) / 2.0 }
+    p.corner((x0 + x1) / 2.0, (y0 + y1) / 2.0, 2.0 / k, 2.0 / k, mid)
+    for ring in 0..2u64 { for i in 0..n {
+        let (s, c) = std.f64.sin_cos(i.to_f64() * 2.0 * std.f64.PI / n.to_f64())
+        let l = if ring == 0 { r - 0.5 } else { r + 0.5 }
+        let t = within(0.5 + (c + s) * l / (x1 - x0) / 2.0, 0.0, 1.0)
+        p.corner((x0 + x1) / 2.0 + c * l, (y0 + y1) / 2.0 + s * l, 2.0 / k, 2.0 / k, Ink { r: from.r + (to.r - from.r) * t, g: from.g + (to.g - from.g) * t, b: from.b + (to.b - from.b) * t, a: if ring == 0 { 1.0 } else { 0.0 } })
+    } }
+    for i in 0..n {
+        let j = (i + 1) % n
+        p.tri(first, first + 1 + i, first + 1 + j)
+        p.tri(first + 1 + i, first + 1 + n + i, first + 1 + n + j)
+        p.tri(first + 1 + i, first + 1 + n + j, first + 1 + j)
+    }
+}
+/// A thin line from point to point with soft edges, made of triangles: as a shape on the sheet, a long slanting one would
+/// take a lot of room for the little it draws.
+fn Paint.thread(mut p: Paint, points: [Pt], t: Turn, width: f64, c: Ink) {
+    let half = width * t.a * p.ratio / 2.0
+    let (inner, outer) = (std.f64.max(half - 0.5, 0.0), half + 0.5)
+    let solid = Ink { a: c.a * std.f64.min(half * 2.0, 1.0), ..c }
+    let none = Ink { a: 0.0, ..c }
+    let dots: Vec<Pt> = []
+    for q in points { dots.push(Pt { x: (t.e + q.x * t.a) * p.ratio, y: (t.f + q.y * t.d) * p.ratio }) }
+    let n = dots.len()
+    let k = SHEET.to_f64()
+    p.run(Tex.Sheet, (n - 1) * 18)
+    let first = p.list.verts.len() / 8
+    for i in 0..n {
+        let (a, b) = (dots[if i > 0 { i - 1 } else { 0 }], dots[i])
+        let e = dots[if i + 1 < n { i + 1 } else { i }]
+        let (l1, l2) = (std.f64.hypot(b.x - a.x, b.y - a.y), std.f64.hypot(e.x - b.x, e.y - b.y))
+        let (n1x, n1y) = if l1 > 0.0 { (-(b.y - a.y) / l1, (b.x - a.x) / l1) } else { (-(e.y - b.y) / l2, (e.x - b.x) / l2) }
+        let (n2x, n2y) = if l2 > 0.0 { (-(e.y - b.y) / l2, (e.x - b.x) / l2) } else { (n1x, n1y) }
+        // At a bend both sides run on until they meet.
+        let (x, y) = (n1x + n2x, n1y + n2y)
+        let far = 2.0 / std.f64.max(x * x + y * y, 0.5)
+        for s in [(-outer, none), (-inner, solid), (inner, solid), (outer, none)] { p.corner(b.x + x * far * s.0, b.y + y * far * s.0, 2.0 / k, 2.0 / k, s.1) }
+    }
+    for i in 0..n - 1 { for j in 0..3u64 { let a = first + i * 4 + j; p.tri(a, a + 1, a + 5); p.tri(a, a + 5, a + 4) } }
+}

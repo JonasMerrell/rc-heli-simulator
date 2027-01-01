@@ -1,0 +1,190 @@
+/// Using the menu with a controller: the D-pad or left stick goes from thing to thing, one button chooses, one goes back,
+/// two change tabs. mapper.blood knows which buttons those are.
+namespace menu
+
+const FIRST: f64 = 420.0
+const AGAIN: f64 = 120.0
+const SLOW: f64 = 280.0
+const FAST: f64 = 50.0
+const UP: u64 = 0
+const DOWN: u64 = 1
+const TO_LEFT: u64 = 2
+const TO_RIGHT: u64 = 3
+/// Where the player was, to find it again when the page is drawn anew.
+@derive(Copy) struct Lost { what: What = What.None, at: u64 = 0, tab: u64 = 0, page: bool = false, any: bool = false }
+
+/// The things on this page that can be used, in their order.
+fn Menu.page_items(m: Menu) -> Vec<Item> { let out: Vec<Item> = []; for i in m.items { if i.area == .Page && !i.off { out.push(i) } }; out }
+fn Menu.here(m: Menu) -> Option<Item> { if m.find(m.focus) is .Some(i) && m.items[i].area != .Drive { .Some(m.items[i]) } else { .None } }
+
+fn Menu.go(mut m: Menu, w: What) {
+    if w == .None { return }
+    if m.stale { m.compose() }
+    m.set_focus(w, true)
+    let list = m.page_items()
+    let at: Option<u64> = .None
+    for i in 0..list.len() { if list[i].what == w { at = .Some(i) } }
+    m.lost = Lost { what: w, at: at ?? 0, tab: m.tab, page: at.is_some(), any: true }
+    let .Some(k) = at else { return }
+    // The first and last thing bring what stands above and below them into view.
+    if k == 0 { m.scroll_to(0.0); return }
+    let (r, b) = (list[k].line, m.sec)
+    if r.y < b.y + m.ask_h + 44.0 { m.scroll_by(r.y - b.y - m.ask_h - 44.0) } else if r.bottom() > b.bottom() - 44.0 { m.scroll_by(r.bottom() - b.bottom() + 44.0) }
+}
+/// What is chosen on this page, or the first thing on it.
+fn Menu.start(m: Menu) -> What {
+    let list = m.page_items()
+    for i in list {
+        if i.what is .Map { n } && m.cfg.is("map", m.maps[n].key) { return i.what }
+        if i.what is .Truck { n } && m.cfg.is("truck", m.garage.trucks[n].key) { return i.what }
+    }
+    if list.len() > 0 { list[0].what } else { What.Go }
+}
+/// Choosing often draws the page again: finds the same thing on the new one.
+fn Menu.regain(m: Menu) -> What {
+    if !m.lost.any { return m.start() }
+    if !m.lost.page || m.lost.tab != m.tab {
+        if m.lost.page { return m.start() }
+        return if m.find(m.lost.what).is_some() && m.lost.what != .Go { m.lost.what } else if m.lost.what == .Go { What.None } else { m.start() }
+    }
+    if m.find(m.lost.what) is .Some(i) && !m.items[i].off { return m.lost.what }
+    let list = m.page_items()
+    if list.len() == 0 { return What.Go }
+    list[std.num.min(m.lost.at, list.len() - 1)].what
+}
+fn Menu.turn_tab(mut m: Menu, by: i64) { let to = (((m.tab + PAGES).to_i64() + by) % PAGES.to_i64()).to_u64(); m.press(What.Tab { n: to }); m.compose() }
+
+/// The nearest thing above, below or beside `e` in a list.
+fn nearest(e: Item, list: [Item], dir: u64) -> Option<What> {
+    let a = e.b
+    let (mid, high) = (a.x + a.w / 2.0, a.y + a.h / 2.0)
+    let best: Option<What> = .None
+    let least: f64 = 1.0e9
+    for q in list {
+        if q.what == e.what { continue }
+        let r = q.b
+        let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+        let d: f64 = 0.0
+        if dir >= TO_LEFT {
+            if std.f64.min(a.bottom(), r.bottom()) - std.f64.max(a.y, r.y) < 4.0 { continue }
+            d = (x - mid) * if dir == TO_RIGHT { 1.0 } else { -1.0 }
+            if d <= 1.0 { continue }
+        } else {
+            let off = (y - high) * if dir == DOWN { 1.0 } else { -1.0 }
+            let clear = if dir == DOWN { r.y - a.bottom() } else { a.y - r.bottom() }
+            if off < 8.0 || clear < -8.0 { continue }
+            d = clear * 20.0 + std.f64.abs(x - mid)
+        }
+        if d < least { least = d; best = .Some(q.what) }
+    }
+    best
+}
+fn Menu.move_focus(mut m: Menu, dir: u64) {
+    if m.stale { m.compose() }
+    let .Some(e) = m.here() else { let r = m.regain(); m.go(r); return }
+    let side: i64 = if dir == TO_LEFT { -1 } else if dir == TO_RIGHT { 1 } else { 0 }
+    if side != 0 && e.sort == .Select { if m.turn_select(e.what, side, false) { m.act(Act.Click) }; return }
+    if side != 0 && e.sort == .Range { let (_, _, by, v) = m.range_of(e.what); m.set_range(e.what, v + by * side.to_f64()); return }
+    let list = m.page_items()
+    if e.area == .Nav {
+        if side != 0 { m.turn_tab(side); let t = What.Tab { n: m.tab }; m.set_focus(t, true); m.lost = Lost { what: t, any: true } }
+        else if dir == DOWN { m.go(if list.len() > 0 { list[0].what } else { What.Go }) }
+        else { for i in m.items { if i.area == .Header { m.go(i.what); return } } }
+        return
+    }
+    if e.area == .Header { if dir == DOWN { m.go(What.Tab { n: m.tab }) }; return }
+    if e.area == .Footer {
+        if dir != UP { return }
+        // The last of what is on screen.
+        let low: f64 = -1.0e9
+        for q in list { if q.b.bottom() <= m.sec.bottom() + 2.0 && q.b.y >= m.sec.y - 2.0 { low = std.f64.max(low, q.b.bottom()) } }
+        let last = What.Tab { n: m.tab }
+        for q in list { if q.b.bottom() <= m.sec.bottom() + 2.0 && q.b.y >= m.sec.y - 2.0 && q.b.bottom() > low - 12.0 { last = q.what } }
+        m.go(last)
+        return
+    }
+    let to = nearest(e, list, dir)
+    // A page may go on in words after its last button: that scrolls by before the focus moves on.
+    let at = m.scrolls[m.tab]
+    if to.is_none() && dir == DOWN && at + m.sec.h < m.depth - 4.0 { m.scroll_by(110.0); return }
+    if to.is_none() && dir == UP && at > 4.0 && list.len() > 0 && list[0].what != e.what { m.scroll_by(-110.0); return }
+    m.go(to ?? (if dir == DOWN { What.Go } else if dir == UP { What.Tab { n: m.tab } } else { What.None }))
+}
+fn Menu.choose(mut m: Menu) {
+    if m.stale { m.compose() }
+    let .Some(e) = m.here() else { let r = m.regain(); m.go(r); return }
+    if e.sort == .Select { let _ = m.turn_select(e.what, 1, true); m.act(Act.Click); return }
+    if e.sort == .Range || e.off { return }
+    if e.sort == .Check { m.click(e.what); return }
+    if e.sort == .Text { m.open_board(); return }
+    m.press(e.what)
+    if e.area == .Nav { m.compose(); let s = m.start(); m.go(s) }
+}
+/// A mouse, a finger or the keyboard takes over again.
+fn Menu.leave_pad(mut m: Menu) { if m.by_pad { m.by_pad = false; m.board = .None; m.stale = true } }
+/// Is this another controller than before? What it holds down as it comes does not count until it was let go.
+fn Menu.meet_pad(mut m: Menu) {
+    let index: Option<u64> = if m.active is .Some(i) { .Some(m.pads[i].index) } else { .None }
+    if index == m.pad_index && (m.active is .None || m.pads[m.active ?? 0].id == m.pad_id) { return }
+    m.pad_index = index
+    m.pad_id = if m.active is .Some(i) { m.pads[i].id.clone() } else { "" }
+    m.sticks.fresh = true
+    m.mapper.fresh = true
+    m.was = [true; 4]
+    m.armed = [false; 4]
+}
+
+fn Menu.pad_step(mut m: Menu, now: f64, dt: f64) {
+    if m.open != m.was_open { m.was_open = m.open; m.way = .None; m.armed = [false; 4] }
+    let nav: Option<Nav> = if m.active is .Some(i) { m.mapper.menu(m.pads[i], m.cfg.is("pad", "own")) } else { .None }
+    let .Some(r) = nav else { m.leave_pad(); m.was = [false; 4]; m.armed = [false; 4]; return }
+    // Only what was let go since the menu opened counts, so a stick you still hold does nothing, nor does a throttle that
+    // rests at one end.
+    let push: [bool; 4] = [false; 4]
+    let value: [f64; 4] = [r.choose, r.back, r.prev, r.next]
+    for k in 0..4u64 { let v = value[k] > if m.was[k] { 0.35 } else { 0.5f64 }; push[k] = v && !m.was[k]; m.was[k] = v; if r.ways[k] < 0.35 { m.armed[k] = true } }
+    if !m.open || m.mapper.busy() { m.way = .None; m.armed = [false; 4]; return }
+    if m.wizard.is_some() {
+        // The sticks move for the setup, and the buttons only answer its questions.
+        m.way = .None
+        m.armed = [false; 4]
+        if m.by_pad && (push[0] || push[1]) { if m.stale { m.compose() }; if push[0] { if m.find(What.Next).is_some() { m.press(What.Next) } } else { m.press(What.Cancel) } }
+        return
+    }
+    let strong: Option<u64> = .None
+    for k in 0..4u64 {
+        let least = if m.way == .Some(k) { 0.4 } else { 0.6f64 }
+        if m.armed[k] && r.ways[k] > least { if strong is .Some(s) && r.ways[s] >= r.ways[k] { continue }; strong = .Some(k) }
+    }
+    let any = strong.is_some() || push[0] || push[1] || push[2] || push[3]
+    if m.stale && (any || m.by_pad) { m.compose() }
+    if any && !m.by_pad {
+        m.by_pad = true
+        m.list = .None
+        m.stale = true
+        m.hints = move r.hints
+        m.compose()
+        if m.here() is .Some(e) { m.go(e.what) } else {
+            m.lost = Lost {}
+            let s = m.start()
+            m.go(s)
+            m.way = strong
+            m.again = now + FIRST
+            if !push[2] && !push[3] && !(push[1] && m.driving) { return }
+        }
+    } else if m.by_pad { m.hints = move r.hints }
+    if !m.by_pad { return }
+    if m.board.is_some() { m.board_step(push, strong, now); return }
+    if m.here().is_none() { let e = m.regain(); if m.find(e) is .Some(i) && !m.items[i].off { m.go(e) } }
+    if push[2] || push[3] { m.turn_tab(if push[3] { 1 } else { -1 }); let s = m.start(); m.go(s) }
+    else if push[0] { m.choose() }
+    else if push[1] { if m.driving && m.ready { m.begin() } else { m.go(What.Go) } }
+    if !m.open { return }
+    if m.stale { m.compose() }
+    let sort: Option<Sort> = if m.here() is .Some(e) { .Some(e.sort) } else { .None }
+    let side = strong == .Some(TO_LEFT) || strong == .Some(TO_RIGHT)
+    let pace = if side && sort == .Some(Sort.Select) { SLOW } else if side && sort == .Some(Sort.Range) { FAST } else { AGAIN }
+    if strong != m.way { m.way = strong; m.again = now + FIRST; if strong is .Some(d) { m.move_focus(d) } }
+    else if strong is .Some(d) && now > m.again { m.again = now + pace; m.move_focus(d) }
+    if std.f64.abs(r.scroll) > 0.15 { m.scroll_by(r.scroll * 900.0 * dt) }
+}

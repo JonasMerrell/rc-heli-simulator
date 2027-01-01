@@ -1,0 +1,216 @@
+/// The part of OpenGL ES 3 that WebGL 2 has too. On a computer these are the driver's own functions; in the browser the
+/// page answers to the same names.
+namespace crawler
+
+extern service Gl {
+    fn error() -> u32 = "glGetError";
+    fn get_int(what: u32, @ptr mut v: [i32]) = "glGetIntegerv";
+    fn viewport(x: i32, y: i32, w: i32, h: i32) = "glViewport";
+    fn scissor(x: i32, y: i32, w: i32, h: i32) = "glScissor";
+    fn enable(what: u32) = "glEnable";
+    fn disable(what: u32) = "glDisable";
+    fn clear_color(r: f32, g: f32, b: f32, a: f32) = "glClearColor";
+    fn clear(mask: u32) = "glClear";
+    fn finish() = "glFinish";
+    fn create_shader(kind: u32) -> u32 = "glCreateShader";
+    fn shader_source(s: u32, n: i32, @ptr text: [u64], lengths: std.ffi.CSize) = "glShaderSource";
+    fn compile(s: u32) = "glCompileShader";
+    fn shader_iv(s: u32, what: u32, @ptr mut v: [i32]) = "glGetShaderiv";
+    fn shader_log(s: u32, most: i32, @ptr mut n: [i32], @ptr mut text: [u8]) = "glGetShaderInfoLog";
+    fn drop_shader(s: u32) = "glDeleteShader";
+    fn create_program() -> u32 = "glCreateProgram";
+    fn attach(p: u32, s: u32) = "glAttachShader";
+    fn link(p: u32) = "glLinkProgram";
+    fn program_iv(p: u32, what: u32, @ptr mut v: [i32]) = "glGetProgramiv";
+    fn program_log(p: u32, most: i32, @ptr mut n: [i32], @ptr mut text: [u8]) = "glGetProgramInfoLog";
+    fn drop_program(p: u32) = "glDeleteProgram";
+    fn use_program(p: u32) = "glUseProgram";
+    fn uniform(p: u32, @ptr name: [u8]) -> i32 = "glGetUniformLocation";
+    fn set_int(at: i32, v: i32) = "glUniform1i";
+    fn set_float(at: i32, v: f32) = "glUniform1f";
+    fn set_vec2(at: i32, x: f32, y: f32) = "glUniform2f";
+    fn set_vec3(at: i32, x: f32, y: f32, z: f32) = "glUniform3f";
+    fn set_vec4(at: i32, x: f32, y: f32, z: f32, w: f32) = "glUniform4f";
+    fn set_vec3s(at: i32, n: i32, @ptr v: [f32]) = "glUniform3fv";
+    fn set_vec4s(at: i32, n: i32, @ptr v: [f32]) = "glUniform4fv";
+    fn set_matrix(at: i32, n: i32, transpose: u8, @ptr m: [f32]) = "glUniformMatrix4fv";
+    fn block_index(p: u32, @ptr name: [u8]) -> u32 = "glGetUniformBlockIndex";
+    fn block_binding(p: u32, block: u32, to: u32) = "glUniformBlockBinding";
+    fn gen_buffers(n: i32, @ptr mut ids: [u32]) = "glGenBuffers";
+    fn bind_buffer(kind: u32, id: u32) = "glBindBuffer";
+    fn bind_base(kind: u32, i: u32, id: u32) = "glBindBufferBase";
+    fn fill(kind: u32, bytes: std.ffi.CSize, @ptr data: [u8], usage: u32) = "glBufferData";
+    fn fill_i16(kind: u32, bytes: std.ffi.CSize, @ptr data: [i16], usage: u32) = "glBufferData";
+    fn fill_u16(kind: u32, bytes: std.ffi.CSize, @ptr data: [u16], usage: u32) = "glBufferData";
+    fn fill_u32(kind: u32, bytes: std.ffi.CSize, @ptr data: [u32], usage: u32) = "glBufferData";
+    fn fill_f32(kind: u32, bytes: std.ffi.CSize, @ptr data: [f32], usage: u32) = "glBufferData";
+    fn fill_nothing(kind: u32, bytes: std.ffi.CSize, data: std.ffi.CSize, usage: u32) = "glBufferData";
+    fn fill_part(kind: u32, at: std.ffi.CSize, bytes: std.ffi.CSize, @ptr data: [f32]) = "glBufferSubData";
+    fn drop_buffers(n: i32, @ptr ids: [u32]) = "glDeleteBuffers";
+    fn gen_arrays(n: i32, @ptr mut ids: [u32]) = "glGenVertexArrays";
+    fn bind_array(id: u32) = "glBindVertexArray";
+    fn drop_arrays(n: i32, @ptr ids: [u32]) = "glDeleteVertexArrays";
+    fn attribute(i: u32, size: i32, kind: u32, normal: u8, stride: i32, offset: std.ffi.CSize) = "glVertexAttribPointer";
+    fn enable_attribute(i: u32) = "glEnableVertexAttribArray";
+    fn step_attribute(i: u32, every: u32) = "glVertexAttribDivisor";
+    fn draw(mode: u32, first: i32, n: i32) = "glDrawArrays";
+    fn draw_indexed(mode: u32, n: i32, kind: u32, offset: std.ffi.CSize) = "glDrawElements";
+    fn draw_copies(mode: u32, n: i32, kind: u32, offset: std.ffi.CSize, copies: i32) = "glDrawElementsInstanced";
+    fn gen_textures(n: i32, @ptr mut ids: [u32]) = "glGenTextures";
+    fn bind_texture(kind: u32, id: u32) = "glBindTexture";
+    fn active_texture(unit: u32) = "glActiveTexture";
+    fn texture_option(kind: u32, name: u32, v: i32) = "glTexParameteri";
+    fn texture_measure(kind: u32, name: u32, v: f32) = "glTexParameterf";
+    fn pixel_store(name: u32, v: i32) = "glPixelStorei";
+    fn mipmap(kind: u32) = "glGenerateMipmap";
+    fn storage(kind: u32, levels: i32, inside: u32, w: i32, h: i32) = "glTexStorage2D";
+    fn storage_layers(kind: u32, levels: i32, inside: u32, w: i32, h: i32, layers: i32) = "glTexStorage3D";
+    fn part(kind: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, of: u32, @ptr data: [u8]) = "glTexSubImage2D";
+    fn part_u16(kind: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, of: u32, @ptr data: [u16]) = "glTexSubImage2D";
+    fn part_layer(kind: u32, level: i32, x: i32, y: i32, z: i32, w: i32, h: i32, d: i32, format: u32, of: u32, @ptr data: [u8]) = "glTexSubImage3D";
+    fn drop_textures(n: i32, @ptr ids: [u32]) = "glDeleteTextures";
+    fn gen_targets(n: i32, @ptr mut ids: [u32]) = "glGenFramebuffers";
+    fn bind_target(kind: u32, id: u32) = "glBindFramebuffer";
+    fn target_texture(kind: u32, to: u32, of: u32, texture: u32, level: i32) = "glFramebufferTexture2D";
+    fn target_state(kind: u32) -> u32 = "glCheckFramebufferStatus";
+    fn target_store(kind: u32, to: u32, of: u32, id: u32) = "glFramebufferRenderbuffer";
+    fn drop_targets(n: i32, @ptr ids: [u32]) = "glDeleteFramebuffers";
+    fn draw_buffers(n: i32, @ptr list: [u32]) = "glDrawBuffers";
+    fn read_buffer(b: u32) = "glReadBuffer";
+    fn gen_stores(n: i32, @ptr mut ids: [u32]) = "glGenRenderbuffers";
+    fn bind_store(kind: u32, id: u32) = "glBindRenderbuffer";
+    fn store_samples(kind: u32, samples: i32, inside: u32, w: i32, h: i32) = "glRenderbufferStorageMultisample";
+    fn drop_stores(n: i32, @ptr ids: [u32]) = "glDeleteRenderbuffers";
+    fn copy(x0: i32, y0: i32, x1: i32, y1: i32, tx0: i32, ty0: i32, tx1: i32, ty1: i32, what: u32, how: u32) = "glBlitFramebuffer";
+    fn throw_away(kind: u32, n: i32, @ptr what: [u32]) = "glInvalidateFramebuffer";
+    fn color_mask(r: u8, g: u8, b: u8, a: u8) = "glColorMask";
+    fn depth_mask(on: u8) = "glDepthMask";
+    fn depth_func(f: u32) = "glDepthFunc";
+    fn blend(from: u32, to: u32) = "glBlendFunc";
+    fn blend_apart(from: u32, to: u32, from_a: u32, to_a: u32) = "glBlendFuncSeparate";
+    fn blend_how(e: u32) = "glBlendEquation";
+    fn slope(factor: f32, units: f32) = "glPolygonOffset";
+    fn cull(face: u32) = "glCullFace";
+    fn read(x: i32, y: i32, w: i32, h: i32, format: u32, of: u32, @ptr mut data: [u8]) = "glReadPixels";
+}
+
+const VERTEX: u32 = 0x8B31
+const FRAGMENT: u32 = 0x8B30
+const ARRAY: u32 = 0x8892
+const INDEX: u32 = 0x8893
+const BLOCK: u32 = 0x8A11
+const STATIC: u32 = 0x88E4
+const STREAM: u32 = 0x88E0
+const TRIANGLES: u32 = 4
+const I8: u32 = 0x1400
+const U8: u32 = 0x1401
+const I16: u32 = 0x1402
+const U16: u32 = 0x1403
+const U32: u32 = 0x1405
+const F32: u32 = 0x1406
+const HALF: u32 = 0x140B
+const FLAT: u32 = 0x0DE1
+const LAYERS: u32 = 0x8C1A
+const CUBE: u32 = 0x8513
+const SIDE: u32 = 0x8515
+const RGBA: u32 = 0x1908
+const RG: u32 = 0x8227
+const RGBA8: u32 = 0x8058
+const SRGB8: u32 = 0x8C43
+const RGBA16F: u32 = 0x881A
+const RG16F: u32 = 0x822F
+const DEPTH24: u32 = 0x81A6
+const NEAREST: i32 = 0x2600
+const LINEAR: i32 = 0x2601
+const MIPS: i32 = 0x2703
+const REPEAT: i32 = 0x2901
+const CLAMP: i32 = 0x812F
+const TARGET: u32 = 0x8D40
+const READ: u32 = 0x8CA8
+const DRAW: u32 = 0x8CA9
+const STORE: u32 = 0x8D41
+const COLOR0: u32 = 0x8CE0
+const DEPTH_AT: u32 = 0x8D00
+const COLOR_BIT: u32 = 0x4000
+const DEPTH_BIT: u32 = 0x100
+const DEPTH_TEST: u32 = 0x0B71
+const CULLING: u32 = 0x0B44
+const BLENDING: u32 = 0x0BE2
+const SCISSORS: u32 = 0x0C11
+const COVERAGE: u32 = 0x809E
+const FRONT: u32 = 0x0404
+const BACK: u32 = 0x0405
+
+fn size(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
+fn zero_end(t: str) -> Vec<u8> {
+    let b = std.bytes.of_str(t)
+    b.push(0)
+    b
+}
+
+/// What went wrong, in words that can be shown.
+@derive(Show)
+pub struct Broken { what: str }
+
+fn shader(kind: u32, text: str) -> u32 needs { Gl } fails { Broken } {
+    let s = Gl.create_shader(kind)
+    provide { std.mem.Arena } {
+        try { let c = std.ffi.CStr.from_str(text)?; let at: [u64; 1] = [c.as_ptr()]; Gl.shader_source(s, 1, at, size(0)) } catch { std.Malformed { .. } => {} }
+    }
+    Gl.compile(s)
+    let ok: [i32; 1] = [0]
+    Gl.shader_iv(s, 0x8B81, mut ok)
+    if ok[0] == 0 {
+        let log = Vec.filled<u8>(4096, 0)
+        let n: [i32; 1] = [0]
+        Gl.shader_log(s, 4095, mut n, mut log)
+        fail Broken { what: "${std.text.from_utf8_lossy(log[0..n[0].to_u64()])}\n${numbered(text)}" }
+    }
+    s
+}
+fn numbered(t: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    for l in t.lines() { out.push_str("$i: "); out.push_str(l); out.push_str("\n"); i += 1 }
+    std.text.from_utf8_lossy(out)
+}
+
+/// A shader and where its own numbers go. What all of them share comes from the block `Common`, and every picture has
+/// a fixed place (UNITS), so that little has to be told to each.
+pub struct Program { id: u32, model: i32, paint: i32, look: i32, extra: i32, shines: i32, inverse: i32, belt: i32 }
+
+const UNITS: [(str, i32); 40] = [
+    ("map", 0), ("hallMaps", 0), ("picture", 0), ("wTint", 0), ("src", 0), ("normalMap", 1), ("soils", 1), ("wMark", 1), ("shades", 1), ("was", 1),
+    ("herdLight", 2), ("normals", 2), ("wRipple", 2), ("glow", 2), ("sharpness", 2), ("lightMap2", 3), ("wRidge", 3), ("soft", 3), ("prints", 4), ("wFoam", 4), ("seen", 4), ("envMap", 5), ("dfgLUT", 6), ("sunMap", 7),
+    ("truckMap", 8), ("lampMap", 9), ("lastFrame", 10), ("wWave", 10), ("wGrid", 11), ("wRaw", 12), ("wTide", 13), ("wCaustic", 14), ("wSilt", 14), ("wColor", 16), ("wDepth", 15), ("depth", 15), ("lens", 0), ("shadowMap", 7), ("dots", 3), ("wave", 0),
+]
+
+pub fn Program.make(vert: str, frag: str) -> Program needs { Gl } fails { Broken } {
+    let id = Gl.create_program()
+    let (v, f) = (shader(VERTEX, vert)?, shader(FRAGMENT, frag)?)
+    Gl.attach(id, v)
+    Gl.attach(id, f)
+    Gl.link(id)
+    let ok: [i32; 1] = [0]
+    Gl.program_iv(id, 0x8B82, mut ok)
+    if ok[0] == 0 {
+        let log = Vec.filled<u8>(4096, 0)
+        let n: [i32; 1] = [0]
+        Gl.program_log(id, 4095, mut n, mut log)
+        fail Broken { what: std.text.from_utf8_lossy(log[0..n[0].to_u64()]) }
+    }
+    Gl.drop_shader(v)
+    Gl.drop_shader(f)
+    Gl.use_program(id)
+    for u in UNITS { let at = Gl.uniform(id, zero_end(u.0)); if at >= 0 { Gl.set_int(at, u.1) } }
+    let b = Gl.block_index(id, zero_end("Common"))
+    if b != 0xFFFFFFFF { Gl.block_binding(id, b, 0) }
+    Program { id, model: Gl.uniform(id, zero_end("modelMatrix")), paint: Gl.uniform(id, zero_end("paint")), look: Gl.uniform(id, zero_end("look")), extra: Gl.uniform(id, zero_end("extra")), shines: Gl.uniform(id, zero_end("shines")), inverse: Gl.uniform(id, zero_end("truckInverse")), belt: Gl.uniform(id, zero_end("beltRun")) }
+}
+pub fn Program.at(p: Program, name: str) -> i32 needs { Gl } { Gl.uniform(p.id, zero_end(name)) }
+
+fn new_buffer() -> u32 needs { Gl } { let b: [u32; 1] = [0]; Gl.gen_buffers(1, mut b); b[0] }
+fn new_array() -> u32 needs { Gl } { let b: [u32; 1] = [0]; Gl.gen_arrays(1, mut b); b[0] }
+fn new_texture() -> u32 needs { Gl } { let b: [u32; 1] = [0]; Gl.gen_textures(1, mut b); b[0] }
+fn new_target() -> u32 needs { Gl } { let b: [u32; 1] = [0]; Gl.gen_targets(1, mut b); b[0] }
+fn bind(unit: u32, kind: u32, id: u32) needs { Gl } { Gl.active_texture(0x84C0 + unit); Gl.bind_texture(kind, id) }

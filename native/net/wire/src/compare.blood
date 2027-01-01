@@ -1,0 +1,67 @@
+/// For compare.mjs: does what it reads, line by line, with `net`, and prints what comes out. Numbers go as the bits of an f64.
+namespace wire.compare
+fn bits(s: str) -> f64 { std.f64.from_bits(std.num.parse_u64(s) ?? 0) }
+fn put(mut out: str, x: f64) { out.push(" "); out.push_u64(std.f64.to_bits(x)) }
+fn state(w: Vec<str>, at: u64) -> net.State {
+    let f: [f64; 27] = [0.0; 27]
+    for i in 0..27u64 { f[i] = bits(w[at + i]) }
+    net.State { pos: [f[0], f[1], f[2]], quat: [f[3], f[4], f[5], f[6]], vel: [f[7], f[8], f[9]], omega: [f[10], f[11], f[12]], front_y: f[13], rear_y: f[14], front_tilt: f[15], rear_tilt: f[16], steer: f[17], wheel: f[18], wheel_angle: f[19], wheel_l: f[20], wheel_r: f[21], angle_l: f[22], angle_r: f[23], throttle: f[24], turret: f[25], flags: f[26].to_u32() }
+}
+fn show(mut out: str, s: net.State) {
+    for x in s.pos { put(mut out, x) }
+    for x in s.quat { put(mut out, x) }
+    for x in s.vel { put(mut out, x) }
+    for x in s.omega { put(mut out, x) }
+    for x in [s.front_y, s.rear_y, s.front_tilt, s.rear_tilt, s.steer, s.wheel, s.wheel_angle, s.wheel_l, s.wheel_r, s.angle_l, s.angle_r, s.throttle, s.turret, s.flags.to_f64()] { put(mut out, x) }
+}
+fn ahead(mut out: str, a: Option<net.Ahead>) {
+    if a is .Some(a) { out.push("A"); for x in a.pos { put(mut out, x) }; for x in a.quat { put(mut out, x) }; for x in a.vel { put(mut out, x) }; for x in a.omega { put(mut out, x) } } else { out.push("A none") }
+}
+fn from_hex(s: str) -> Vec<u8> { std.text.from_hex(s) ?? Vec.new<u8>() }
+
+pub fn main() fails { std.sys.IoError, std.Malformed } { provide { std.sys.Host } {
+    let text = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    let n = net.Net.new([1, 2, 3, 4])
+    let k = net.Track.new()
+    let all = std.bytes.Bytes.new()
+    for line in std.text.split(text, "\n") {
+        let w = std.text.split(line, "\t")
+        let out = ""
+        let c = w[0].clone()
+        if c == "E" { out.push(std.text.to_hex(net.encode(state(w, 4), bits(w[1]), bits(w[2]), bits(w[3])))) }
+        else if c == "T" { k = net.Track.new() }
+        else if c == "P" { if net.decode(from_hex(w[2])) is .Some(m) { k.push(m, bits(w[1])) } }
+        else if c == "S" { if k.sample(bits(w[1]), bits(w[2])) is .Some(s) { out.push("S"); show(mut out, s) } else { out.push("S none") } }
+        else if c == "A" { ahead(mut out, k.ahead(bits(w[1]), bits(w[2]))) }
+        else if c == "L" { out.push("L ${net.server_for(w[1], w[2]) ?? "null"}") }
+        else if c == "N" { n = net.Net.new([1, 2, 3, 4]); n.server = .Some("ws://x") }
+        else if c == "J" { n.join(bits(w[1]), w[2], w[3]) }
+        else if c == "O" { n.opened(n.line) }
+        else if c == "X" { n.closed(bits(w[1]), n.line) }
+        else if c == "R" { n.received_text(bits(w[1]), n.line, w[2]) }
+        else if c == "B" { n.received(bits(w[1]), n.line, from_hex(w[2])) }
+        else if c == "I" { let _ = n.tell_json(bits(w[1]), w[2]) }
+        else if c == "V" { n.event(w[1], w[2]) }
+        else if c == "M" { n.rename(w[1]) }
+        else if c == "C" { n.leave() }
+        else if c == "W" { n.waiting = std.num.parse_u64(w[1]) ?? 0 }
+        else if c == "Q" {
+            let now = bits(w[1])
+            for x in n.step(now, .Some(net.Mine { at: bits(w[2]), state: state(w, 3) })) { match x {
+                .Open { url, .. } => out.push("open $url\n"), .Close { .. } => (),
+                .Text { text, .. } => out.push("$text\n"), .Bytes { bytes, .. } => { out.push(std.text.to_hex(bytes)); out.push("\n") },
+            } }
+            out.push("${n.status} ${n.problem} ${n.me.id} ${n.me.name} ${n.me.room}")
+            put(mut out, n.ping())
+            let ids = Vec.new<u64>()
+            for p in n.players { out.push(" | ${p.id} ${p.name} ${p.said}"); ids.push(p.id) }
+            for id in ids {
+                if n.sample(id, 0.016, now) is .Some(s) { out.push("\nS"); show(mut out, s) } else { out.push("\nS none") }
+                out.push("\n"); ahead(mut out, n.ahead(id, now))
+            }
+            for e in n.events() { out.push("\nevent ${e.from} ${e.kind} ${e.data}") }
+        }
+        if !out.is_empty() { all.push_str(out); all.push_byte('\n') }
+    }
+    std.sys.Stdio.write_out(all.view_of())?
+} }

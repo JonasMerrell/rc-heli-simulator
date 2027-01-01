@@ -1,0 +1,265 @@
+/// The pictures on the vehicles: names on the tyres, the battery's wrap, a word on the truggy. They are filled outlines on a clear sheet,
+/// with soft edges, as a browser's canvas draws them. y runs down.
+namespace craft
+
+/// Red, green, blue and alpha of every dot, the colours already times alpha.
+struct Paper { w: u64, h: u64, px: Vec<f32> }
+fn Paper.new(w: u64, h: u64) -> Paper { Paper { w, h, px: Vec.filled<f32>(w * h * 4, 0.0) } }
+fn Paper.picture(p: Paper) -> Picture {
+    let o = Vec.with_capacity<u8>(p.px.len())
+    for i in 0..p.w * p.h {
+        let a = p.px[i * 4 + 3].to_f64()
+        for k in 0..3u64 { o.push(if a > 0.0 { floor(min(1.0, p.px[i * 4 + k].to_f64() / a) * 255.0 + 0.5).to_u8() } else { 0 }) }
+        o.push(floor(min(1.0, a) * 255.0 + 0.5).to_u8())
+    }
+    Picture { w: p.w, h: p.h, data: o }
+}
+/// Fills everything that the closed lines go around, however many times. `ink`: red, green, blue, alpha, 0 to 1.
+fn Paper.fill(mut p: Paper, lines: [Vec<[f64; 2]>], ink: [f64; 4]) {
+    let (top, low, left, right) = (OPEN, -OPEN, OPEN, -OPEN)
+    let edges = Vec.new<[f64; 5]>()
+    for l in lines { for i in 0..l.len() {
+        let (a, b) = (l[i], l[(i + 1) % l.len()])
+        top = min(top, a[1])
+        low = max(low, a[1])
+        left = min(left, a[0])
+        right = max(right, a[0])
+        if a[1] < b[1] { edges.push([a[1], b[1], a[0], (b[0] - a[0]) / (b[1] - a[1]), 1.0]) } else if a[1] > b[1] { edges.push([b[1], a[1], b[0], (a[0] - b[0]) / (a[1] - b[1]), -1.0]) }
+    } }
+    let (y0, y1, x0, x1) = (max(0.0, floor(top)), min(p.h.to_f64(), floor(low) + 1.0), max(0.0, floor(left)), min(p.w.to_f64(), floor(right) + 1.0))
+    if y0 >= y1 || x0 >= x1 { return }
+    edges.sort_by { a, b => a[0].cmp(b[0]) }
+    let (wide, next) = ((x1 - x0).to_u64(), 0u64)
+    let live = Vec.new<[f64; 5]>()
+    let cross = Vec.new<[f64; 2]>()
+    for y in y0.to_u64()..y1.to_u64() {
+        let share = Vec.filled<f64>(wide, 0.0)
+        let now = y.to_f64()
+        live = [e for e in live if e[1] > now]
+        while next < edges.len() && edges[next][0] < now + 1.0 {
+            live.push(edges[next])
+            next += 1
+        }
+        // From left to right already, so that there is little left to sort in each thin row.
+        for i in 1..live.len() {
+            let (j, e) = (i, live[i])
+            while j > 0 && live[j - 1][2] + (now - live[j - 1][0]) * live[j - 1][3] > e[2] + (now - e[0]) * e[3] {
+                live[j] = live[j - 1]
+                j -= 1
+            }
+            live[j] = e
+        }
+        // Sixteen thin rows for each row of dots; along them the edges are exact.
+        for s in steps(16) {
+            let at = now + (s + 0.5) / 16.0
+            cross.clear()
+            for e in live { if at >= e[0] && at < e[1] { cross.push([e[2] + (at - e[0]) * e[3] - x0, e[4]]) } }
+            for i in 1..cross.len() {
+                let j = i
+                while j > 0 && cross[j][0] < cross[j - 1][0] {
+                    let t = cross[j]
+                    cross[j] = cross[j - 1]
+                    cross[j - 1] = t
+                    j -= 1
+                }
+            }
+            let around: f64 = 0.0
+            for i in 0..cross.len() {
+                if around != 0.0 { cover(mut share, max(0.0, cross[i - 1][0]), min(wide.to_f64(), cross[i][0])) }
+                around += cross[i][1]
+            }
+        }
+        for x in 0..wide {
+            let a = min(1.0, share[x] / 16.0) * ink[3]
+            if a <= 0.0 { continue }
+            let i = (y * p.w + x + x0.to_u64()) * 4
+            for k in 0..4u64 { p.px[i + k] = ((if k < 3 { ink[k] } else { 1.0 }) * a + p.px[i + k].to_f64() * (1.0 - a)).to_f32() }
+        }
+    }
+}
+/// Adds how much of each dot lies between a and b.
+fn cover(mut share: Vec<f64>, a: f64, b: f64) {
+    if b <= a { return }
+    let (i, j) = (floor(a).to_u64(), floor(b).to_u64())
+    if i == j {
+        share[i] += b - a
+        return
+    }
+    share[i] += (i + 1).to_f64() - a
+    for k in i + 1..j { share[k] += 1.0 }
+    if j < share.len() { share[j] += b - j.to_f64() }
+}
+fn Paper.rect(mut p: Paper, x: f64, y: f64, w: f64, h: f64, ink: [f64; 4]) { p.fill([[[x, y], [x + w, y], [x + w, y + h], [x, y + h]]], ink) }
+fn ink(c: u32, a: f64 = 1.0) -> [f64; 4] { [((c >> 16) & 255).to_f64() / 255.0, ((c >> 8) & 255).to_f64() / 255.0, (c & 255).to_f64() / 255.0, a] }
+/// A line round the middle of the paper, r away from it.
+fn Paper.circle(mut p: Paper, r: f64, wide: f64, ink: [f64; 4]) {
+    let (cx, cy) = (p.w.to_f64() / 2.0, p.h.to_f64() / 2.0)
+    p.fill([[[cx + cos(i / 180.0 * PI) * (r + wide / 2.0), cy + sin(i / 180.0 * PI) * (r + wide / 2.0)] for i in steps(360)], [[cx + cos(i / 180.0 * PI) * (r - wide / 2.0), cy - sin(i / 180.0 * PI) * (r - wide / 2.0)] for i in steps(360)]], ink)
+}
+/// The outline of a line `wide` across along closed lines, its corners pointed.
+fn stroked(lines: [Vec<[f64; 2]>], wide: f64) -> Vec<Vec<[f64; 2]>> {
+    let (o, r) = (Vec.new<Vec<[f64; 2]>>(), wide / 2.0)
+    for l in lines {
+        let m = l.len()
+        for i in 0..m {
+            let (a, b, c) = (l[i], l[(i + 1) % m], l[(i + 2) % m])
+            let (u, v) = (heading(a, b), heading(b, c))
+            o.push(forward([[a[0] - u[1] * r, a[1] + u[0] * r], [b[0] - u[1] * r, b[1] + u[0] * r], [b[0] + u[1] * r, b[1] - u[0] * r], [a[0] + u[1] * r, a[1] - u[0] * r]]))
+            // The corner is open on the outside of the turn.
+            let bend = u[0] * v[1] - u[1] * v[0]
+            let s = if bend > 0.0 { -r } else { r }
+            let (p, q): ([f64; 2], [f64; 2]) = ([b[0] - u[1] * s, b[1] + u[0] * s], [b[0] - v[1] * s, b[1] + v[0] * s])
+            let half = sqrt(max(0.0, (1.0 + u[0] * v[0] + u[1] * v[1]) / 2.0))
+            if half > 0.1 {
+                let k = s / (half * half) / 2.0
+                o.push(forward([b, p, [b[0] - (u[1] + v[1]) * k, b[1] + (u[0] + v[0]) * k], q]))
+            } else { o.push(forward([b, p, q])) }
+        }
+    }
+    o
+}
+fn heading(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    let l = hypot(b[0] - a[0], b[1] - a[1])
+    [(b[0] - a[0]) / l, (b[1] - a[1]) / l]
+}
+/// The same way round for all, so that they add up where they lie on each other.
+fn forward(q: [[f64; 2]]) -> Vec<[f64; 2]> {
+    let o = [v for v in q]
+    if signed_area(o) < 0.0 { o.reverse() }
+    o
+}
+
+/// Letters as outlines: units to the em, then where each one starts in the numbers.
+struct Font { v: Vec<f64>, em: f64, at: Map<u32, u64>, pairs: u64 }
+fn Font.from(goods: Goods) -> Font {
+    let q = goods.find("letters")
+    let v = [goods.i16(q[0] + i * 2) for i in 0..q[1] / 2]
+    if v.len() < 3 { return Font { v: [], em: 1000.0, at: Map.new<u32, u64>(), pairs: 0 } }
+    let (at, i) = (Map.new<u32, u64>(), 3 + v[2].to_u64() * 3)
+    for _ in 0..v[1].to_u64() {
+        at.insert(v[i].to_u32(), i)
+        let lines = v[i + 2].to_u64()
+        i += 3
+        for _ in 0..lines { i += 1 + v[i].to_u64() * 2 }
+    }
+    Font { em: v[0], at, pairs: v[2].to_u64(), v }
+}
+fn Font.width(f: Font, c: u32) -> f64 {
+    let i = f.at.get(c) ?? 0
+    if i == 0 { 0.0 } else { f.v[i + 1] }
+}
+/// How much further from a the letter b stands.
+fn Font.gap(f: Font, a: u32, b: u32) -> f64 {
+    for i in 0..f.pairs {
+        let k = 3 + i * 3
+        if f.v[k] == a.to_f64() && f.v[k + 1] == b.to_f64() { return f.v[k + 2] }
+    }
+    0.0
+}
+/// A letter's closed lines, `size` high to the em, leaning over by `lean`, turned by `turn` about 0 and moved to x, y. `dx`, `dy`: before the turn.
+struct Set { size: f64, lean: f64 = 0.0, dx: f64 = 0.0, dy: f64 = 0.0, turn: f64 = 0.0, x: f64 = 0.0, y: f64 = 0.0 }
+fn Font.letter(f: Font, c: u32, how: Set) -> Vec<Vec<[f64; 2]>> {
+    let o = Vec.new<Vec<[f64; 2]>>()
+    let i = f.at.get(c) ?? 0
+    if i == 0 { return o }
+    let (lines, k, si, co) = (f.v[i + 2].to_u64(), how.size / f.em, sin(how.turn), cos(how.turn))
+    i += 3
+    for _ in 0..lines {
+        let (m, from) = (f.v[i].to_u64(), i + 1)
+        let (pts, on) = (Vec.new<[f64; 2]>(), Vec.new<bool>())
+        for j in 0..m {
+            let (packed, y) = (f.v[from + j * 2], -f.v[from + j * 2 + 1] * k)
+            let half = floor(packed / 2.0)
+            let (px, py) = (half * k - y * how.lean + how.dx, y + how.dy)
+            pts.push([px * co - py * si + how.x, px * si + py * co + how.y])
+            on.push(packed - half * 2.0 > 0.0)
+        }
+        i = from + m * 2
+        // Between two points off the line lies one on it.
+        let l = Vec.new<[f64; 2]>()
+        for j in 0..m {
+            let (p, q, n) = (pts[(j + m - 1) % m], pts[j], pts[(j + 1) % m])
+            if on[j] {
+                l.push(q)
+                continue
+            }
+            let a: [f64; 2] = if on[(j + m - 1) % m] { p } else { [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0] }
+            let b: [f64; 2] = if on[(j + 1) % m] { n } else { [(q[0] + n[0]) / 2.0, (q[1] + n[1]) / 2.0] }
+            if !on[(j + m - 1) % m] { l.push(a) }
+            for t in [0.2f64, 0.4, 0.6, 0.8] {
+                let u = 1.0 - t
+                l.push([u * u * a[0] + 2.0 * u * t * q[0] + t * t * b[0], u * u * a[1] + 2.0 * u * t * q[1] + t * t * b[1]])
+            }
+        }
+        o.push(l)
+    }
+    o
+}
+/// A word from x on, standing on y.
+fn Font.word(f: Font, text: str, x: f64, y: f64, size: f64, lean: f64 = 0.0) -> Vec<Vec<[f64; 2]>> {
+    let (o, at, before) = (Vec.new<Vec<[f64; 2]>>(), x, 0u32)
+    for b in std.bytes.of_str(text) {
+        let c = b.to_u32()
+        at += f.gap(before, c) * size / f.em
+        for l in f.letter(c, Set { size, lean, x: at, y }) { o.push(l.clone()) }
+        at += f.width(c) * size / f.em
+        before = c
+    }
+    o
+}
+fn Font.long(f: Font, text: str, size: f64) -> f64 {
+    let (o, before) = (0f64, 0u32)
+    for b in std.bytes.of_str(text) {
+        let c = b.to_u32()
+        o += f.gap(before, c) + f.width(c)
+        before = c
+    }
+    o * size / f.em
+}
+
+/// The names round a tyre: one along the top, one along the bottom.
+fn draw_letters(goods: Goods, kind: str, dusty: bool) -> Picture {
+    let (title, sub, ink): (str, str, [f64; 4]) = match kind {
+        "sticky" => ("ROCK GRIP SOFT", "KLT", ink(0x96281e, 0.85))
+        "trail" => ("TRAIL RANGER A/T", "ALL TERRAIN", if dusty { ink(0x685e4e, 0.75) } else { ink(0xe4e0d4, 0.94) })
+        "paddle" => ("DUNE", "SAND ONLY", ink(0xcda046, 0.9))
+        "studs" => ("ICE STUD", "WINTER", ink(0x96bed7, 0.9))
+        "slick" => ("STREET", "SOFT", ink(0xe8be28, 0.95))
+        _ => ("SWAMP KING M/T", "LGRP", ink(0x191714, 0.8))
+    }
+    let (p, f, mud, px) = (Paper.new(512, 512), Font.from(goods), kind == "mud", 256.0f64 / 27.5)
+    if kind == "slick" { p.circle(18.1 * px, 11.0, ink) }
+    if kind == "studs" || kind == "sticky" { p.circle(17.9 * px, 4.0, ink) }
+    let (size, out): (f64, f64) = if mud { (46.0, 178.0) } else { (52.0, 20.0 * px * 0.97) }
+    for low in [false, true] {
+        let letters = std.bytes.of_str(if low { sub.clone() } else { title.clone() })
+        let (a, gap): (f64, f64) = (if low { PI } else { 0.0 }, if low && mud { 0.15 } else { 0.135 })
+        for i in 0..letters.len() {
+            let c = letters[i].to_u32()
+            p.fill(f.letter(c, Set { size, dx: -f.width(c) * size / f.em / 2.0, dy: -out, turn: a + (i.to_f64() - (letters.len().to_f64() - 1.0) / 2.0) * gap, x: 256.0, y: 256.0 }), ink)
+        }
+    }
+    p.picture()
+}
+/// The battery's wrap.
+fn draw_wrap(goods: Goods) -> Picture {
+    let (p, f) = (Paper.new(512, 160), Font.from(goods))
+    p.rect(0.0, 0.0, 512.0, 160.0, ink(0xd9cf1c))
+    p.rect(0.0, 0.0, 512.0, 14.0, ink(0x1b1b18))
+    p.rect(0.0, 146.0, 512.0, 14.0, ink(0x1b1b18))
+    p.rect(0.0, 14.0, 40.0, 132.0, ink(0xb9b9b4))
+    let name = f.word("R-LINE", 54.0, 104.0, 74.0, 0.25)
+    p.fill(stroked(name, 9.0), ink(0x161613))
+    p.fill(name, ink(0xf3f1e4))
+    p.fill(f.word("550mAh", 330.0, 74.0, 40.0), ink(0x161613))
+    p.fill(f.word("95C  7.4V", 330.0, 118.0, 40.0), ink(0x161613))
+    p.picture()
+}
+/// The word on the truggy's chassis.
+fn draw_word(goods: Goods) -> Picture {
+    let (p, f) = (Paper.new(256, 64), Font.from(goods))
+    p.fill(f.word("TRAIL 24", 128.0 - f.long("TRAIL 24", 50.0) / 2.0, 34.0 + MIDDLE * 50.0, 50.0), ink(0xe8e8e4))
+    p.picture()
+}
+/// How far below the middle of a line its letters stand, for each em. The browser rounds it to whole dots.
+const MIDDLE: f64 = 0.34

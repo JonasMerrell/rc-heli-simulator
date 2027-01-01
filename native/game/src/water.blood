@@ -1,0 +1,756 @@
+/// Water for the miniature landscape: lakes, brooks, rapids and falls, seen from a hand's width away.
+///
+/// The surface is a mesh on the grid of the river map. Everything finer than the 2 cm of that grid comes from a few small
+/// tiles that are drawn once at the start: ripples, standing waves, foam and the net of light on the bed. Around the truck a
+/// small wave tank runs along. The picture of the ground is copied just before the water is drawn, so the water can bend it,
+/// darken it by the way the light really went, and mirror it.
+///
+/// Falls: walk along the lip from a to b, looking from above with x to the right and z towards you. The water leaves to
+/// your right.
+namespace crawler
+
+const GRAVITY: f64 = 9.81
+/// The wave tank: metres wide, dots wide, seconds a step.
+const POOL: f64 = 2.4
+const POOL_N: i32 = 512
+const TICK: f64 = 1.0 / 120.0
+const SILT: i32 = 256
+const SKIP: f64 = 0.04
+
+@derive(Copy)
+pub struct Fall { a: [f64; 2], b: [f64; 2], top: f64, bottom: f64, amount: f64, long: f64, drop: f64, v0: f64, t: f64, dx: f64, dz: f64, ox: f64, oz: f64 }
+fn Fall.of(a: [f64; 2], b: [f64; 2], top: f64, bottom: f64, amount: f64) -> Fall {
+    let (dx, dz) = (b[0] - a[0], b[1] - a[1])
+    let l = std.f64.sqrt(dx * dx + dz * dz)
+    let long = if l > 0.0 { l } else { 0.001 }
+    let drop = if top - bottom > 0.01 { top - bottom } else { 0.01 }
+    let v0 = 0.24 + 0.2 * bounded(amount, 0.0, 1.5)
+    Fall { a, b, top, bottom, amount, long, drop, v0, t: std.f64.sqrt(2.0 * drop / GRAVITY), dx: dx / long, dz: dz / long, ox: -dz / long, oz: dx / long }
+}
+/// Across the lip and beyond it.
+fn Fall.from_lip(f: Fall, x: f64, z: f64) -> (f64, f64) { ((x - f.a[0]) * f.dx + (z - f.a[1]) * f.dz, (x - f.a[0]) * f.ox + (z - f.a[1]) * f.oz) }
+fn past(falls: [Fall], x: f64, z: f64) -> Option<(f64, Fall)> {
+    let best: Option<(f64, Fall)> = .None
+    for f in falls {
+        let (u, v) = f.from_lip(x, z)
+        if u > -0.06 && u < f.long + 0.06 && std.f64.abs(v) < 0.09 && (if best is .Some(b) { std.f64.abs(v) < std.f64.abs(b.0) } else { true }) { best = .Some((v, f)) }
+    }
+    best
+}
+
+@derive(Copy)
+struct Patch { array: u32, n: i32, wide: bool, ball: [f64; 4], whole: i32 }
+@derive(Copy)
+struct Hub { was: heli.Vec3, now: heli.Vec3, deep: f64, had: bool, amp: f64 }
+struct TankStep { shift: [f64; 2], pool: [f64; 2], knock: [f32; 64], from: [f32; 64] }
+@derive(Copy)
+struct Ring { x: f64, z: f64, wide: f64, high: f64, foam: f64 }
+
+/// What a truck does to the water.
+@derive(Copy)
+pub struct Wading { at: heli.Vec3, speed: f64 = 0.0, slip: f64 = 0.0, tyre: f64 = 0.032, wheels: [heli.Vec3; 4], here: bool = false }
+
+pub struct Water {
+    w: u64, h: u64, x: f64, z: f64
+    level: Vec<f32>, deep: Vec<f32>, wet: Vec<u8>, murk: Vec<f32>
+    pub base: f64
+    pub sea: f64
+    falls: Vec<Fall>
+    grid: u32, tint: u32, mark: u32, tide: u32
+    ripple: u32, ridge: u32, foam: u32, net: u32
+    tank_a: Sheet, tank_b: Sheet, slopes: Sheet, silt_a: Sheet, silt_b: Sheet
+    swing: Program, drift: Program, slope: Program, knock_at: i32, from_at: i32, stir_at: i32
+    empty: u32
+    patches: Vec<Patch>, sheets: Vec<Patch>, drops: Vec<Patch>, mists: Vec<Patch>
+    /// 0 low, 1 medium, 2 high.
+    pub fine: u64
+    surface: u64, sheet: u64, spray: u64, mist: u64
+    hubs: [Hub; 4]
+    steps: Vec<TankStep>, stir: [f32; 16], slide: [f64; 2]
+    rings: Vec<Ring>
+    placed: bool, ox: f64, oz: f64
+    pool: [f64; 2], on: bool
+    beat: f64, still: f64, turn: u64, dice: u64
+}
+
+fn tile(size: i32, inside: u32, aniso: f32) -> Sheet needs { Gl } {
+    let s = Sheet.new(size, size, inside, levels(size.to_u64(), size.to_u64()))
+    bind(15, FLAT, s.texture)
+    options(FLAT, MIPS, LINEAR, REPEAT)
+    Gl.texture_measure(FLAT, 0x84FE, aniso)
+    s
+}
+/// Numbers by chance, the same ones as in the browser version.
+struct Dice { seed: u64 }
+fn Dice.next(mut d: Dice) -> f64 { d.seed = (d.seed * 1664525 + 1013904223) & 0xFFFFFFFF; d.seed.to_f64() / 4294967296.0 }
+
+struct Bend { tilted: bool, spread: f64, crest: bool }
+/// Waves that fit the tile: red and green the slope, blue the height, alpha the slope squared, for what gets lost with distance.
+fn waves(mut dice: Dice, empty: u32, wide: i32, from: f64, to: f64, how: Bend) -> u32 needs { Gl } fails { Broken } {
+    let v = Vec.new<[f64; 4]>()
+    let s = 0.0f64
+    while v.len() < 56 {
+        let k = from * std.f64.pow(to / from, dice.next())
+        let a = if how.tilted { let (p, q, r) = (dice.next(), dice.next(), dice.next()); (p + q + r - 1.5) * how.spread } else { dice.next() * 6.2832 }
+        let (x, y) = (std.f64.floor(k * std.f64.cos(a) + 0.5), std.f64.floor(k * std.f64.sin(a) + 0.5))
+        if x == 0.0 && y == 0.0 { continue }
+        let e = std.f64.pow(std.f64.sqrt(x * x + y * y) / from, -0.35)
+        v.push([x, y, dice.next() * 6.2832, e])
+        s += e * e / 2.0
+    }
+    let flat = Vec.with_capacity<f32>(224)
+    for q in v { flat.push(q[0].to_f32()); flat.push(q[1].to_f32()); flat.push(q[2].to_f32()); flat.push((q[3] / (std.f64.sqrt(s) * 6.2832 * std.f64.sqrt(q[0] * q[0] + q[1] * q[1]))).to_f32()) }
+    let crest = if how.crest { "float s = 1. + 9. * o.z; o.xy *= clamp(s, .35, 2.2);" } else { "" }
+    let p = Program.make("$HEAD$FULL_VERT", WAVES.replace("//@crest", crest).replace("//@head", HEAD))?
+    let t = tile(wide, RGBA16F, 3.0)
+    Gl.use_program(p.id)
+    Gl.set_vec4s(p.at("W"), 56, flat)
+    t.open()
+    Gl.bind_array(empty)
+    Gl.draw(TRIANGLES, 0, 3)
+    Gl.drop_program(p.id)
+    bind(15, FLAT, t.texture)
+    Gl.mipmap(FLAT)
+    t.texture
+}
+const WAVES: str = r#"//@head
+layout(location = 0) out vec4 o_; in vec2 uv0; uniform vec4 W[56]; void main(){ vec3 o = vec3(0.); for (int i = 0; i < 56; i++) { float a = 6.2831853 * dot(W[i].xy, uv0) + W[i].z; o += W[i].w * vec3(-6.2831853 * W[i].xy * sin(a), cos(a)); }
+//@crest
+o_ = vec4(o, dot(o.xy, o.xy)); }
+"#
+/// The net of light on the bed: rays through a wavy surface, gathered where they land.
+const RAYS_VERT: str = r#"
+uniform sampler2D src; void main(){ vec2 p = (vec2(gl_VertexID % 700, gl_VertexID / 700) + .5) / 700.; p -= textureLod(src, p, 0.).xy * .038; gl_Position = vec4(fract(p) * 2. - 1., 0., 1.); gl_PointSize = 3.; }
+"#
+const RAYS_FRAG: str = "layout(location = 0) out vec4 o; void main(){ o = vec4(.05944); }"
+const SURFACE_VERT_DECL: str = "layout(location = 3) in vec4 shade; layout(location = 4) in vec2 lean; layout(location = 10) in float cut; out vec3 vBaked; out vec3 vAt; out vec2 vLean; out float vCut;"
+const SURFACE_VERT_MAIN: str = "vBaked = shade.rgb; vLean = lean; vCut = cut; worldNormal = vec3(0., 1., 0.); worldPosition.y += wLift(worldPosition.xz); shadowPosition = worldPosition; vAt = worldPosition.xyz;"
+const SHEET_VERT_DECL: str = "layout(location = 3) in vec4 shade; layout(location = 4) in vec4 run; layout(location = 5) in vec3 away; layout(location = 10) in float strong; out vec3 vBaked; out float vWide; out vec4 vRun; out vec3 vSide; out float vStrong; uniform sampler2D wRipple;"
+const DROP_DECL: str = "in vec2 vSpot; in float vFade; in float vDice;"
+const MIST_DECL: str = "uniform sampler2D wFoam; uniform highp sampler2D wDepth; float wFar(float d){ return projectionMatrix[3][2] / (d * 2. - 1. + projectionMatrix[2][2]); }\n#define wPx screen.xy\n"
+
+fn floats(at: u32, n: i32, v: [f32]) needs { Gl } { Gl.bind_buffer(ARRAY, new_buffer()); Gl.fill_f32(ARRAY, size(v.len() * 4), v, STATIC); attribute(at, n, F32, false, 0, 0) }
+/// A ball around these corners.
+fn ball_of(p: [f32], room: f64) -> [f64; 4] {
+    let (lo, hi): ([f64; 3], [f64; 3]) = ([1e9, 1e9, 1e9], [-1e9, -1e9, -1e9])
+    for i in 0..p.len() { let v = p[i].to_f64(); let k = i % 3; if v < lo[k] { lo[k] = v }; if v > hi[k] { hi[k] = v } }
+    let m = v3((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0)
+    let r = 0.0f64
+    for i in 0..p.len() / 3 { let d = far(m, v3(p[i * 3].to_f64(), p[i * 3 + 1].to_f64(), p[i * 3 + 2].to_f64())); if d > r { r = d } }
+    [m.x, m.y, m.z, r + room]
+}
+
+/// The neighbours of a cell of a grid, none where it ends.
+fn least(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+fn beside(i: u64, w: u64, n: u64) -> [Option<u64>; 4] {
+    let x = i % w
+    [if x > 0 { .Some(i - 1) } else { .None }, if x + 1 < w { .Some(i + 1) } else { .None }, if i >= w { .Some(i - w) } else { .None }, if i + w < n { .Some(i + w) } else { .None }]
+}
+fn close(level: [f32], wet: [u8], i: u64, j: u64) -> bool { wet[j] != 0 && std.f64.abs((level[j] - level[i]).to_f64()) < SKIP }
+fn soften(mut a: Vec<f32>, times: u64, list: [u64], level: [f32], wet: [u8], w: u64) {
+    for _k in 0..times {
+        let b = a.clone()
+        for i in list {
+            let (s, m) = (b[i].to_f64(), 1.0f64)
+            for q in beside(i, w, level.len()) { if q is .Some(j) { if close(level, wet, i, j) { s += b[j].to_f64(); m += 1.0 } } }
+            a[i] = (s / m).to_f32()
+        }
+    }
+}
+fn byte_of(x: f64) -> u8 { bounded(x, 0.0, 255.0).to_u8() }
+
+pub fn Water.build(land: Land, move falls: Vec<Fall>, sea: f64) -> Water needs { Gl } fails { Broken } {
+    let (w, h, cell) = (land.w2, land.h2, 0.02f64)
+    let n = w * h
+    // The map, once more, with what can be worked out ahead.
+    let wet = Vec.filled<u8>(n, 0)
+    let list = Vec.new<u64>()
+    let (low, high) = (1e9f64, -1e9f64)
+    for i in 0..n { if land.level[i] != -32768 { wet[i] = 1; list.push(i); let y = land.level[i].to_f64() * land.unit; if y < low { low = y }; if y > high { high = y } } }
+    let base = if list.len() > 0 { (low + high) / 2.0 } else { 0.0 }
+    let level = Vec.filled<f32>(n, base.to_f32())
+    let deep = Vec.filled<f32>(n, -0.5)
+    let flow = Vec.filled<[f32; 2]>(n, [0.0, 0.0])
+    for i in list {
+        level[i] = (land.level[i].to_f64() * land.unit).to_f32()
+        let d = (land.level[i].to_f64() - land.ground[i].to_f64()) * land.unit
+        deep[i] = (if d > -0.06 { d } else { -0.06 }).to_f32()
+        flow[i] = [i8_at(land.flow, i).to_f32() / 60.0, i8_at(land.flow, n + i).to_f32() / 60.0]
+    }
+    // The level goes on a little way beyond the edge, so that the ground there knows how high the water is.
+    let done = wet.clone()
+    let front = list.clone()
+    for _r in 0..8u64 {
+        let next = Vec.new<u64>()
+        for i in front { for q in beside(i, w, n) { if q is .Some(j) { if done[j] == 0 { done[j] = 1; next.push(j) } } } }
+        let put = Vec.with_capacity<[f64; 2]>(next.len())
+        for j in next {
+            let (s, k, e) = (0.0f64, 0.0f64, 0.0f64)
+            let (x, y) = ((j % w).to_i64(), (j / w).to_i64())
+            for b in y - 1..y + 2 { for a in x - 1..x + 2 {
+                if a < 0 || b < 0 || a >= w.to_i64() || b >= h.to_i64() { continue }
+                let q = b.to_u64() * w + a.to_u64()
+                if done[q] != 2 && wet[q] == 0 { continue }
+                s += level[q].to_f64()
+                e += deep[q].to_f64()
+                k += 1.0
+            } }
+            put.push(if k > 0.0 { [s / k, (if e / k < -0.05 { e / k } else { -0.05 }) - 0.03] } else { [base, -0.5] })
+        }
+        for k in 0..next.len() { level[next[k]] = put[k][0].to_f32(); deep[next[k]] = put[k][1].to_f32() }
+        for j in next { done[j] = 2 }
+        front = next
+    }
+    let lean = Vec.filled<[f32; 2]>(n, [0.0, 0.0])
+    let (wild, foot, foam, murk) = (Vec.filled<f32>(n, 0.0), Vec.filled<f32>(n, 0.0), Vec.filled<f32>(n, 0.0), Vec.filled<f32>(n, 0.0))
+    for i in list {
+        let q = beside(i, w, n)
+        for k in 0..2u64 {
+            let a: Option<f64> = if q[k * 2] is .Some(j) { if close(level, wet, i, j) { .Some((level[j] - level[i]).to_f64()) } else { .None } } else { .None }
+            let b: Option<f64> = if q[k * 2 + 1] is .Some(j) { if close(level, wet, i, j) { .Some((level[j] - level[i]).to_f64()) } else { .None } } else { .None }
+            lean[i][k] = (match (a, b) { (.Some(p), .Some(r)) => (r - p) / 2.0 / cell, (.Some(p), .None) => -p / cell, (.None, .Some(r)) => r / cell, _ => 0.0 }).to_f32()
+        }
+    }
+        for f in falls {
+        let (land_at, r) = (f.v0 * f.t, 0.026 + 0.018 * least(f.amount, 1.5))
+        let (x0, x1) = (least(f.a[0], f.b[0]) - 0.3, -least(-f.a[0], -f.b[0]) + 0.3)
+        let (z0, z1) = (least(f.a[1], f.b[1]) - 0.3, -least(-f.a[1], -f.b[1]) + 0.3)
+        let (wide, tall) = ((w - 1).to_f64(), (h - 1).to_f64())
+        for y in bounded(std.f64.floor((z0 - land.z) / cell), 0.0, tall).to_u64()..bounded((z1 - land.z) / cell, 0.0, tall).to_u64() + 1 {
+            for x in bounded(std.f64.floor((x0 - land.x) / cell), 0.0, wide).to_u64()..bounded((x1 - land.x) / cell, 0.0, wide).to_u64() + 1 {
+                let i = y * w + x
+                if wet[i] == 0 || std.f64.abs(level[i].to_f64() - f.bottom) > 0.05 { continue }
+                let (u, v0) = f.from_lip(land.x + x.to_f64() * cell, land.z + y.to_f64() * cell)
+                let v = v0 - land_at
+                let side = -least(least(u, f.long - u), 0.0)
+                let d2 = side * side + v * v
+                let (a, b) = (std.f64.exp(-d2 / (r * r) / 2.0).to_f32(), (0.8 * std.f64.exp(-d2 / (r * r) / 1.2)).to_f32())
+                if a > foot[i] { foot[i] = a }
+                if b > wild[i] { wild[i] = b }
+            }
+        }
+    }
+    let source = Vec.filled<f32>(n, 0.0)
+    for i in list {
+        let v = std.f64.hypot(flow[i][0].to_f64(), flow[i][1].to_f64())
+        let grade = std.f64.hypot(lean[i][0].to_f64(), lean[i][1].to_f64())
+        let d = deep[i].to_f64()
+        let rough = 0.55 * soft(0.35, 0.9, v) + 0.7 * soft(0.07, 0.32, grade)
+        wild[i] = bounded(-least(-wild[i].to_f64(), -rough), 0.0, 1.0).to_f32()
+        let stony = if v > 0.12 && d < 0.012 && d > -0.012 { soft(0.12, 0.45, v) * 0.8 } else { 0.0 }
+        source[i] = (2.2 * soft(0.55, 0.95, v) + 3.2 * soft(0.1, 0.32, grade) * soft(0.1, 0.4, v) + stony + 3.6 * foot[i].to_f64()).to_f32()
+        if past(falls, land.x + (i % w).to_f64() * cell, land.z + (i / w).to_f64() * cell) is .Some(q) { if std.f64.abs(q.0) < 0.05 && level[i].to_f64() > (q.1.top + q.1.bottom) / 2.0 { source[i] *= 0.2; wild[i] *= 0.5 } }
+        murk[i] = (0.16 + 0.42 * (1.0 - soft(0.02, 0.16, v)) * (1.0 - soft(0.03, 0.09, d))).to_f32()
+    }
+    // Foam drifts downstream while it dies away; run that until it no longer changes.
+    let was = Vec.filled<f32>(n, 0.0)
+    let now = Vec.filled<f32>(n, 0.0)
+    let fade = std.f64.exp(-0.05 / 0.9).to_f32()
+    // Where each cell's foam comes from.
+    let from = Vec.with_capacity<(u64, f32, f32)>(list.len())
+    for i in list {
+        let (x, y) = ((i % w).to_f64() - flow[i][0].to_f64() * 0.05 / cell, (i / w).to_f64() - flow[i][1].to_f64() * 0.05 / cell)
+        let (a, b) = (bounded(std.f64.floor(x), 0.0, (w - 2).to_f64()), bounded(std.f64.floor(y), 0.0, (h - 2).to_f64()))
+        from.push((b.to_u64() * w + a.to_u64(), bounded(x - a, 0.0, 1.0).to_f32(), bounded(y - b, 0.0, 1.0).to_f32()))
+    }
+    for _k in 0..64u64 {
+        for m in 0..list.len() {
+            let (q, u, v) = from[m]
+            now[list[m]] = (was[q] * (1.0 - u) * (1.0 - v) + was[q + 1] * u * (1.0 - v) + was[q + w] * (1.0 - u) * v + was[q + w + 1] * u * v) * fade + source[list[m]] * 0.05
+        }
+        std.mem.swap(mut was, mut now)
+    }
+    for i in list { foam[i] = (1.0 - std.f64.exp(-was[i].to_f64() * 0.85)).to_f32() }
+    soften(mut foam, 2, list, level, wet, w)
+    soften(mut wild, 3, list, level, wet, w)
+    soften(mut murk, 12, list, level, wet, w)
+
+    let halves = Vec.with_capacity<u16>(n * 4)
+    let (tints, marks) = (Vec.with_capacity<u8>(n * 4), Vec.with_capacity<u8>(n * 4))
+    for i in 0..n {
+        halves.push(half(level[i].to_f64() - base)); halves.push(half(deep[i].to_f64())); halves.push(half(flow[i][0].to_f64())); halves.push(half(flow[i][1].to_f64()))
+        tints.push(land.light[i * 4]); tints.push(land.light[i * 4 + 1]); tints.push(land.light[i * 4 + 2]); tints.push(byte_of(foam[i].to_f64() * 255.0))
+        marks.push(byte_of(murk[i].to_f64() * 255.0)); marks.push(byte_of(wild[i].to_f64() * 255.0)); marks.push(byte_of(foot[i].to_f64() * 255.0)); marks.push(255)
+    }
+    let grid = new_texture()
+    bind(15, FLAT, grid)
+    Gl.storage(FLAT, 1, RGBA16F, w.to_i32(), h.to_i32())
+    Gl.part_u16(FLAT, 0, 0, 0, w.to_i32(), h.to_i32(), RGBA, HALF, halves)
+    options(FLAT, LINEAR, LINEAR, CLAMP)
+    let (tint, mark) = (bytes_texture(w, h, tints), bytes_texture(w, h, marks))
+
+    // Small tiles, drawn once.
+    let empty = new_array()
+    let dice = Dice { seed: 7 }
+    Gl.disable(DEPTH_TEST)
+    Gl.disable(CULLING)
+    Gl.disable(BLENDING)
+    let ripple = waves(mut dice, empty, 512, 3.0, 22.0, Bend { tilted: false, spread: 0.0, crest: false })?
+    let ridge = waves(mut dice, empty, 256, 3.0, 9.0, Bend { tilted: true, spread: 0.9, crest: true })?
+    let lens = waves(mut dice, empty, 256, 2.0, 7.0, Bend { tilted: false, spread: 0.0, crest: false })?
+    let lace = tile(512, RGBA8, 4.0)
+    let p = Program.make("$HEAD$FULL_VERT", "${HEAD}layout(location = 0) out vec4 pc_fragColor; in vec2 uv0;$NOISE$LACE")?
+    Gl.use_program(p.id)
+    lace.open()
+    Gl.bind_array(empty)
+    Gl.draw(TRIANGLES, 0, 3)
+    Gl.drop_program(p.id)
+    bind(15, FLAT, lace.texture)
+    Gl.mipmap(FLAT)
+    let net = tile(512, RGBA16F, 8.0)
+    let rays = Program.make("$HEAD$RAYS_VERT", "$HEAD$RAYS_FRAG")?
+    Gl.use_program(rays.id)
+    bind(0, FLAT, lens)
+    net.open()
+    Gl.clear_color(0.0, 0.0, 0.0, 0.0)
+    Gl.clear(COLOR_BIT)
+    Gl.enable(BLENDING)
+    Gl.blend(1, 1)
+    Gl.draw(0, 0, 490000)
+    Gl.disable(BLENDING)
+    Gl.drop_program(rays.id)
+    bind(15, FLAT, net.texture)
+    Gl.mipmap(FLAT)
+
+    // The wave tank.
+    let tank = { let t = [net; 5]; for i in 0..5u64 { let s = if i < 3 { POOL_N } else { SILT }; t[i] = Sheet.new(s, s, RGBA16F, 1); t[i].open(); Gl.clear(COLOR_BIT) }; t }
+    let swing = Program.make("$HEAD$FULL_VERT", "$HEAD${TANK_STEP.replace("//@read", WATER_READ)}")?
+    let drift = Program.make("$HEAD$FULL_VERT", "$HEAD$WATER_READ$SILT_STEP")?
+    let slope = Program.make("$HEAD$FULL_VERT", "$HEAD$TANK_SLOPES")?
+    let (knock_at, from_at, stir_at) = (swing.at("knock"), swing.at("from"), drift.at("stir"))
+
+    // The surface.
+    let patches = Vec.new<Patch>()
+    let (cy, cx): (u64, u64) = (0, 0)
+    while cy < h - 1 {
+        cx = 0
+        while cx < w - 1 {
+            let c = Corners { p: Vec.new<f32>(), s: Vec.new<f32>(), c: Vec.new<u8>(), k: Vec.new<f32>(), i: Vec.new<u32>(), seen: Map.new<u64, u32>() }
+            for y in cy..std.num.min(h - 1, cy + 64) { for x in cx..std.num.min(w - 1, cx + 64) {
+                let i = y * w + x
+                let q: [u64; 4] = [i, i + 1, i + w, i + w + 1]
+                let (all, dry, top, bottom) = (true, true, -1e9f64, 1e9f64)
+                for j in q { if wet[j] == 0 { all = false }; if deep[j].to_f64() >= -0.03 { dry = false }; let l = level[j].to_f64(); if l > top { top = l }; if l < bottom { bottom = l } }
+                if !all || dry { continue }
+                let e: [u32; 4] = [0; 4]
+                let put = { let u: [f64; 4] = [0.0; 4]; for k in 0..4u64 { u[k] = level[q[k]].to_f64() }; u }
+                let falling: Option<(f64, Fall)> = if top - bottom < SKIP { .None } else { past(falls, land.x + (x.to_f64() + 0.5) * cell, land.z + (y.to_f64() + 0.5) * cell) }
+                if falling is .Some(at) {
+                    // Over the lip: the upper water goes on level and is cut off along the lip, the lower water goes on under it.
+                    let mid = (top + bottom) / 2.0
+                    for k in 0..4u64 { let j = q[k]; e[k] = c.corner(land, lean, j, if put[k] > mid { put[k] } else { top }, at.1.from_lip(land.x + (j % w).to_f64() * cell, land.z + (j / w).to_f64() * cell).1, true) }
+                    c.four(e)
+                    for k in 0..4u64 { e[k] = c.corner(land, lean, q[k], if put[k] > mid { bottom } else { put[k] }, -1.0, true) }
+                    c.four(e)
+                } else if top - bottom < 0.12 {
+                    for k in 0..4u64 { e[k] = c.corner(land, lean, q[k], put[k], -1.0, false) }
+                    c.four(e)
+                }
+            } }
+            if c.i.len() > 0 {
+                let array = new_array()
+                Gl.bind_array(array)
+                floats(0, 3, c.p)
+                floats(4, 2, c.s)
+                floats(10, 1, c.k)
+                load_u8(c.c)
+                attribute(3, 4, U8, true, 4, 0)
+                let wide = load_index(c.i, c.k.len())
+                patches.push(Patch { array, n: c.i.len().to_i32(), wide, ball: ball_of(c.p, 0.03), whole: 0 })
+            }
+            cx += 64
+        }
+        cy += 64
+    }
+
+    let (sheets, drops, mists) = (Vec.new<Patch>(), Vec.new<Patch>(), Vec.new<Patch>())
+    for f in falls {
+        let (mx, mz) = (f.a[0] + f.dx * f.long / 2.0, f.a[1] + f.dz * f.long / 2.0)
+        let out = f.v0 * f.t + 0.05
+        let up = light_near(land, level, wet, mx - f.ox * 0.05, mz - f.oz * 0.05, f.top)
+        let down = light_near(land, level, wet, mx + f.ox * out, mz + f.oz * out, f.bottom)
+        sheets.push(f.hang(up, down))
+        let c = v3(mx + f.ox * f.v0 * f.t, (f.top + f.bottom) / 2.0, mz + f.oz * f.v0 * f.t)
+        let ball: [f64; 4] = [c.x, c.y, c.z, f.long / 2.0 + f.drop / 2.0 + 0.3]
+        let many = bounded(std.f64.floor(f.long * (0.4 + f.drop) * 1500.0 * (0.4 + 0.6 * f.amount) + 0.5), 60.0, 700.0)
+        drops.push(Patch { array: f.spray(mut dice, many.to_u64(), false, down), n: 6, wide: false, ball, whole: many.to_i32() })
+        let some = bounded(std.f64.floor(f.long * 55.0 + 0.5), 10.0, 40.0)
+        mists.push(Patch { array: f.spray(mut dice, some.to_u64(), true, down), n: 6, wide: false, ball, whole: some.to_i32() })
+    }
+    let tide = tide_map(w, h, list, wet, level, deep, sea)
+    Gl.bind_array(0)
+    let o = v3(0.0, 0.0, 0.0)
+    Water {
+        w, h, x: land.x, z: land.z, level, deep, wet, murk, base, sea, falls, grid, tint, mark, tide, ripple, ridge, foam: lace.texture, net: net.texture,
+        tank_a: tank[0], tank_b: tank[1], slopes: tank[2], silt_a: tank[3], silt_b: tank[4], swing, drift, slope, knock_at, from_at, stir_at, empty, patches, sheets, drops, mists,
+        fine: 9, surface: 0, sheet: 0, spray: 0, mist: 0, hubs: [Hub { was: o, now: o, deep: 0.0, had: false, amp: 0.0 }; 4], steps: Vec.new<TankStep>(), stir: [0.0; 16], slide: [0.0, 0.0], rings: Vec.new<Ring>(),
+        placed: false, ox: 0.0, oz: 0.0, pool: [-POOL / 2.0, -POOL / 2.0], on: false, beat: 0.0, still: 0.0, turn: 0, dice: 99,
+    }
+}
+fn bytes_texture(w: u64, h: u64, v: [u8]) -> u32 needs { Gl } {
+    let t = new_texture()
+    bind(15, FLAT, t)
+    Gl.storage(FLAT, 1, RGBA8, w.to_i32(), h.to_i32())
+    Gl.part(FLAT, 0, 0, 0, w.to_i32(), h.to_i32(), RGBA, U8, v)
+    options(FLAT, LINEAR, LINEAR, CLAMP)
+    t
+}
+
+struct Corners { p: Vec<f32>, s: Vec<f32>, c: Vec<u8>, k: Vec<f32>, i: Vec<u32>, seen: Map<u64, u32> }
+fn Corners.corner(mut c: Corners, land: Land, lean: [[f32; 2]], i: u64, y: f64, cut: f64, own: bool) -> u32 {
+    if !own { if c.seen.lookup(i) is .Some(k) { return k } }
+    let k = c.k.len().to_u32()
+    c.p.push((land.x + (i % land.w2).to_f64() * 0.02).to_f32())
+    c.p.push(y.to_f32())
+    c.p.push((land.z + (i / land.w2).to_f64() * 0.02).to_f32())
+    c.s.push(lean[i][0])
+    c.s.push(lean[i][1])
+    for q in 0..3u64 { c.c.push(land.light[i * 4 + q]) }
+    c.c.push(255)
+    c.k.push(cut.to_f32())
+    if !own { c.seen.insert(i, k) }
+    k
+}
+fn Corners.four(mut c: Corners, v: [u32; 4]) { for k in [0u64, 2, 1, 1, 2, 3] { c.i.push(v[k]) } }
+
+/// How light it is around water at a height.
+fn light_near(land: Land, level: [f32], wet: [u8], x: f64, z: f64, y: f64) -> [f64; 3] {
+    let (wide, tall) = (land.w2.to_f64() - 1.0, land.h2.to_f64() - 1.0)
+    let p = bounded(std.f64.floor((x - land.x) / 0.02 + 0.5), 0.0, wide)
+    let q = bounded(std.f64.floor((z - land.z) / 0.02 + 0.5), 0.0, tall)
+    let (best, near) = (0u64, 1e9f64)
+    for j in -4..5i64 { for i in -4..5i64 {
+        let k = bounded(q + j.to_f64(), 0.0, tall).to_u64() * land.w2 + bounded(p + i.to_f64(), 0.0, wide).to_u64()
+        let d = (i * i + j * j).to_f64() + (if wet[k] != 0 { 0.0 } else { 200.0 }) + std.f64.abs(level[k].to_f64() - y) * 300.0
+        if d < near { near = d; best = k }
+    } }
+    [land.light[best * 4].to_f64(), land.light[best * 4 + 1].to_f64(), land.light[best * 4 + 2].to_f64()]
+}
+
+/// The sheet of a fall: three layers from a little before the lip to the foot.
+fn Fall.hang(f: Fall, up: [f64; 3], down: [f64; 3]) -> Patch needs { Gl } {
+    let ns = { let n = std.f64.ceil(f.long / 0.012); (if n > 3.0 { n } else { 3.0 }).to_u64() }
+    let nt: u64 = 26
+    let (p, d, r, a, q, c, ix) = (Vec.new<f32>(), Vec.new<f32>(), Vec.new<f32>(), Vec.new<f32>(), Vec.new<f32>(), Vec.new<u8>(), Vec.new<u32>())
+    for layer in 0..3u64 {
+        let l = layer.to_f64()
+        let b0 = q.len().to_u32()
+        for i in 0..ns + 1 {
+            let s = f.long * i.to_f64() / ns.to_f64()
+            let thick = 0.5 + 0.25 * std.f64.sin(s * 41.0 + l * 2.1 + f.a[0] * 9.0) + 0.25 * std.f64.sin(s * 87.0 + l * 4.3 + f.a[1] * 7.0)
+            let v = f.v0 * (0.82 + 0.16 * l + 0.22 * (thick - 0.5))
+            for j in 0..nt + 1 {
+                let k = j.to_f64() / nt.to_f64()
+                let t = if k < 0.12 { -0.09 * (1.0 - k / 0.12) } else { f.t * std.f64.sqrt((k - 0.12) / 0.88) * 1.01 }
+                let pinch = if t > 0.0 { 1.0 - 0.10 * std.f64.pow(t / f.t, 1.5) } else { 1.0 }
+                let along = f.long / 2.0 + (s - f.long / 2.0) * pinch
+                let out = (if t > 0.0 { v } else { f.v0 }) * t
+                add(mut p, [(f.a[0] + f.dx * along + f.ox * out).to_f32(), (f.top + 0.002 - (if t > 0.0 { GRAVITY * t * t / 2.0 } else { 0.0 }) + l * 0.0006).to_f32(), (f.a[1] + f.dz * along + f.oz * out).to_f32()])
+                let vy = if t > 0.0 { GRAVITY * t } else { 0.0 }
+                let m = std.f64.hypot(v, vy)
+                add(mut d, [(f.ox * vy / m).to_f32(), (v / m).to_f32(), (f.oz * vy / m).to_f32()])
+                add(mut r, [s.to_f32(), t.to_f32(), (t / f.t).to_f32(), l.to_f32()])
+                add(mut a, [f.long.to_f32(), f.ox.to_f32(), f.oz.to_f32()])
+                q.push((f.amount * (0.55 + 0.5 * thick)).to_f32())
+                let g = bounded(t / f.t, 0.0, 1.0)
+                for e in 0..3u64 { c.push(byte_of(up[e] + (down[e] - up[e]) * g)) }
+                c.push(255)
+                if i < ns && j < nt { let o = b0 + (i * (nt + 1) + j).to_u32(); let w = nt.to_u32(); for e in [o, o + 1, o + w + 2, o, o + w + 2, o + w + 1] { ix.push(e) } }
+            }
+        }
+    }
+    let array = new_array()
+    Gl.bind_array(array)
+    floats(0, 3, p)
+    floats(1, 3, d)
+    floats(4, 4, r)
+    floats(5, 3, a)
+    floats(10, 1, q)
+    load_u8(c)
+    attribute(3, 4, U8, true, 4, 0)
+    let wide = load_index(ix, q.len())
+    Patch { array, n: ix.len().to_i32(), wide, ball: ball_of(p, 0.03), whole: ix.len().to_i32() }
+}
+/// Drops that tear off the sheet, drops that jump up from the foot, and mist. All of it follows from a number per drop and
+/// the time, so nothing has to be kept or sent to the graphics chip.
+fn Fall.spray(f: Fall, mut dice: Dice, count: u64, mist: bool, light: [f64; 3]) -> u32 needs { Gl } {
+    let (v, c) = (Vec.new<f32>(), Vec.new<u8>())
+    for i in 0..count {
+        let k = if mist { 2.0f32 } else if i % 5 < 3 { 0.0f32 } else { 1.0f32 }
+        let amount = if f.amount < 1.4 { f.amount } else { 1.4 }
+        add(mut v, [f.a[0].to_f32(), f.a[1].to_f32(), f.dx.to_f32(), f.dz.to_f32(), f.long.to_f32(), f.v0.to_f32(), f.t.to_f32(), amount.to_f32()])
+        for _j in 0..4u64 { v.push(dice.next().to_f32()) }
+        let r = dice.next()
+        add(mut v, [f.top.to_f32(), f.bottom.to_f32(), k, (if mist { 0.05 + 0.05 * r } else { 0.0006 + 0.0011 * r * r }).to_f32()])
+        for e in 0..3u64 { c.push(byte_of(light[e])) }
+        c.push(255)
+    }
+    let array = new_array()
+    Gl.bind_array(array)
+    floats(0, 3, [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, -1.0, 1.0, 0.0, 1.0, 1.0, 0.0])
+    floats(1, 3, [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0])
+    Gl.bind_buffer(ARRAY, new_buffer())
+    Gl.fill_f32(ARRAY, size(v.len() * 4), v, STATIC)
+    for i in 0..4u64 { attribute(6 + i.to_u32(), 4, F32, false, 64, i * 16); Gl.step_attribute(6 + i.to_u32(), 1) }
+    load_u8(c)
+    attribute(3, 4, U8, true, 4, 0)
+    Gl.step_attribute(3, 1)
+    let _ = load_index([0u32, 1, 2, 2, 1, 3], 4)
+    array
+}
+
+/// How far each spot is into a wave of the sea, and how much of the sea reaches it.
+fn tide_map(w: u64, h: u64, list: [u64], wet: [u8], level: [f32], deep: [f32], sea: f64) -> u32 needs { Gl } {
+    let n = w * h
+    let t = Vec.filled<u16>(if sea > 0.0 { n * 4 } else { 4 }, 0)
+    if sea > 0.0 {
+        let r = Vec.with_capacity<f32>(n)
+        for i in 0..n { r.push(if wet[i] != 0 { bounded(deep[i].to_f64(), -0.05, 0.4).to_f32() } else { -0.05 }) }
+        let deepest: Option<u64> = .None
+        for i in list {
+            let (x, y) = (i % w, i / w)
+            if (x < 3 || y < 3 || x > w - 4 || y > h - 4) && deep[i] > 0.04 && (if deepest is .Some(d) { deep[i] > deep[d] } else { true }) { deepest = .Some(i) }
+        }
+        if deepest is .Some(first) {
+            let at = level[first].to_f64()
+            let reach = Vec.filled<u8>(n, 0)
+            let line = Vec.new<u64>()
+            line.push(first)
+            reach[first] = 1
+            while line.len() > 0 {
+                let i = line[line.len() - 1]
+                line.truncate(line.len() - 1)
+                for q in beside(i, w, n) { if q is .Some(j) { if reach[j] == 0 && wet[j] != 0 && std.f64.abs(level[j].to_f64() - at) < 0.004 && deep[j] > -0.03 { reach[j] = 1; line.push(j) } } }
+            }
+            let m = Vec.with_capacity<f32>(n)
+            for x in reach { m.push(if x != 0 { 1.0 } else { 0.0 }) }
+            for _k in 0..3u64 { smear(mut r, w, h, 5) }
+            smear(mut m, w, h, 2)
+            for i in 0..n {
+                let (x, y) = (i % w, i / w)
+                let rim = soft(0.0, 22.0, std.num.min(std.num.min(x, y), std.num.min(w - 1 - x, h - 1 - y)).to_f64())
+                let d = r[i].to_f64() + 0.05
+                t[i * 4] = half(42.0 * std.f64.sqrt(if d > 0.0 { d } else { 0.0 }))
+                t[i * 4 + 1] = half((if reach[i] != 0 { 1.0 } else { m[i].to_f64() }) * rim)
+            }
+        }
+    }
+    let id = new_texture()
+    bind(15, FLAT, id)
+    let (a, b): (i32, i32) = if sea > 0.0 { (w.to_i32(), h.to_i32()) } else { (1, 1) }
+    Gl.storage(FLAT, 1, RGBA16F, a, b)
+    Gl.part_u16(FLAT, 0, 0, 0, a, b, RGBA, HALF, t)
+    options(FLAT, LINEAR, LINEAR, CLAMP)
+    id
+}
+/// Averages over `r` cells to each side, along the rows and then down the columns.
+fn smear(mut a: Vec<f32>, w: u64, h: u64, r: i64) {
+    for way in 0..2u64 {
+        let (s, len, count): (u64, u64, u64) = if way == 0 { (1, w, h) } else { (w, h, w) }
+        let last = len.to_i64() - 1
+        let b = Vec.filled<f32>(len, 0.0)
+        for c in 0..count {
+            let o = if way == 0 { c * w } else { c }
+            let sum = 0.0f64
+            for k in -r..r + 1 { sum += a[o + std.num.max(0, std.num.min(last, k)).to_u64() * s].to_f64() }
+            for k in 0..len {
+                b[k] = (sum / (2 * r + 1).to_f64()).to_f32()
+                sum += a[o + std.num.min(last, k.to_i64() + r + 1).to_u64() * s].to_f64() - a[o + std.num.max(0, k.to_i64() - r).to_u64() * s].to_f64()
+            }
+            for k in 0..len { a[o + k * s] = b[k] }
+        }
+    }
+}
+
+/// 0 low, 1 medium, 2 high: how much the water shows, and what it costs.
+pub fn Water.set_fine(mut w: Water, mut shaders: Shaders, fine: u64) needs { Gl } fails { Broken } {
+    if w.fine == fine { return }
+    w.fine = fine
+    let level = match fine { 0 => "#define PLAIN\n", 1 => "#define TANK\n", _ => "#define FINE\n#define TANK\n#define COPY\n" }
+    let defs = "#define BAKED\n#define QUICK\n$level"
+    let through = "#define TWOSIDED\n#define THROUGH\n$defs"
+    w.surface = shaders.get( "water $fine", solid_vert(level, "$WATER_READ$WATER_STAND$SURFACE_VERT_DECL\n$WATER_LIFT", SURFACE_VERT_MAIN), Own {
+        defs, decl: "$WATER_READ$WATER_STAND$SURFACE_DECL", map: SURFACE_MAIN, rough: "roughnessFactor = wBlur;", normal: "normal = normalize(mat3(viewMatrix) * wUp);",
+        stuff: "material.roughness = max(wBlur, .06); material.specularColor = material.specularColorBlended = vec3(.02);", end: SURFACE_END,
+    })?
+    w.sheet = shaders.get( "fall $fine", solid_vert("", SHEET_VERT_DECL, "vBaked = shade.rgb; ${SHEET_VERT.replace("vec3 transformed = position;", "vec3 transformed = worldPosition.xyz;")} worldPosition.xyz = transformed; shadowPosition = worldPosition;"), Own {
+        defs: through.clone(), decl: SHEET_DECL, map: SHEET_MAIN, rough: "roughnessFactor = .22 + .2 * down;",
+        normal: "{ vec3 t = normalize(mat3(viewMatrix) * vSide); normal = normalize(normal + t * clamp(fine * (.5 + .4 * down), -1.2, 1.2)); }", end: SHEET_END,
+    })?
+    let drop_vert = "layout(location = 3) in vec4 shade; out vec3 vBaked; $DROP_PATH"
+    let put = " worldPosition.xyz = transformed; shadowPosition = worldPosition;"
+    w.spray = shaders.get( "spray $fine", solid_vert("", drop_vert.clone(), "vBaked = shade.rgb; $SPRAY_VERT$put"), Own {
+        defs: through.clone(), decl: DROP_DECL, map: "float dd = dot(vSpot, vSpot); if (dd > 1.) discard; diffuseColor = vec4(1.);", normal: "normal = normalize(vec3(vSpot, sqrt(max(1. - dd, .02))));", end: SPRAY_END,
+    })?
+    w.mist = shaders.get( "mist $fine", solid_vert("", drop_vert.clone(), "vBaked = shade.rgb; $MIST_VERT$put"), Own { defs: through.clone(), decl: "$DROP_DECL$MIST_DECL", map: MIST_MAIN, normal: "normal = vec3(0., 0., 1.);", end: MIST_END })?
+}
+
+fn Water.cell_at(w: Water, x: f64, z: f64) -> Option<u64> {
+    let (a, b) = (round((x - w.x) / 0.02), round((z - w.z) / 0.02))
+    if a < 0 || b < 0 || a >= w.w.to_i64() || b >= w.h.to_i64() { .None } else { .Some(b.to_u64() * w.w + a.to_u64()) }
+}
+fn Water.chance(mut w: Water) -> f64 { w.dice = (w.dice * 1664525 + 1013904223) & 0xFFFFFFFF; w.dice.to_f64() / 4294967296.0 }
+/// A knock on the water: metres wide, metres high, and how much foam it makes.
+pub fn Water.ring(mut w: Water, x: f64, z: f64, wide: f64, high: f64, foam: f64) { if w.rings.len() < 40 { w.rings.push(Ring { x, z, wide, high, foam }) } }
+
+/// Works out what the wave tank has to do in this frame. Nothing is drawn yet.
+pub fn Water.plan(mut w: Water, truck: Wading, dt: f64) {
+    w.steps.clear()
+    if w.fine == 0 { w.on = false; return }
+    let (x, z) = (truck.at.x, truck.at.z)
+    let wide = POOL / POOL_N.to_f64()
+    let (gx, gz) = (std.f64.floor((x - POOL / 2.0) / wide + 0.5), std.f64.floor((z - POOL / 2.0) / wide + 0.5))
+    if !w.placed { w.ox = gx; w.oz = gz; w.placed = true }
+    let any = false
+    for j in 0..17u64 { for i in 0..17u64 { if !any { if w.cell_at(x + (i.to_f64() - 8.0) * 0.15, z + (j.to_f64() - 8.0) * 0.15) is .Some(k) { if w.wet[k] != 0 && w.deep[k] > 0.0 { any = true } } } } }
+    if !any && w.still > 3.0 { w.on = false; w.ox = gx; w.oz = gz; for i in 0..4u64 { w.hubs[i].had = false }; return }
+    w.still = if any { 0.0 } else { w.still + dt }
+    let near = Vec.new<Fall>()
+    for f in w.falls { if std.f64.abs(f.a[0] - x) < POOL && std.f64.abs(f.a[1] - z) < POOL && f.bottom > -9.0 { near.push(f) } }
+    w.beat = bounded(w.beat + dt, 0.0, TICK * 5.0 + 1e-9)
+    let steps = std.f64.floor(w.beat / TICK).to_u64()
+    if steps == 0 { return }
+    for i in 0..4u64 {
+        let q = w.hubs[i]
+        q.was = q.now
+        q.deep = 0.0
+        if truck.here {
+            q.now = truck.wheels[i]
+            if w.cell_at(q.now.x, q.now.z) is .Some(k) { if w.wet[k] != 0 && w.deep[k] >= 0.001 { q.deep = bounded((w.level[k].to_f64() - (q.now.y - truck.tyre)) / 0.03, 0.0, 1.0) * soft(0.0, 0.01, w.deep[k].to_f64()) } }
+            if !q.had || far(q.was, q.now) > 0.3 { q.was = q.now; q.amp = 0.0 }
+            q.had = true
+        }
+        w.hubs[i] = q
+    }
+    w.slide = [(gx - w.ox) / POOL_N.to_f64(), (gz - w.oz) / POOL_N.to_f64()]
+    for k in 0..steps {
+        w.beat -= TICK
+        let (a, b) = (k.to_f64() / steps.to_f64(), (k + 1).to_f64() / steps.to_f64())
+        let s = TankStep { shift: if k == 0 { w.slide } else { [0.0, 0.0] }, pool: [gx * wide, gz * wide], knock: [0.0; 64], from: [0.0; 64] }
+        for i in 0..4u64 {
+            let q = w.hubs[i]
+            let (dx, dz, old) = (q.now.x - q.was.x, q.now.z - q.was.z, q.amp)
+            q.amp += (0.017 * q.deep * soft(0.0, 0.25, truck.speed) - q.amp) * 0.12
+            w.hubs[i] = q
+            if q.amp < 1e-5 && old < 1e-5 { continue }
+            s.push(i, [q.was.x + dx * b, q.was.z + dz * b, 0.017, q.amp], [q.was.x + dx * a, q.was.z + dz * a, if q.amp > 1e-6 { old / q.amp } else { 0.0 }, q.deep * soft(0.15, 0.9, truck.speed) * TICK * 5.0])
+        }
+        if near.len() > 0 { for i in 4..10u64 {
+            let f = near[w.turn % near.len()]
+            w.turn += 1
+            let (u, r, p, q, e) = (w.chance(), 0.008 + 0.012 * w.chance(), w.chance() - 0.5, w.chance() - 0.5, w.chance())
+            let (px, pz) = (f.a[0] + f.dx * f.long * u + f.ox * (f.v0 * f.t + p * 0.05), f.a[1] + f.dz * f.long * u + f.oz * (f.v0 * f.t + q * 0.05))
+            s.push(i, [px, pz, r, (e - 0.55) * 0.004 * (if f.amount < 1.3 { f.amount } else { 1.3 })], [px, pz, 0.0, 0.0])
+        } }
+        // Drops that fell in. Each is a short knock.
+        for i in 10..16u64 { if w.rings.len() > 0 { let r = w.rings[w.rings.len() - 1]; w.rings.truncate(w.rings.len() - 1); s.push(i, [r.x, r.z, r.wide, r.high], [r.x, r.z, 0.0, r.foam]) } }
+        w.steps.push(s)
+    }
+    w.ox = gx
+    w.oz = gz
+    w.pool = [gx * wide, gz * wide]
+    w.on = true
+    for i in 0..4u64 {
+        let q = w.hubs[i]
+        let muddy = if q.deep > 0.0 { if w.cell_at(q.now.x, q.now.z) is .Some(k) { 0.35 + 0.65 * w.murk[k].to_f64() } else { 0.0 } } else { 0.0 }
+        let much = muddy * soft(0.0, 0.3, q.deep) * (0.9 * truck.speed * soft(0.02, 0.2, truck.speed) + 2.4 * (if truck.slip > 0.0 { truck.slip } else { 0.0 })) * dt * 14.0
+        w.stir[i * 4] = q.now.x.to_f32()
+        w.stir[i * 4 + 1] = q.now.z.to_f32()
+        w.stir[i * 4 + 2] = 0.024
+        w.stir[i * 4 + 3] = bounded(much, 0.0, 0.6).to_f32()
+    }
+}
+fn TankStep.push(mut s: TankStep, i: u64, a: [f64; 4], b: [f64; 4]) { for k in 0..4u64 { s.knock[i * 4 + k] = a[k].to_f32(); s.from[i * 4 + k] = b[k].to_f32() } }
+
+/// Runs the wave tank. The block of common numbers has to be filled already.
+pub fn Water.run(mut w: Water) needs { Gl } {
+    if w.steps.len() == 0 { return }
+    Gl.disable(DEPTH_TEST)
+    Gl.disable(CULLING)
+    Gl.disable(BLENDING)
+    Gl.depth_mask(0)
+    Gl.bind_array(w.empty)
+    bind(11, FLAT, w.grid)
+    Gl.use_program(w.swing.id)
+    for s in w.steps {
+        Gl.set_vec4(w.swing.look, s.shift[0].to_f32(), s.shift[1].to_f32(), 0.0, 0.0)
+        Gl.set_vec4(w.swing.extra, s.pool[0].to_f32(), s.pool[1].to_f32(), 0.0, 0.0)
+        Gl.set_vec4s(w.knock_at, 16, s.knock)
+        Gl.set_vec4s(w.from_at, 16, s.from)
+        bind(0, FLAT, w.tank_a.texture)
+        w.tank_b.open()
+        Gl.draw(TRIANGLES, 0, 3)
+        let t = w.tank_a
+        w.tank_a = w.tank_b
+        w.tank_b = t
+    }
+    Gl.use_program(w.slope.id)
+    bind(0, FLAT, w.tank_a.texture)
+    w.slopes.open()
+    Gl.draw(TRIANGLES, 0, 3)
+    Gl.use_program(w.drift.id)
+    Gl.set_vec4(w.drift.look, w.slide[0].to_f32(), w.slide[1].to_f32(), (w.steps.len().to_f64() * TICK).to_f32(), 0.0)
+    Gl.set_vec4(w.drift.extra, w.pool[0].to_f32(), w.pool[1].to_f32(), 0.0, 0.0)
+    Gl.set_vec4s(w.stir_at, 4, w.stir)
+    bind(0, FLAT, w.silt_a.texture)
+    w.silt_b.open()
+    Gl.draw(TRIANGLES, 0, 3)
+    let t = w.silt_a
+    w.silt_a = w.silt_b
+    w.silt_b = t
+    Gl.enable(DEPTH_TEST)
+    Gl.depth_mask(1)
+}
+/// What the ground needs to know about the water on it.
+pub fn Water.on_ground(w: Water) needs { Gl } { bind(11, FLAT, w.grid); bind(12, FLAT, w.tank_a.texture); bind(13, FLAT, w.tide); bind(14, FLAT, w.net) }
+
+pub fn Water.seen(w: Water, sight: Sight) -> bool {
+    for l in [w.patches.view_of(), w.sheets.view_of(), w.drops.view_of()] { for p in l { if sight.sees(p.ball, 0.0) { return true } } }
+    false
+}
+/// Draws all water in view. `color` and `depth`: the picture of everything else.
+pub fn Water.draw(w: Water, mut shaders: Shaders, sight: Sight, view_back: Mat, color: u32, depth: u32) needs { Gl } {
+    bind(0, FLAT, w.tint)
+    bind(1, FLAT, w.mark)
+    bind(2, FLAT, w.ripple)
+    bind(3, FLAT, w.ridge)
+    bind(4, FLAT, w.foam)
+    bind(10, FLAT, w.slopes.texture)
+    bind(11, FLAT, w.grid)
+    bind(12, FLAT, w.tank_a.texture)
+    bind(13, FLAT, w.tide)
+    bind(14, FLAT, w.silt_a.texture)
+    bind(15, FLAT, depth)
+    bind(16, FLAT, color)
+    Gl.enable(BLENDING)
+    Gl.blend_apart(1, 0x0303, 1, 0x0303)
+    Gl.enable(CULLING)
+    Gl.cull(BACK)
+    Gl.depth_mask(1)
+    shaders.plain(w.surface, 0.1)
+    Gl.set_matrix(shaders.all[w.surface].inverse, 1, 0, view_back.gpu())
+    for p in w.patches { if sight.sees(p.ball, 0.0) { Gl.bind_array(p.array); shaders.count(p.n, 1); Gl.draw_indexed(TRIANGLES, p.n, if p.wide { U32 } else { U16 }, size(0)) } }
+    Gl.disable(CULLING)
+    Gl.depth_mask(0)
+    shaders.plain(w.sheet, 0.15)
+    for p in w.sheets { if sight.sees(p.ball, 0.0) { Gl.bind_array(p.array); Gl.draw_indexed(TRIANGLES, match w.fine { 2 => p.n, 1 => p.n / 9 * 6, _ => p.n / 9 * 3 }, if p.wide { U32 } else { U16 }, size(0)) } }
+    shaders.plain(w.spray, 0.25)
+    for p in w.drops { if sight.sees(p.ball, 0.0) { Gl.bind_array(p.array); Gl.draw_copies(TRIANGLES, 6, U16, size(0), match w.fine { 2 => p.whole, 1 => p.whole / 2, _ => p.whole / 4 }) } }
+    if w.fine > 0 {
+        shaders.plain(w.mist, 1.0)
+        for p in w.mists { if sight.sees(p.ball, 0.0) { Gl.bind_array(p.array); Gl.draw_copies(TRIANGLES, 6, U16, size(0), p.whole) } }
+    }
+    Gl.depth_mask(1)
+    Gl.disable(BLENDING)
+}
+fn Shaders.plain(mut s: Shaders, i: u64, rough: f32) needs { Gl } {
+    s.take(i)
+    Gl.set_vec4(s.all[i].paint, 1.0, 1.0, 1.0, 1.0)
+    Gl.set_vec4(s.all[i].look, 1.0, rough, 0.0, 1.0)
+    Gl.set_matrix(s.all[i].model, 1, 0, Mat.unit().gpu())
+}
+/// The shader of this name, made if it isn't there yet.
+fn Shaders.get(mut s: Shaders, key: str, vert: str, own: Own) -> u64 needs { Gl } fails { Broken } {
+    if s.find(key) is .Some(i) { return i }
+    s.add(key, vert, solid_frag(own))?
+}

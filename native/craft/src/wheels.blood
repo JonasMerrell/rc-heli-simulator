@@ -1,0 +1,218 @@
+/// Tyres and wheels, sized to fit each truck.
+namespace craft
+
+/// Tyre radius and width, radius of the rim. spokes: an open wheel; dusty: the worn tyres of the truggy.
+@derive(Copy)
+struct WheelSize { r: f64, w: f64, rim_r: f64, spokes: bool = false, dusty: bool = false }
+/// Makes wheels of one kind: the first of each side is built, the rest share its shapes.
+struct Wheels { size: WheelSize, made: [Vec<Piece>; 2] }
+fn Wheels.new(size: WheelSize) -> Wheels { Wheels { size, made: [[], []] } }
+/// Hangs a wheel on `up`; s: -1 for the left side, 1 for the right one.
+fn Wheels.hang(mut w: Wheels, mut m: Model, k: Kit, up: u64, s: f64) -> u64 {
+    let i = if s < 0.0 { 0 } else { 1 }
+    if w.made[i].len() == 0 { w.made[i] = make_wheel(mut m, k, w.size, s) }
+    let g = m.joint(up.to_i64())
+    for q in w.made[i] {
+        let n = m.part(g, q.shape, q.coat, q.casts)
+        m.nodes[n].at[0] = q.x
+    }
+    g
+}
+fn tyre_kind(b: Look) -> str { match b.tyres { "sticky" => "sticky", "trail" => "trail", "paddle" => "paddle", "studs" => "studs", "slick" => "slick", _ => "mud" } }
+
+const HEAT: [u32; 5] = [0x8a4fc0, 0xc25fb4, 0xc9a24a, 0x7fb0a0, 0x4f7fd0]
+/// The colours that metal takes on in heat, one after the other.
+fn tint(t: f64) -> [f64; 3] {
+    let f = (t % 1.0 + 1.0) % 1.0 * 5.0
+    let i = floor(f).to_u64()
+    let (a, b) = (light(HEAT[i]), light(HEAT[(i + 1) % 5]))
+    let q = f - floor(f)
+    [mix(a[0], b[0], q), mix(a[1], b[1], q), mix(a[2], b[2], q)]
+}
+/// An outline [radius, across] turned about the axle.
+fn hoop(pts: [[f64; 2]], n: u64 = 44) -> Geo { lathe(pts, n).by(turn_z(-PI / 2.0)) }
+/// The same as metal, `f` times as big; burnt where the rim has no colour of its own.
+fn metal(pts: [[f64; 2]], f: f64, burnt: bool) -> Geo {
+    let g = hoop([[q[0] * f, q[1]] for q in pts]).loose()
+    if burnt { for i in 0..g.count() {
+        let p = at3(g.p, i)
+        for v in tint((hypot(p[1], p[2]) / f * 0.16 + p[0] * 0.035 + std.f64.atan2(p[1], p[2]) * 0.03) % 1.0) { g.c.push(v.to_f32()) }
+    } }
+    g
+}
+/// A tread block w by h by d: turned about the axle by a, r from it, x across.
+@derive(Copy)
+struct Lug { a: f64, r: f64, x: f64, tw: f64 = 0.0, lean: f64 = 0.0 }
+fn Lug.place(l: Lug) -> Mat4 { turn_x(l.a).mul(moved(l.x, l.r, 0.0)).mul(turn_y(l.tw)).mul(turn_z(l.lean)) }
+fn Part.lug(mut p: Part, w: f64, h: f64, d: f64, mat: Mat, a: f64, r: f64, x: f64, tw: f64 = 0.0, lean: f64 = 0.0) { p.put(box_geo(w, h, d), mat, Lug { a, r, x, tw, lean }.place()) }
+fn round_to(x: f64) -> f64 { floor(x + 0.5) }
+
+fn make_wheel(mut m: Model, k: Kit, size: WheelSize, s: f64) -> Vec<Piece> {
+    let (r, kind, trail) = (size.r, tyre_kind(k.b), size.dusty && tyre_kind(k.b) == "trail")
+    let (f, w) = (size.rim_r / 16.8, size.w / 24.5)
+    let rc = r - (if kind == "slick" { 0.3 } else if kind == "paddle" { 4.4 } else { 2.1 })
+    let p = Part.apart(k)
+    let body = if trail { plain(0x51483a, 0.97) } else { match kind { "slick" => plain(0x1b1b1c, 0.62), "sticky" => plain(0x2f2c29, 0.98), "studs" | "trail" => plain(0x2b2a28, 0.93), _ => k.rubber } }
+    let block = if kind == "mud" || kind == "paddle" { k.lug } else if trail { plain(0x302d29, 0.93) } else { body }
+    let prof: Vec<[f64; 2]> = match kind {
+        "slick" => [[15.5, -9.5], [19.0, -11.6], [24.5, -12.1], [28.2, -11.6], [29.5, -10.6], [29.9, -8.4], [29.9, 0.0], [29.9, 8.4], [29.5, 10.6], [28.2, 11.6], [24.5, 12.1], [19.0, 11.6], [15.5, 9.5]]
+        "paddle" => [[15.5, -9.5], [18.5, -11.4], [23.5, -12.2], [27.6, -11.0], [29.4, -7.0], [29.9, 0.0], [29.4, 7.0], [27.6, 11.0], [23.5, 12.2], [18.5, 11.4], [15.5, 9.5]]
+        _ => [[15.5, -9.5], [19.0, -11.2], [25.0, -11.8], [28.3, -10.0], [29.6, -5.0], [29.9, 0.0], [29.6, 5.0], [28.3, 10.0], [25.0, 11.8], [19.0, 11.2], [15.5, 9.5]]
+    }
+    let pts = [[wall(q[0], f, rc), q[1] * w] for q in prof]
+    if kind == "slick" { // Grooves run all the way round.
+        let at: [f64; 3] = [-6.2, 0.0, 6.2]
+        let top: Vec<[f64; 2]> = [[rc, -8.4 * w]]
+        for g in at { for o in [-0.55f64, -0.4, 0.4, 0.55] { top.push([if abs(g * w + o - g * w) < 0.45 { rc - 1.0 } else { rc }, g * w + o]) } }
+        top.push([rc, 8.4 * w])
+        let line = [q for q in pts[0..5]]
+        for q in top { line.push(q) }
+        for q in pts[8..pts.len()] { line.push(q) }
+        p.add(soften(hoop(line, 64).loose()), body)
+    } else { p.add(hoop(pts), body) }
+    p.tread(k, kind, block, r, w, f, rc)
+
+    // Rim: a beadlock ring, a deep dish, and the barrel behind it.
+    let burnt = k.rim is .None
+    let own = k.rim ?? k.steel
+    let oil = if burnt { plain(0xffffff, 0.16, 1.0) } else { own }
+    let (far, in_far) = (11.8 * (w - 1.0), 2.0 * s * 11.8 * (w - 1.0))
+    let deep: [[f64; 2]; 9] = [[16.6, s * (9.6 + far)], [16.8, s * (11.4 + far)], [14.6, s * (11.8 + far)], [13.4, s * (10.6 + far)], [12.8, s * 6.0], [11.0, s * 3.4], [6.5, s * 2.6], [5.6, s * 4.4], [0.0, s * 4.4]]
+    let barrel: [[f64; 2]; 4] = [[16.6, s * (9.6 + far)], [15.8, s * 4.0], [15.8, s * (-9.0 + far) - in_far], [17.0, s * (-11.0 + far) - in_far]]
+    if size.spokes { p.spokes(k, if burnt { plain(0xa9824a, 0.2, 1.0) } else { own }, oil, barrel, f, far, s, burnt) }
+    else {
+        p.add(metal(deep, f, burnt), oil)
+        p.add(flip(metal(deep, f, burnt)), oil)
+        p.add(metal(barrel, f, burnt), oil)
+        p.add(flip(metal(barrel, f, burnt)), oil)
+        for i in steps(10) {
+            let a = i / 10.0 * FULL
+            p.disc(1.35 * f, 0.5, k.dark, s * 3.45, cos(a) * 8.8 * f, sin(a) * 8.8 * f, .X, 10)
+        }
+        for i in steps(12) {
+            let a = i / 12.0 * FULL
+            p.disc(0.5, 0.6, if burnt || k.b.rims != "black" { k.wire_black } else { k.steel }, s * (11.8 + far), cos(a) * 15.6 * f, sin(a) * 15.6 * f, .X, 6)
+        }
+        p.rod([s * 4.0, 0.0, 0.0], [s * 6.6, 0.0, 0.0], 2.6, k.wire_black, 2.6, 6)
+    }
+    let o = p.pieces(mut m)
+
+    // The name on the wall, and where its picture lies on it.
+    let (low, high, span) = (wall(16.9, f, rc), wall(26.0, f, rc), if kind == "mud" { 30f64 } else { 27.5 })
+    let g = ring_geo(low, high, 48).by(turn_y(s * PI / 2.0))
+    for i in 0..g.count() {
+        let q = at3(g.p, i)
+        let d = hypot(q[1], q[2])
+        let n = mix(16.9, 26.0, (d - low) / (high - low))
+        g.uv[i * 2] = (0.5 - (s * q[2] * n) / d / span / 2.0).to_f32()
+        g.uv[i * 2 + 1] = (0.5 + (q[1] * n) / d / span / 2.0).to_f32()
+    }
+    m.shapes.push(Shape { p: g.p, n: g.n, uv: g.uv, color: [], surf: [], link: [], idx: g.idx })
+    if k.letters is .Coat { id, map } { o.push(Piece { shape: m.shapes.len() - 1, coat: id, casts: false, x: s * (if kind == "slick" { 12.25 } else { 11.95 }) * w }) }
+    o
+}
+/// Height on the tyre's wall: 15.5 at the rim, 29.9 at the tread.
+fn wall(r: f64, f: f64, rc: f64) -> f64 { mix(15.5 * f, rc, (r - 15.5) / 14.4) }
+
+fn Part.tread(mut p: Part, k: Kit, kind: str, block: Mat, r: f64, w: f64, f: f64, rc: f64) {
+    let grow = r / 32.0
+    if kind == "mud" {
+        // Two rows of chevron lugs that meet near the middle, long and short in turn, wrapping onto the shoulder.
+        let n = round_to(19.0 * grow)
+        for i in steps(n.to_u64()) { for o in SIDES {
+            let (a, big) = ((i + (if o > 0.0 { 0.5 } else { 0.0 })) / n * FULL, i % 2.0 == 0.0)
+            p.lug((if big { 9.0 } else { 6.0 }) * w, 3.0, 3.6, block, a, r - 1.5, o * (if big { 5.2 } else { 6.8 }) * w, o * 0.42)
+            if big { p.lug(3.4 * w, 3.0, 4.6, block, a, r - 1.5, o * 1.6 * w, -o * 0.5) }
+            p.lug(2.6, 5.4, 4.2, block, a, r - 3.9, o * (12.4 * w - 1.3))
+        } }
+    } else if kind == "sticky" {
+        // Many small square blocks with a cut through each, and knobs down the sidewall.
+        let n = round_to(30.0 * grow)
+        for i in steps(n.to_u64()) {
+            for (j, x) in [(0f64, -8.1f64), (1.0, -4.05), (0.0, 0.0), (1.0, 4.05), (0.0, 8.1)] {
+                let a = (i + j * 0.5) / n * FULL
+                for o in SIDES { p.lug(3.1 * w, 2.9, 1.95, block, a + o * 1.2 / r, r - 1.45 - abs(x) * 0.05, x * w, 0.12 * sign(x)) }
+            }
+            for o in SIDES {
+                let a = (i + 0.5) / n * FULL
+                p.lug(2.4, 3.6, 4.2, block, a, r - 2.9, o * (12.3 * w - 1.2), 0.0, o * 0.25)
+                p.lug(1.0, 2.0, 2.4, block, a + FULL / n / 2.0, wall(25.6, f, rc), o * 11.9 * w)
+            }
+        }
+    } else if kind == "trail" {
+        // Interlocking blocks around a closed rib, each cut by fine sipes, and shoulder blocks that reach over in turn.
+        let n = round_to(26.0 * grow)
+        for i in steps(n.to_u64()) {
+            let (a, second) = (i / n * FULL, i % 2.0 == 1.0)
+            let x = (if second { 0.6 } else { -0.6 }) * w
+            p.lug(3.6 * w, 2.3, 5.6, block, a, r - 1.15, x, 0.5)
+            p.lug(3.2 * w, 2.32, 0.45, k.dark, a, r - 1.14, x, 0.5)
+            for o in SIDES {
+                let c = a + (if o > 0.0 { 0.5 } else { 0.0 }) * FULL / n
+                p.lug(4.3 * w, 2.3, 5.0, block, c, r - 1.2, o * 5.1 * w, -o * 0.38)
+                p.lug(4.0 * w, 2.32, 0.4, k.dark, c, r - 1.19, o * 5.1 * w, -o * 0.38 + 0.5)
+                p.lug(3.4 * w, 2.6, if second { 5.4 } else { 4.2 }, block, c + FULL / n / 2.0, r - 1.6, o * 9.4 * w, o * 0.1)
+                p.lug(1.6, if second { 5.6 } else { 3.2 }, 4.4, block, c + FULL / n / 2.0, r - (if second { 4.2 } else { 3.0 }), o * (12.2 * w - 0.8))
+            }
+        }
+    } else if kind == "studs" {
+        let n = round_to(24.0 * grow)
+        for i in steps(n.to_u64()) { for (j, x) in [(0f64, -8.6f64), (1.0, -3.0), (2.0, 3.0), (3.0, 8.6)] {
+            let (a, o) = ((i + (j % 2.0) * 0.5) / n * FULL, sign(x))
+            p.lug(4.1 * w, 2.8, 4.6, block, a, r - 1.45 - (if abs(x) > 5.0 { 0.3 } else { 0.0 }), x * w, -o * 0.3)
+            if (i + j) % 2.0 == 0.0 {
+                p.put(cylinder(0.95, 0.95, 0.8, 8), k.silver, Lug { a, r, x: x * w }.place())
+                p.put(cylinder(0.28, 0.5, 1.3, 6), k.steel, Lug { a, r: r + 0.55, x: x * w }.place())
+            }
+            if abs(x) > 5.0 { p.lug(2.0, 4.0, 3.8, block, a, r - 3.4, o * (12.1 * w - 1.0)) }
+        } }
+    } else if kind == "paddle" {
+        // Tall scoops, cupped towards the middle, and nothing between them.
+        let n = round_to(13.0 * grow)
+        for i in steps(n.to_u64()) { p.put(sheet(10, 2, { u, v =>
+            let x = u / 10.0 * 2.0 - 1.0
+            [x * 12.0 * w, r - 5.5 + (v / 2.0) * (5.5 - 0.5 * x * x), -2.6 * (1.0 - x * x) + (v / 2.0) * 0.6]
+        }, t: 1.7, core: [0.0, r, 9.0]), block, turn_x(i / n * FULL)) }
+        for o in SIDES { for i in steps(n.to_u64() * 2) { p.lug(0.8, 3.4, 1.1, block, i / n / 2.0 * FULL, wall(27.0, f, rc), o * 11.5 * w) } }
+    }
+}
+
+fn polar(r: f64, a: f64, f: f64) -> [f64; 2] { [cos(a) * r * f, sin(a) * r * f] }
+/// Six split spokes in one piece with the ring, open between them.
+fn Part.spokes(mut p: Part, k: Kit, m: Mat, oil: Mat, barrel: [[f64; 2]], f: f64, far: f64, s: f64, burnt: bool) {
+    let (at, edge) = (s * (8.2 + far), s * (12.0 + far))
+    let lip: [[f64; 2]; 6] = [[16.6, s * (9.6 + far)], [16.8, s * (11.6 + far)], [16.2, edge], [13.2, edge], [12.9, s * (11.6 + far)], [12.9, at - s * 2.0]]
+    let holes = Vec.new<Vec<[f64; 2]>>()
+    for i in steps(6) {
+        let (c, u) = ((i + 0.5) / 6.0 * FULL, i / 6.0 * FULL)
+        let gap: Vec<[f64; 2]> = []
+        for (r, h) in [(6.6f64, 2.9f64), (9.6, 2.7), (12.5, 3.1)] { gap.push(polar(r, c - (FULL / 12.0 - std.f64.asin(h / r)), f)) }
+        gap.push(polar(12.7, c, f))
+        for (r, h) in [(12.5f64, 3.1f64), (9.6, 2.7), (6.6, 2.9)] { gap.push(polar(r, c + (FULL / 12.0 - std.f64.asin(h / r)), f)) }
+        holes.push(rounded(gap, 0.5, 2))
+        holes.push([polar(hypot(r, h), u + std.f64.atan2(h, r), f) for (r, h) in [(7.6f64, -0.75f64), (11.6, -0.75), (11.6, 0.75), (7.6, 0.75)]])
+    }
+    p.add(plate([polar(13.2, i / 48.0 * FULL, f) for i in steps(48)], holes, { y, z => [at - s * 1.6 * (1.0 - min(1.0, hypot(y, z) / f / 13.0)), y, z] }, 1.7), m)
+    p.add(metal(lip, f, burnt), oil)
+    p.add(flip(metal(lip, f, burnt)), oil)
+    p.add(metal(barrel, f, burnt), oil)
+    p.add(flip(metal(barrel, f, burnt)), oil)
+    p.disc(5.4 * f, 1.6, m, at - s * 0.9, 0.0, 0.0, .X, 24)
+    p.disc(3.4 * f, 1.2, m, at, 0.0, 0.0, .X, 20)
+    for i in steps(6) {
+        let q = polar(4.4, (i + 0.5) / 6.0 * FULL, f)
+        p.disc(0.7 * f, 0.4, k.dark, at, q[0], q[1], .X, 8)
+    }
+    for i in steps(12) {
+        let a = i / 12.0 * FULL
+        if i % 2.0 == 1.0 { p.put(box_geo(0.3, 1.1 * f, 3.0 * f), k.dark, turn_x(a).mul(moved(edge, 14.7 * f, 0.0))) }
+        else {
+            let q = polar(14.7, a + FULL / 4.0, f)
+            p.disc(0.85 * f, 0.5, k.dark, edge, q[0], q[1], .X, 10)
+            p.disc(0.5 * f, 0.8, m, edge, q[0], q[1], .X, 6)
+        }
+    }
+    p.disc(5.0, 5.0, k.plastic, s * (-2.0 + far), 0.0, 0.0, .X, 16)
+    p.rod([at, 0.0, 0.0], [at + s * 3.0, 0.0, 0.0], 2.1, k.wire_black, 1.9, 6)
+    p.disc(0.9, 0.5, k.steel, at + s * 3.1, 0.0, 0.0, .X, 8)
+}

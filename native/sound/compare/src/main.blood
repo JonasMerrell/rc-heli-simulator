@@ -1,0 +1,49 @@
+/// hear <folder with scenes> <out folder> [rate]: writes <scene>.f32 (left and right in turns) and says how long it took.
+/// hear bank <out folder>: writes every sound by itself.
+namespace hear
+
+fn raw(x: [f32]) -> Vec<u8> {
+    let o = Vec.with_capacity<u8>(x.len() * 4)
+    for v in x { let b = v.to_bits(); for k in 0..4u32 { o.push((b >> (8 * k) & 255).to_u8()) } }
+    o
+}
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        let rate: f64 = if a.len() > 2 { std.num.parse_f64(a[2])? } else { 44100.0 }
+        let t0 = std.perf.now_ns()
+        let worst: u64 = 0
+        {
+            let s = sound.Sound.new(rate)
+            let t = std.perf.now_ns()
+            while s.prepare() { let n = std.perf.now_ns(); worst = std.num.max(worst, n - t); t = n }
+            std.sys.Stdio.write_out("made in ${(std.perf.now_ns() - t0) / 1000000} ms, the longest one ${worst / 1000000} ms\n")?
+            if a[0] == "bank" { for i in 0..s.clips() { std.sys.Fs.write("${a[1]}/$i.f32", raw(s.clip(i)))? }; return }
+        }
+        for e in std.sys.Fs.list(a[0])? {
+            if !e.name.ends_with(".scene") { continue }
+            let tape = Tape.new(std.sys.Fs.read("${a[0]}/${e.name}")?)
+            let s = sound.Sound.new(rate)
+            s.seed(12345)
+            while s.prepare() { }
+            tape.begin(mut s)
+            let out = Vec.with_capacity<f32>(1 << 22)
+            let block = Vec.filled<f32>(2 * (tape.steps.to_f64() * 128.0 * rate / 44100.0).to_u64(), 0.0)
+            let (t1, most) = (std.perf.now_ns(), 0u64)
+            let spent: u64 = 0
+            for _ in 0..tape.frames {
+                tape.frame(mut s)
+                let t = std.perf.now_ns()
+                s.mix(mut block)
+                let took = std.perf.now_ns() - t
+                spent += took
+                most = std.num.max(most, took)
+                for v in block { out.push(v) }
+            }
+            let secs = out.len().to_f64() / 2.0 / rate
+            let _ = t1
+            std.sys.Stdio.write_out("${e.name}: ${spent.to_f64() / 1e6 / secs} ms for a second, at most ${most / 1000} us for ${block.len() / 2} samples\n")?
+            std.sys.Fs.write("${a[1]}/${e.name[0..e.name.len() - 6]}.f32", raw(out))?
+        }
+    }
+}

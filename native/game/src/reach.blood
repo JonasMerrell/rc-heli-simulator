@@ -1,0 +1,206 @@
+/// What the truck stands on and what stands in the way: the ground for the physics, the grip of every tyre, and whether you
+/// can see from one place to another.
+namespace crawler
+
+/// What a kind of ground does to a tyre, for soft 1/24 tyres (web/ground.js; estimates, not measurements).
+/// grip: against clean dry rock, before it slips. lose: the part of it that is gone once it spins or slides. dig: metres a
+/// spinning tyre digs itself in. drag: how hard the ground holds the truck back, N per m/s, all four tyres. patchy: how much
+/// the grip changes from one spot to the next.
+struct Hold { grip: f64, lose: f64, dig: f64, drag: f64, patchy: f64 }
+const GROUND: [Hold; 10] = [
+    Hold { grip: 1.0, lose: 0.14, dig: 0.0, drag: 0.0, patchy: 0.07 },
+    Hold { grip: 0.7, lose: 0.14, dig: 0.006, drag: 0.9, patchy: 0.07 },
+    Hold { grip: 0.62, lose: 0.3, dig: 0.007, drag: 1.5, patchy: 0.16 },
+    Hold { grip: 0.74, lose: 0.24, dig: 0.005, drag: 0.35, patchy: 0.12 },
+    Hold { grip: 0.68, lose: 0.22, dig: 0.0, drag: 1.3, patchy: 0.12 },
+    Hold { grip: 0.97, lose: 0.15, dig: 0.0, drag: 0.0, patchy: 0.03 },
+    Hold { grip: 0.5, lose: 0.22, dig: 0.006, drag: 1.1, patchy: 0.12 },
+    Hold { grip: 0.26, lose: 0.4, dig: 0.0, drag: 0.0, patchy: 0.15 },
+    Hold { grip: 0.7, lose: 0.3, dig: 0.0035, drag: 0.2, patchy: 0.2 },
+    Hold { grip: 0.66, lose: 0.28, dig: 0.0015, drag: 0.35, patchy: 0.14 },
+]
+const SAND: u64 = 1
+const MUD: u64 = 2
+const GRAVEL: u64 = 3
+const WATER: u64 = 4
+const SNOW: u64 = 6
+const ICE: u64 = 7
+const DIRT: u64 = 8
+
+/// What a truck's tyres and body can do, in metres.
+@derive(Copy)
+pub struct Fit {
+    tyre: f64 = 0.032
+    /// Half the width of what touches the ground.
+    half: f64 = 0.0098
+    base: f64 = 0.07
+    track: f64 = 0.0485
+    /// Water this deep drowns it.
+    depth: f64 = 0.075
+    /// Its roof above the balance point.
+    rise: f64 = 0.045
+    tracked: bool = false
+    /// Metres driven per radian of a wheel, where that is not the tyre.
+    belt: f64 = 0.0
+    /// Grip on every kind of ground, against the usual tyre.
+    grips: [f64; 10] = [1.0; 10]
+}
+pub fn Fit.roll(f: Fit) -> f64 { if f.belt > 0.0 { f.belt } else { f.tyre } }
+
+@overflow(wrap)
+fn chance_at(x: i64, y: i64) -> f64 {
+    let h: u32 = (x.cast_unsigned() & 0xFFFFFFFF).to_u32() * 374761393 + (y.cast_unsigned() & 0xFFFFFFFF).to_u32() * 668265263
+    h = (h ^ (h >> 13)) * 1274126177
+    (h ^ (h >> 16)).to_f64() / 4294967296.0
+}
+fn uneven(x: f64, y: f64) -> f64 {
+    let (i, j) = (std.f64.floor(x).to_i64(), std.f64.floor(y).to_i64())
+    let (u, v) = (soft(0.0, 1.0, x - i.to_f64()), soft(0.0, 1.0, y - j.to_f64()))
+    (chance_at(i, j) * (1.0 - u) + chance_at(i + 1, j) * u) * (1.0 - v) + (chance_at(i, j + 1) * (1.0 - u) + chance_at(i + 1, j + 1) * u) * v
+}
+/// From -1 to 1: loose and packed spots, a hand wide, with smaller ones in them.
+fn packed(x: f64, z: f64) -> f64 { 1.3 * (uneven(x * 4.2, z * 4.2) + 0.6 * uneven(x * 15.0 + 9.0, z * 15.0 + 4.0) - 0.8) }
+
+fn Veil.fills(v: Veil, x: f64, y: f64, z: f64) -> bool {
+    let (i, j, k) = (std.f64.floor((x - v.at[0]) / v.cell).to_i64(), std.f64.floor((y - v.at[1]) / v.cell).to_i64(), std.f64.floor((z - v.at[2]) / v.cell).to_i64())
+    if i < 0 || j < 0 || k < 0 || i >= v.n[0] || j >= v.n[1] || k >= v.n[2] { return false }
+    let q = ((j * v.n[2] + k) * v.n[0] + i).to_u64()
+    (v.bits[q >> 3].to_u32() >> (q & 7).to_u32()) & 1 == 1
+}
+/// Can you see from a to b, or is there rock, a deck or a waterfall in between? `slack`: how many cubes of leaves or walls it
+/// may graze.
+pub fn Land.clear(l: Land, a: heli.Vec3, b: heli.Vec3, slack: u64) -> bool {
+    let d = far(a, b)
+    let i: u64 = 0
+    let seen: u64 = 0
+    let v: view Veil = l.veil
+    let r = 0.05f64
+    while i.to_f64() * 0.04 < d - 0.16 {
+        let p = lerp(a, b, i.to_f64() * 0.04 / d)
+        if v.fills(p.x, p.y, p.z) || (i < 9 && (v.fills(p.x + r, p.y, p.z) || v.fills(p.x - r, p.y, p.z) || v.fills(p.x, p.y - r, p.z) || v.fills(p.x, p.y, p.z + r) || v.fills(p.x, p.y, p.z - r))) {
+            seen += 1
+            if seen > slack { return false }
+        }
+        i += 1
+    }
+    for f in l.falls {
+        let (ux, uz, vx, vz) = (f.b[0] - f.a[0], f.b[1] - f.a[1], b.x - a.x, b.z - a.z)
+        let q = ux * vz - uz * vx
+        if q == 0.0 { continue }
+        let (wx, wz) = (a.x - f.a[0], a.z - f.a[1])
+        let (along, t) = ((wx * vz - wz * vx) / q, (wx * uz - wz * ux) / q)
+        let y = a.y + (b.y - a.y) * t
+        if along > 0.0 && along < 1.0 && t > 0.0 && t < 1.0 && y > f.bottom && y < f.top { return false }
+    }
+    let m = std.f64.ceil(d / 0.03).to_u64()
+    let n: u64 = 1
+    while n < m {
+        let p = lerp(a, b, n.to_f64() / m.to_f64())
+        n += 1
+        let .Some(k) = l.at(p.x, p.z) else { continue }
+        if p.y < l.top[k].to_f64() * l.unit { return false }
+        for r in 0..l.rooms.len() {
+            if l.rooms[r][k] == 0 { break }
+            if p.y > l.rooms[r][k].to_f64() * l.unit && p.y < l.decks[r][k].to_f64() * l.unit { return false }
+        }
+    }
+    true
+}
+/// Is that spot, for something at height `y`, on something with room under it?
+pub fn Land.on_deck(l: Land, x: f64, z: f64, y: f64) -> bool { if l.at(x, z) is .Some(k) { l.floor(k, y) > 0 } else { false } }
+/// Is the floor there a plank or a plate with air under it?
+pub fn Land.thin(l: Land, x: f64, z: f64, y: f64) -> bool {
+    let .Some(k) = l.at(x, z) else { return false }
+    let n = l.floor(k, y)
+    n > 0 && (l.decks[n - 1][k].to_f64() - l.rooms[n - 1][k].to_f64()) * l.unit < 0.045
+}
+/// How deep the water is over the ground.
+pub fn Land.depth(l: Land, x: f64, z: f64) -> f64 { if l.at(x, z) is .Some(k) { bounded(l.water(x, z) - l.top[k].to_f64() * l.unit, 0.0, 99.0) } else { 0.0 } }
+/// How light it is around a spot for what drives there.
+pub fn Land.light_on(l: Land, x: f64, z: f64) -> f64 { bounded(l.bright(x, z), 0.5, 1.3) }
+
+/// Hands the physics the ground around the truck and says whether it stands too deep in water. `marks`: what sticks to its tyres.
+pub fn Land.footing(l: Land, mut s: heli.Sim, fit: Fit, marks: [Mark; 4]) -> bool {
+    let half = heli.PATCH.to_i64() / 2
+    let (i0, j0, y) = (std.f64.floor((s.pos.x - l.x) / l.cell).to_i64() - half, std.f64.floor((s.pos.z - l.z) / l.cell).to_i64() - half, s.pos.y)
+    // Where the ground handed over last began, in squares from where this one does.
+    let (oi, oj) = (i0 - round((s.patch_x - l.x) / l.cell), j0 - round((s.patch_z - l.z) / l.cell))
+    let last = std.slice.to_vec(s.patch)
+    s.patch_x = l.x + i0.to_f64() * l.cell
+    s.patch_z = l.z + j0.to_f64() * l.cell
+    s.near_n = 0.0
+    let (w, h) = (l.w.to_i64(), l.h.to_i64())
+    for j in 0..heli.PATCH { for i in 0..heli.PATCH {
+        let (a, b) = (i0 + i.to_i64(), j0 + j.to_i64())
+        s.patch[j * heli.PATCH + i] = if a >= 0 && b >= 0 && a < w && b < h {
+            let k = (b * w + a).to_u64()
+            let n = l.floor(k, y)
+            let high = l.high(k, n)
+            // What hung over the truck does so until the truck is above it: not before, or it would be thrown up through it.
+            let (q, r) = (i.to_i64() + oi, j.to_i64() + oj)
+            if n > 0 && y < high && q >= 0 && r >= 0 && q < 2 * half && r < 2 * half { let under = l.high(k, n - 1); if std.f64.abs(last[(r * 2 * half + q).to_u64()] - under) < 0.0001 { under } else { high } } else { high }
+        }
+            else if !l.open { -0.8 }
+            else {
+                let (u, v) = (std.num.clamp(a, 0, w - 1), std.num.clamp(b, 0, h - 1))
+                let k = (v * w + u).to_u64()
+                l.high(k, l.floor(k, y)) + std.f64.hypot((a - u).to_f64(), (b - v).to_f64()) * l.cell * 2.5
+            }
+    } }
+    let level = l.water(s.pos.x, s.pos.z)
+    let (deep, on) = if l.at(s.pos.x, s.pos.z) is .Some(k) {
+        if l.floor(k, y) > 0 { (0.0f64, 0u64) } else { let d = bounded(level - l.top[k].to_f64() * l.unit, 0.0, 99.0); (d, if d > 0.004 { WATER } else { l.small(k) }) }
+    } else { (0.0f64, 0u64) }
+    s.ground_grip = 1.0
+    s.ground_drag = 20.0 * deep
+    s.ground_kind = on.to_f64()
+    // Every tyre stands on its own ground.
+    for i in 0..4u64 {
+        let p = s.quat.turn(v3(if i % 2 == 1 { -fit.track } else { fit.track }, 0.0, if i < 2 { -fit.base } else { fit.base })).add(s.pos)
+        let at = if l.at(p.x, p.z) is .Some(q) { if l.floor(q, y) > 0 { 0u64 } else if l.water(p.x, p.z) - l.top[q].to_f64() * l.unit > 0.004 { WATER } else { l.small(q) } } else { 0u64 }
+        let g = GROUND[at]
+        let hard = g.dig == 0.0 && at != WATER && at != ICE
+        let wet = if at == WATER { 0.0 } else { marks[i].wet }
+        s.tyre_grip[i] = g.grip * fit.grips[at] * (1.0 + g.patchy * packed(p.x, p.z)) * (if hard { 1.0 - 0.12 * wet - 0.14 * marks[i].mud } else if at == MUD { 1.0 } else { 1.0 - 0.1 * marks[i].mud })
+        s.tyre_lose[i] = g.lose
+        s.tyre_dig[i] = g.dig
+        s.ground_drag += g.drag / 4.0
+    }
+    deep > fit.depth && y < level + 0.01
+}
+
+/// Where a truck is and how it moves, as far as the ground, the water and the dust have to know.
+@derive(Copy)
+pub struct Motion {
+    at: heli.Vec3
+    turn: heli.Rot = heli.Rot { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    vel: heli.Vec3 = heli.Vec3.ZERO
+    /// How fast it turns on the spot (rad/s).
+    spin: f64 = 0.0
+    /// Speed of the tread of each wheel (m/s) and where its hub is: front right, front left, then the same behind.
+    rolls: [f64; 4] = [0.0; 4]
+    hubs: [heli.Vec3; 4] = [heli.Vec3.ZERO; 4]
+    /// Which way each hub's axle points.
+    axles: [heli.Vec3; 4] 
+}
+/// Where the simulation has the truck.
+pub fn Motion.of(s: heli.Sim, fit: Fit) -> Motion {
+    Motion.at(Running { at: s.pos, turn: s.quat, vel: s.vel, spin: s.omega.y, front: [s.front_y, s.front_tilt], rear: [s.rear_y, s.rear_tilt], steer: s.steer, rear_steer: s.v_rear_steer, axle_y: s.v_axle_y, right: if fit.tracked { s.wheel_r } else { s.wheel }, left: if fit.tracked { s.wheel_l } else { s.wheel } }, fit)
+}
+/// The numbers `Motion` is made of: `front` and `rear` are how far an axle is pushed in and how far it leans, `right` and `left`
+/// how fast the wheels turn.
+@derive(Copy)
+pub struct Running { at: heli.Vec3, turn: heli.Rot, vel: heli.Vec3, spin: f64, front: [f64; 2], rear: [f64; 2], steer: f64, rear_steer: f64, axle_y: f64, right: f64, left: f64 }
+pub fn Motion.at(s: Running, fit: Fit) -> Motion {
+    let m = Motion { at: s.at, turn: s.turn, vel: s.vel, spin: s.spin, axles: [v3(1.0, 0.0, 0.0); 4] }
+    for i in 0..4u64 {
+        let (front, left) = (i < 2, i % 2 == 1)
+        let (y, tilt) = if front { (s.front[0], s.front[1]) } else { (s.rear[0], s.rear[1]) }
+        let lean = heli.Rot.about_z(tilt)
+        m.hubs[i] = s.turn.turn(v3(0.0, s.axle_y + y, if front { -fit.base } else { fit.base }).add(lean.turn(v3(if left { -fit.track } else { fit.track }, 0.0, 0.0)))).add(s.at)
+        let steer = if fit.tracked { 0.0 } else if front { s.steer } else { s.steer * s.rear_steer }
+        m.axles[i] = s.turn.turn(lean.turn(heli.Rot.about_y(-steer).turn(v3(1.0, 0.0, 0.0))))
+        m.rolls[i] = (if left { s.left } else { s.right }) * fit.roll()
+    }
+    m
+}

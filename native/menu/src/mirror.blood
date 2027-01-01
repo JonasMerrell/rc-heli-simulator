@@ -1,0 +1,164 @@
+/// The menu in words, for a screen reader: a canvas says nothing, so the page puts real elements that nobody sees on top of it
+/// and keeps them like this. It is only written anew when something changed, and never more than eight times a second.
+///
+///   { "open": 1, "tab": "Setup", "focus": "set3", "say": "Lights on", "all": [
+///     { "k": "h1 h2 p", "n": "words" },
+///     { "k": "button tab radio check select range text", "i": "set3", "n": "name", "d": "more about it", "g": "the group it is in",
+///       "on": 1, "off": 1, "b": [x, y, w, h], … } ] }
+///
+/// A select has its words in "o" and the chosen one in "v"; a range "v", "lo", "hi", "by" and "t", what it says; a text "v", "h",
+/// what to put there, and "c", the caret and the other end of what is marked.
+namespace menu
+
+fn What.id(w: What) -> str {
+    match w {
+        .Tab { n } => "tab$n", .Full { .. } => "full", .Go => "go", .Map { n } => "map$n", .Truck { n } => "truck$n", .Swatch { g, p, c } => "swatch$g-$p-$c", .Part { g, p } => "part$g-$p", .Standard => "standard",
+        .Set { n } => "set$n", .Layout { n } => "layout$n", .WhichPad => "which", .SetAll => "all", .ClearAll => "clear", .Usual => "usual", .Skip => "skip", .Stop => "stop", .Chip { a, i } => "chip$a-$i",
+        .ChipOff { a, i } => "off$a-$i", .Add { a } => "add$a", .PressIt => "press", .Learn => "learn", .Forget => "forget", .Next => "next", .Cancel => "cancel", .Field { n } => "field$n", .Join => "join", .Leave => "leave",
+        .GoTo { id } => "goto$id", .Follow { id } => "follow$id", .Gear => "gear", .Lamps => "lamps", .View => "view", .Lift => "lift", .Reset => "reset", .Menu => "menu", .Speed => "speed", .StickLeft => "left", .StickRight => "right", .None => ""
+    }
+}
+
+/// Words that stand somewhere, of the kind h1, h2 or p.
+fn Menu.tell(mut m: Menu, kind: str, words: str) {
+    if !m.gather || words.len() == 0 { return }
+    m.open_thing(kind, words)
+    m.told.push("}")
+}
+fn Menu.open_thing(mut m: Menu, kind: str, name: str) {
+    if m.told.len() > 0 { m.told.push(",") }
+    m.told.push("{\"k\":\"$kind\",\"n\":")
+    write_text(mut m.told, name)
+    if m.group.len() > 0 { m.told.push(",\"g\":"); write_text(mut m.told, m.group) }
+}
+fn round_to(v: f64) -> i64 { std.f64.floor(v + 0.5).to_i64() }
+fn Menu.about_thing(mut m: Menu, what: What, about: str, b: Box) {
+    m.told.push(",\"i\":\"${what.id()}\",\"b\":[${round_to(b.x)},${round_to(b.y)},${round_to(b.w)},${round_to(b.h)}]")
+    if about.len() > 0 { m.told.push(",\"d\":"); write_text(mut m.told, about) }
+}
+/// `on`: 1 chosen or ticked, 0 not, -1 it can't be.
+fn Menu.thing(mut m: Menu, kind: str, what: What, name: str, about: str, on: i64, b: Box, off: bool) {
+    // A button beside somebody's name says who it means.
+    let who = what is .GoTo { .. } || what is .Follow { .. }
+    if who { let t = "$name: ${m.label}"; m.open_thing(kind, t) } else { m.open_thing(kind, name) }
+    if kind == "check" { let s = m.small.clone(); m.about_thing(what, s, b) } else { m.about_thing(what, about, b) }
+    if on >= 0 { m.told.push(",\"on\":$on") }
+    if off { m.told.push(",\"off\":1") }
+    m.told.push("}")
+}
+fn Menu.thing_list(mut m: Menu, what: What, words: Vec<str>, at: u64, b: Box) {
+    let (label, small) = (m.label.clone(), m.small.clone())
+    m.open_thing("select", label)
+    m.about_thing(what, small, b)
+    m.told.push(",\"v\":$at,\"o\":[")
+    for i in 0..words.len() { if i > 0 { m.told.push(",") }; write_text(mut m.told, words[i]) }
+    m.told.push("]}")
+}
+fn Menu.thing_range(mut m: Menu, what: What, b: Box) {
+    let (lo, hi, by, v) = m.range_of(what)
+    let (label, small, unit) = if what is .Set { n } { (m.rows[n].label.clone(), m.rows[n].small.clone(), m.rows[n].unit.clone()) } else { ("Motor speed", "", "%") }
+    m.open_thing("range", label)
+    m.about_thing(what, small, b)
+    m.told.push(",\"v\":${num_text(v)},\"lo\":${num_text(lo)},\"hi\":${num_text(hi)},\"by\":${num_text(by)},\"t\":\"${num_text(v)}$unit\"}")
+}
+fn Menu.thing_text(mut m: Menu, what: What, text: str, hold: str, b: Box) {
+    let (label, small) = (m.label.clone(), m.small.clone())
+    m.open_thing("text", label)
+    m.about_thing(what, small, b)
+    m.told.push(",\"v\":")
+    write_text(mut m.told, text)
+    m.told.push(",\"h\":")
+    write_text(mut m.told, hold)
+    if m.focus == what { m.told.push(",\"c\":[${letters_in(text[0..m.caret])},${letters_in(text[0..m.mark])}]") }
+    m.told.push("}")
+}
+
+/// What is said aloud: a note, or what changed by itself.
+fn Menu.say_now(mut m: Menu) -> str {
+    if !m.open { return m.saying.clone() }
+    if m.board.is_some() { return m.key_name() }
+    if m.mapper.listen is .Some(l) { return "${action(l.action).label}: ${m.ask_words()}" }
+    if m.wizard is .Some(l) { return l.words() }
+    if m.clock < m.hint_until { return m.hint.clone() }
+    if m.load.len() > 0 { return m.load.clone() }
+    if m.tab == PLAYERS { return if m.net.problem.len() > 0 { m.net.problem.clone() } else if m.net.status == .Connecting { "Connecting…" } else if m.net.status == .Lost { "The connection is gone. Trying again…" } else { "" } }
+    if m.tab == HELP && m.mapper.note.len() > 0 { return m.mapper.note.clone() }
+    ""
+}
+/// While driving only these make a difference; looking at them costs next to nothing.
+fn Menu.drive_key(m: Menu) -> u64 {
+    let h = mix(17, (if m.cfg.is("gear", "high") { 1u64 } else { 0 }) + (if m.ride.lamps { 2 } else { 0 }) + (if m.can_fill { 4 } else { 0 }) + (if m.fills { 8 } else { 0 }) + m.items.len() * 16)
+    h = mix_f(mix_f(mix_f(h, m.w), m.h), m.cfg.num_or("speed", 100.0))
+    mix_s(h, m.saying)
+}
+fn Menu.tell_driving(mut m: Menu) {
+    let high = m.cfg.is("gear", "high")
+    let lit = m.ride.lamps
+    let none = box_of(0.0, 0.0, 1.0, 1.0)
+    let all: [(What, str, i64); 6] = [(What.Menu, "Menu", -1), (What.Gear, "High gear", if high { 1 } else { 0 }), (What.Lamps, "Lights", if lit { 1 } else { 0 }), (What.View, "Change view", -1), (What.Lift, "Pick up", -1), (What.Reset, "Restart", -1)]
+    for a in all { let b = if m.find(a.0) is .Some(i) { m.items[i].b } else { none }; m.thing("button", a.0, a.1, "", a.2, b, false) }
+    if m.can_fill { let f = What.Full { small: true }; let b = if m.find(f) is .Some(i) { m.items[i].b } else { none }; let t = if m.fills { "Exit full screen" } else { "Full screen" }; m.thing("button", f, t, "", -1, b, false) }
+    if m.find(.Speed) is .Some(i) { let b = m.items[i].b; m.thing_range(.Speed, b) }
+}
+/// Everything on the screen in words, if it changed since the last time; ask once a frame, after drawing.
+pub fn Menu.mirror(mut m: Menu) -> Option<str> {
+    if m.open {
+        if !m.read_due || (m.clock < m.read_at + 120.0 && m.clock >= m.read_at) { return .None }
+        m.read_key = 0
+    } else {
+        let key = m.drive_key()
+        if key == m.read_key { return .None }
+        m.read_key = key
+    }
+    m.read_due = false
+    m.read_at = m.clock
+    m.gather = true
+    m.told = ""
+    m.group = ""
+    if m.open { m.lay_out() } else { m.tell_driving() }
+    m.gather = false
+    let t = "{\"open\":${if m.open { 1u64 } else { 0 }},\"tab\":\"${TABS[m.tab]}\",\"focus\":\"${if m.open { m.focus.id() } else { "" }}\",\"say\":"
+    let say = m.say_now()
+    write_text(mut t, say)
+    t.push(",\"all\":[${m.told}]}")
+    m.told = ""
+    if t == m.read_last { return .None }
+    m.read_last = t.clone()
+    .Some(move t)
+}
+
+fn Menu.named(m: Menu, id: str) -> What {
+    for i in m.items { if !i.off && i.what.id() == id { return i.what } }
+    if !m.open { for w in [What.Menu, What.Gear, What.Lamps, What.View, What.Lift, What.Reset] { if w.id() == id { return w } } }
+    What.None
+}
+/// A screen reader went to one of these.
+pub fn Menu.focus_item(mut m: Menu, id: str) {
+    if !m.open { return }
+    if m.stale { m.compose() }
+    let w = m.named(id)
+    if w == .None || w == m.focus { return }
+    m.leave_pad()
+    m.list = .None
+    m.set_focus(w, true)
+    if m.stale { m.compose() }
+    m.show_item(w)
+}
+/// Does what pressing it does, or gives it this value: the number of a choice, how far a slider stands, or the words in a field.
+pub fn Menu.use_item(mut m: Menu, id: str, value: str) {
+    m.wake()
+    if m.stale { m.compose() }
+    let w = m.named(id)
+    if w == .None { return }
+    m.leave_pad()
+    m.list = .None
+    if m.open { m.set_focus(w, true) }
+    let sort = if m.find(w) is .Some(i) { m.items[i].sort } else { Sort.Button }
+    match sort {
+        .Button => m.press(w),
+        .Check => m.click(w),
+        .Select => { let (all, at) = m.options(w); let n = std.num.parse_u64(value) ?? NONE; if n < all.len() && n != at { m.choose_option(w, n) } },
+        .Range => { let v = std.num.parse_f64(value) catch { _ => return }; m.set_range(w, v) },
+        .Text => { m.mark = 0; m.caret = m.typed.len(); m.text(value); if value.len() == 0 { let .Field { n } = w else { return }; m.type_in(n, "") } }
+    }
+}

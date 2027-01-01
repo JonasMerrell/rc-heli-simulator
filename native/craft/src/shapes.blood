@@ -1,0 +1,351 @@
+/// Simple shapes: boxes, balls, rods, rings, pushed-out outlines and bent tubes, with the same corners in the same order
+/// as the geometries of three.js (MIT licence, three.js authors), which these are taken from.
+namespace craft
+
+/// Corners with their sides, three numbers each; colour and place in a picture only where a shape has them. Without
+/// `idx` every three corners make a triangle.
+struct Geo { p: Vec<f32>, n: Vec<f32>, uv: Vec<f32>, c: Vec<f32>, idx: Vec<u32> }
+fn Geo.new(corners: u64 = 64) -> Geo { Geo { p: Vec.with_capacity<f32>(corners * 3), n: Vec.with_capacity<f32>(corners * 3), uv: Vec.new<f32>(), c: Vec.new<f32>(), idx: Vec.new<u32>() } }
+fn Geo.corner(mut g: Geo, p: [f64; 3], n: [f64; 3]) {
+    for i in 0..3u64 { g.p.push(p[i].to_f32()) }
+    for i in 0..3u64 { g.n.push(n[i].to_f32()) }
+}
+fn Geo.tri(mut g: Geo, a: u64, b: u64, c: u64) { g.idx.push(a.to_u32()); g.idx.push(b.to_u32()); g.idx.push(c.to_u32()) }
+fn at3(v: [f32], i: u64) -> [f64; 3] { [v[i * 3].to_f64(), v[i * 3 + 1].to_f64(), v[i * 3 + 2].to_f64()] }
+fn put3(mut v: Vec<f32>, i: u64, p: [f64; 3]) { v[i * 3] = p[0].to_f32(); v[i * 3 + 1] = p[1].to_f32(); v[i * 3 + 2] = p[2].to_f32() }
+fn Geo.count(g: Geo) -> u64 { g.p.len() / 3 }
+/// Moves, turns or stretches all of it.
+fn Geo.by(move g: Geo, m: Mat4) -> Geo {
+    let o = g
+    let k = m.sides()
+    for i in 0..o.count() {
+        put3(mut o.p, i, m.at(at3(o.p, i)))
+        let n = at3(o.n, i)
+        put3(mut o.n, i, unit([k[0] * n[0] + k[3] * n[1] + k[6] * n[2], k[1] * n[0] + k[4] * n[1] + k[7] * n[2], k[2] * n[0] + k[5] * n[1] + k[8] * n[2]]))
+    }
+    o
+}
+/// Every triangle with corners of its own.
+fn Geo.loose(move g: Geo) -> Geo {
+    if g.idx.len() == 0 { return g }
+    let o = Geo.new(g.idx.len())
+    for i in g.idx {
+        let k = i.to_u64()
+        for q in 0..3u64 { o.p.push(g.p[k * 3 + q]) }
+        for q in 0..3u64 { o.n.push(g.n[k * 3 + q]) }
+        if g.uv.len() > 0 { o.uv.push(g.uv[k * 2]); o.uv.push(g.uv[k * 2 + 1]) }
+        if g.c.len() > 0 { for q in 0..3u64 { o.c.push(g.c[k * 3 + q]) } }
+    }
+    o
+}
+/// Turns triangles the right way out again after a mirroring move. Colours stay where they were.
+fn flip(move g: Geo) -> Geo {
+    let o = g
+    let i: u64 = 0
+    while i < o.count() {
+        let (a, b) = (at3(o.p, i), at3(o.p, i + 1))
+        put3(mut o.p, i, b)
+        put3(mut o.p, i + 1, a)
+        let (u, v, w) = (at3(o.n, i), at3(o.n, i + 1), at3(o.n, i + 2))
+        put3(mut o.n, i, scaled(v, -1.0))
+        put3(mut o.n, i + 1, scaled(u, -1.0))
+        put3(mut o.n, i + 2, scaled(w, -1.0))
+        i += 3
+    }
+    o
+}
+
+fn box_geo(w: f64, h: f64, d: f64) -> Geo {
+    let g = Geo.new(24)
+    g.side_of(2, 1, 0, -1.0, -1.0, d, h, w)
+    g.side_of(2, 1, 0, 1.0, -1.0, d, h, -w)
+    g.side_of(0, 2, 1, 1.0, 1.0, w, d, h)
+    g.side_of(0, 2, 1, 1.0, -1.0, w, d, -h)
+    g.side_of(0, 1, 2, 1.0, -1.0, w, h, d)
+    g.side_of(0, 1, 2, -1.0, -1.0, w, h, -d)
+    g
+}
+fn Geo.side_of(mut g: Geo, u: u64, v: u64, w: u64, du: f64, dv: f64, wide: f64, high: f64, deep: f64) {
+    let from = g.count()
+    for iy in 0..2u64 { for ix in 0..2u64 {
+        let (p, n): ([f64; 3], [f64; 3]) = ([0.0; 3], [0.0; 3])
+        p[u] = (ix.to_f64() * wide - wide / 2.0) * du
+        p[v] = (iy.to_f64() * high - high / 2.0) * dv
+        p[w] = deep / 2.0
+        n[w] = if deep > 0.0 { 1.0 } else { -1.0 }
+        g.corner(p, n)
+    } }
+    g.tri(from, from + 2, from + 1)
+    g.tri(from + 2, from + 3, from + 1)
+}
+fn plane(w: f64, h: f64) -> Geo {
+    let g = Geo.new(4)
+    for iy in steps(2) { for ix in steps(2) {
+        g.corner([ix * w - w / 2.0, -(iy * h - h / 2.0), 0.0], [0.0, 0.0, 1.0])
+        g.uv.push(ix.to_f32())
+        g.uv.push((1.0 - iy).to_f32())
+    } }
+    g.tri(0, 2, 1)
+    g.tri(2, 3, 1)
+    g
+}
+/// Two triangles for every field of a grid with `row` corners in a line.
+fn Geo.fields(mut g: Geo, rows: u64, row: u64) {
+    for j in 1..rows { for i in 1..row {
+        let (a, b, c, d) = (row * j + i - 1, row * (j - 1) + i - 1, row * (j - 1) + i, row * j + i)
+        g.tri(a, b, d)
+        g.tri(b, c, d)
+    } }
+}
+fn sphere(r: f64, across: u64, down: u64) -> Geo {
+    let g = Geo.new((across + 1) * (down + 1))
+    for iy in 0..=down {
+        let y = r * cos(iy.to_f64() / down.to_f64() * PI)
+        let ring = sqrt(max(r * r - y * y, 0.0))
+        for ix in 0..=across {
+            let phi = ix.to_f64() / across.to_f64() * FULL
+            let p: [f64; 3] = [-ring * cos(phi), y, ring * sin(phi)]
+            g.corner(p, unit(p))
+        }
+    }
+    let row = across + 1
+    for iy in 0..down { for ix in 0..across {
+        let (a, b, c, d) = (row * iy + ix + 1, row * iy + ix, row * (iy + 1) + ix, row * (iy + 1) + ix + 1)
+        if iy != 0 { g.tri(a, b, d) }
+        if iy != down - 1 { g.tri(b, c, d) }
+    } }
+    g
+}
+/// A round bar along y, closed at both ends. `top` and `low` are its radii.
+fn cylinder(top: f64, low: f64, h: f64, n: u64) -> Geo {
+    let g = Geo.new(n * 6 + 4)
+    let slope = (low - top) / h
+    for y in 0..2u64 {
+        let v = y.to_f64()
+        let r = v * (low - top) + top
+        for x in 0..=n {
+            let a = x.to_f64() / n.to_f64() * FULL
+            let (s, c) = (sin(a), cos(a))
+            g.corner([r * s, -v * h + h / 2.0, r * c], unit([s, slope, c]))
+        }
+    }
+    for x in 0..n { let (a, b, c, d) = (x, n + 1 + x, n + 2 + x, x + 1); if top > 0.0 { g.tri(a, b, d) }; if low > 0.0 { g.tri(b, c, d) } }
+    for up in [1.0f64, -1.0] {
+        let r = if up > 0.0 { top } else { low }
+        if r <= 0.0 { continue }
+        let from = g.count()
+        for x in 0..n { g.corner([0.0, h / 2.0 * up, 0.0], [0.0, up, 0.0]) }
+        for x in 0..=n { let a = x.to_f64() / n.to_f64() * FULL; g.corner([r * sin(a), h / 2.0 * up, r * cos(a)], [0.0, up, 0.0]) }
+        for x in 0..n { let i = from + n + x; if up > 0.0 { g.tri(i, i + 1, from + x) } else { g.tri(i + 1, i, from + x) } }
+    }
+    g
+}
+fn torus(r: f64, tube: f64, around: u64, long: u64, arc: f64 = FULL) -> Geo {
+    let g = Geo.new((around + 1) * (long + 1))
+    for j in 0..=around {
+        let v = j.to_f64() / around.to_f64() * FULL
+        for i in 0..=long {
+            let u = i.to_f64() / long.to_f64() * arc
+            let p: [f64; 3] = [(r + tube * cos(v)) * cos(u), (r + tube * cos(v)) * sin(u), tube * sin(v)]
+            g.corner(p, unit([p[0] - r * cos(u), p[1] - r * sin(u), p[2]]))
+        }
+    }
+    g.fields(around + 1, long + 1)
+    g
+}
+/// An outline [radius, height] turned about y.
+fn lathe(pts: [[f64; 2]], n: u64) -> Geo {
+    let (k, last) = (pts.len(), pts.len() - 1)
+    let g = Geo.new((n + 1) * k)
+    let sides = Vec.new<[f64; 3]>()
+    let before: [f64; 3] = [0.0; 3]
+    for j in 0..k {
+        if j == last { sides.push(unit(before)); break }
+        let now: [f64; 3] = [pts[j + 1][1] - pts[j][1], -(pts[j + 1][0] - pts[j][0]), 0.0]
+        sides.push(unit([now[0] + before[0], now[1] + before[1], 0.0]))
+        before = now
+    }
+    for i in 0..=n {
+        let phi = i.to_f64() * (1.0 / n.to_f64()) * FULL
+        let (s, c) = (sin(phi), cos(phi))
+        for j in 0..k { g.corner([pts[j][0] * s, pts[j][1], pts[j][0] * c], [sides[j][0] * s, sides[j][1], sides[j][0] * c]) }
+    }
+    for i in 0..n { for j in 0..last { let a = j + i * k; g.tri(a, a + k, a + 1); g.tri(a + k + 1, a + 1, a + k) } }
+    g
+}
+fn ring_geo(r0: f64, r1: f64, n: u64) -> Geo {
+    let g = Geo.new(n * 2 + 2)
+    for r in [r0, r0 + (r1 - r0)] { for i in 0..=n {
+        let a = i.to_f64() / n.to_f64() * FULL
+        let (x, y) = (r * cos(a), r * sin(a))
+        g.corner([x, y, 0.0], [0.0, 0.0, 1.0])
+        g.uv.push(((x / r1 + 1.0) / 2.0).to_f32())
+        g.uv.push(((y / r1 + 1.0) / 2.0).to_f32())
+    } }
+    for a in 0..n { let b = a + n + 1; g.tri(a, b, a + 1); g.tri(b, b + 1, a + 1) }
+    g
+}
+/// A round bar along y with round ends.
+fn capsule(r: f64, h: f64, caps: u64, n: u64) -> Geo {
+    let g = Geo.new((caps * 2 + 2) * (n + 1))
+    let row = n + 1
+    for iy in 0..=caps * 2 + 1 {
+        let (y, wide, up) = if iy <= caps {
+            let a = iy.to_f64() / caps.to_f64() * PI / 2.0
+            (-h / 2.0 - r * cos(a), r * sin(a), -r * cos(a))
+        } else {
+            let a = (iy - caps - 1).to_f64() / caps.to_f64() * PI / 2.0
+            if iy == caps + 1 { (h / 2.0, r, 0.0f64) } else { (h / 2.0 + r * sin(a), r * cos(a), r * sin(a)) }
+        }
+        for ix in 0..=n { let t = ix.to_f64() / n.to_f64() * PI * 2.0; g.corner([-wide * cos(t), y, wide * sin(t)], unit([-wide * cos(t), up, wide * sin(t)])) }
+        if iy > 0 { for ix in 0..n { let (a, b) = ((iy - 1) * row + ix, iy * row + ix); g.tri(a, a + 1, b); g.tri(a + 1, b + 1, b) } }
+    }
+    g
+}
+
+/// How an outline is pushed out: how far, and the rounding of its edges. `layers` 0: sharp edges.
+@derive(Copy)
+struct Push { depth: f64 = 1.0, thick: f64 = 0.0, size: f64 = 0.0, back: f64 = 0.0, layers: u64 = 0 }
+/// Which way a corner of an outline moves when all its edges move out by 1.
+fn outward(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    let (ax, ay, bx, by) = (p[0] - a[0], p[1] - a[1], b[0] - p[0], b[1] - p[1])
+    let tiny = std.f64.EPSILON
+    let square = ax * ax + ay * ay
+    let bend = ax * by - ay * bx
+    if abs(bend) > tiny {
+        let (la, lb) = (sqrt(square), sqrt(bx * bx + by * by))
+        let (qx, qy, rx, ry) = (a[0] - ay / la, a[1] + ax / la, b[0] - by / lb, b[1] + bx / lb)
+        let k = ((rx - qx) * by - (ry - qy) * bx) / bend
+        let (x, y) = (qx + ax * k - p[0], qy + ay * k - p[1])
+        let l = x * x + y * y
+        if l <= 2.0 { return [x, y] }
+        let s = sqrt(l / 2.0)
+        return [x / s, y / s]
+    }
+    let on = if ax > tiny { bx > tiny } else if ax < -tiny { bx < -tiny } else { sign(ay) == sign(by) }
+    if on { let s = sqrt(square); [-ay / s, ax / s] } else { let s = sqrt(square / 2.0); [ax / s, ay / s] }
+}
+fn extrude(outline: [[f64; 2]], how: Push) -> Geo {
+    let q = Vec.new<[f64; 2]>()
+    for p in outline { if q.len() == 0 || q[q.len() - 1][0] != p[0] || q[q.len() - 1][1] != p[1] { q.push(p) } }
+    if !clockwise(q) { q.reverse() }
+    // Corners that lie on each other, also the last on the first.
+    let i: u64 = 1
+    let before = q[0]
+    while i <= q.len() {
+        let k = i % q.len()
+        let p = q[k]
+        let (dx, dy, big) = (p[0] - before[0], p[1] - before[1], max(max(abs(p[0]), abs(p[1])), max(abs(before[0]), abs(before[1]))))
+        if dx * dx + dy * dy <= 1e-10 * 1e-10 * big * big { q = [q[j] for j in 0..q.len() if j != k] } else { before = p; i += 1 }
+    }
+    let n = q.len()
+    let out = [outward(q[i], q[(i + n - 1) % n], q[(i + 1) % n]) for i in 0..n]
+    let pts = Vec.new<[f64; 3]>()
+    let faces = Vec.new<u32>()
+    let none = Vec.new<Vec<[f64; 2]>>()
+    for b in 0..how.layers {
+        let t = b.to_f64() / how.layers.to_f64()
+        let (z, s) = (how.thick * cos(t * PI / 2.0), how.size * sin(t * PI / 2.0) + how.back)
+        let flat = [[q[i][0] + out[i][0] * s, q[i][1] + out[i][1] * s] for i in 0..n]
+        for p in flat { pts.push([p[0], p[1], -z]) }
+        if b == 0 { faces = triangulate(mut flat, mut none) }
+    }
+    if how.layers == 0 { let flat = q.clone(); faces = triangulate(mut flat, mut none) }
+    let s = how.size + how.back
+    for z in [0.0f64, how.depth] { for i in 0..n { pts.push(if how.layers > 0 { [q[i][0] + out[i][0] * s, q[i][1] + out[i][1] * s, z] } else { [q[i][0], q[i][1], z] }) } }
+    for k in 0..how.layers {
+        let t = (how.layers - 1 - k).to_f64() / how.layers.to_f64()
+        let (z, s) = (how.thick * cos(t * PI / 2.0), how.size * sin(t * PI / 2.0) + how.back)
+        for i in 0..n { pts.push([q[i][0] + out[i][0] * s, q[i][1] + out[i][1] * s, how.depth + z]) }
+    }
+    let layers = 1 + how.layers * 2
+    let order = Vec.new<u64>()
+    for i in 0..faces.len() / 3 { for k in [2u64, 1, 0] { order.push(faces[i * 3 + k].to_u64()) } }
+    for f in faces { order.push(f.to_u64() + n * layers) }
+    for e in 0..n {
+        let j = n - 1 - e
+        let k = if j == 0 { n - 1 } else { j - 1 }
+        for l in 0..layers { let (a, b, c, d) = (j + n * l, k + n * l, k + n * (l + 1), j + n * (l + 1)); for v in [a, b, d, b, c, d] { order.push(v) } }
+    }
+    let g = Geo.new(order.len())
+    for v in order { for k in 0..3u64 { g.p.push(pts[v][k].to_f32()) } }
+    for i in 0..order.len() / 3 {
+        let (a, b, c) = (at3(g.p, i * 3), at3(g.p, i * 3 + 1), at3(g.p, i * 3 + 2))
+        let side = unit(at3([x.to_f32() for x in cross(less(c, b), less(a, b))], 0))
+        for k in 0..3u64 { for v in side { g.n.push(v.to_f32()) } }
+    }
+    g
+}
+
+fn gap(a: [f64; 3], b: [f64; 3]) -> f64 { let d = less(a, b); pow(dot(d, d), 0.25) }
+/// A curve through points, without loops or overshoot (centripetal Catmull-Rom).
+fn through(pts: [[f64; 3]], t: f64) -> [f64; 3] {
+    let l = pts.len()
+    let p = (l - 1).to_f64() * t
+    let i = floor(p).to_u64()
+    let w = p - floor(p)
+    if w == 0.0 && i == l - 1 { i = l - 2; w = 1.0 }
+    let (p1, p2) = (pts[i], pts[i + 1])
+    let p0 = if i > 0 { pts[i - 1] } else { [pts[0][0] - pts[1][0] + pts[0][0], pts[0][1] - pts[1][1] + pts[0][1], pts[0][2] - pts[1][2] + pts[0][2]] }
+    let p3 = if i + 2 < l { pts[i + 2] } else { [pts[l - 1][0] - pts[l - 2][0] + pts[l - 1][0], pts[l - 1][1] - pts[l - 2][1] + pts[l - 1][1], pts[l - 1][2] - pts[l - 2][2] + pts[l - 1][2]] }
+    let (d0, d1, d2) = (gap(p0, p1), gap(p1, p2), gap(p2, p3))
+    if d1 < 1e-4 { d1 = 1.0 }
+    if d0 < 1e-4 { d0 = d1 }
+    if d2 < 1e-4 { d2 = d1 }
+    let o: [f64; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        let (x0, x1, x2, x3) = (p0[k], p1[k], p2[k], p3[k])
+        let t1 = ((x1 - x0) / d0 - (x2 - x0) / (d0 + d1) + (x2 - x1) / d1) * d1
+        let t2 = ((x2 - x1) / d1 - (x3 - x1) / (d1 + d2) + (x3 - x2) / d2) * d1
+        let (c2, c3) = (-3.0 * x1 + 3.0 * x2 - 2.0 * t1 - t2, 2.0 * x1 - 2.0 * x2 + t1 + t2)
+        o[k] = x1 + t1 * w + c2 * (w * w) + c3 * (w * w * w)
+    }
+    o
+}
+/// A tube along `f` (0 to 1): `n` pieces of the same length, `m` corners around. It does not twist.
+fn tube_geo(n: u64, r: f64, m: u64, f: f64 -> [f64; 3]) -> Geo {
+    let sums: Vec<f64> = [0.0]
+    let last = f(0.0)
+    let sum: f64 = 0.0
+    for i in 1..=200u64 { let p = f(i.to_f64() / 200.0); sum += long(less(p, last)); sums.push(sum); last = p }
+    // Where along the curve each share of its length ends.
+    let spots = Vec.new<f64>()
+    for i in 0..=n {
+        let want = i.to_f64() / n.to_f64() * sums[200]
+        let (low, high): (i64, i64) = (0, 200)
+        while low <= high {
+            let k = low + (high - low) / 2
+            let v = sums[k.to_u64()]
+            if v < want { low = k + 1 } else if v > want { high = k - 1 } else { high = k; break }
+        }
+        let k = high.to_u64()
+        spots.push(if sums[k] == want { k.to_f64() / 200.0 } else { (k.to_f64() + (want - sums[k]) / (sums[k + 1] - sums[k])) / 200.0 })
+    }
+    let g = Geo.new((n + 1) * (m + 1))
+    let along = [unit(less(f(min(t + 0.0001, 1.0)), f(max(t - 0.0001, 0.0)))) for t in spots]
+    let a = along[0]
+    let least: f64 = 1e300
+    let first: [f64; 3] = [0.0; 3]
+    for k in 0..3u64 { if abs(a[k]) <= least { least = abs(a[k]); first = [0.0; 3]; first[k] = 1.0 } }
+    let side = cross(a, unit(cross(a, first)))
+    for i in 0..=n {
+        if i > 0 {
+            let v = cross(along[i - 1], along[i])
+            if long(v) > std.f64.EPSILON { side = turn_about(unit(v), std.f64.acos(clamp(dot(along[i - 1], along[i]), -1.0, 1.0))).at(side) }
+        }
+        let other = cross(along[i], side)
+        let p = f(spots[i])
+        for j in 0..=m {
+            let v = j.to_f64() / m.to_f64() * PI * 2.0
+            let (s, c) = (sin(v), -cos(v))
+            let d = unit([c * side[0] + s * other[0], c * side[1] + s * other[1], c * side[2] + s * other[2]])
+            g.corner([p[0] + r * d[0], p[1] + r * d[1], p[2] + r * d[2]], d)
+        }
+    }
+    for j in 1..=n { for i in 1..=m {
+        let (a, b, c, d) = ((m + 1) * (j - 1) + i - 1, (m + 1) * j + i - 1, (m + 1) * j + i, (m + 1) * (j - 1) + i)
+        g.tri(a, b, d)
+        g.tri(b, c, d)
+    } }
+    g
+}

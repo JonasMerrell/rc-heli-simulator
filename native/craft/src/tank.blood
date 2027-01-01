@@ -1,0 +1,275 @@
+/// The mini tank: a small tracked robot, printed in ABS with TPU belts. Hull, lid, turret and wheels are the shapes of the real
+/// prints; the belts, screws, switch and board are made here with the sizes of its CAD. It has no axles or springs, so nothing of
+/// the trucks' running gear is in it.
+namespace craft
+
+// The belt: 34 links that run round both wheels, 14 of them to one turn. RUN is the radius of its middle, where it doesn't stretch;
+// the band is 1.2 thick, its bars stand 2.4 above that and its teeth reach into the drive wheel.
+const LINK: f64 = 8.272860654453122
+const RUN: f64 = 18.433333333333334
+const LINKS: u64 = 34
+const LOOP: f64 = 281.27726225140617
+const BASE: f64 = 41.364303272265616
+const HALF: f64 = 0.6
+const REACH: f64 = 21.433333333333334
+const WIDE: f64 = 14.6
+const SIDE: f64 = 44.1
+// The CAD has x right, y to the front and z up from its own zero.
+const GROUND: f64 = 13.333333333333334
+const BACK: f64 = 35.665
+const SHAFT: f64 = -34.835
+fn cad(x: f64, y: f64, z: f64) -> [f64; 3] { [x, z + GROUND, BACK - y] }
+
+/// Shades a machined shape: flat faces stay flat, also where they run into a rounding, and only the roundings are smooth. `light`:
+/// how much light gets to each triangle, so holes and slots are dark inside; the corners carry it as their colour.
+fn crisp(pos: [f32], idx: [u32], glow: [u8]) -> Geo {
+    let (nt, nv) = (idx.len() / 3, pos.len() / 3)
+    let (n, size, face) = (Vec.with_capacity<[f64; 3]>(nt), Vec.with_capacity<f64>(nt), [i for i in 0..nt])
+    let start = Vec.filled<u64>(nv + 1, 0)
+    for t in 0..nt {
+        let a = at3(pos, idx[t * 3].to_u64())
+        let q = cross(less(at3(pos, idx[t * 3 + 1].to_u64()), a), less(at3(pos, idx[t * 3 + 2].to_u64()), a))
+        let l = long(q)
+        if l == 0.0 { l = 1.0 }
+        n.push([single(q[0] / l), single(q[1] / l), single(q[2] / l)])
+        size.push(single(l / 2.0))
+        for k in 0..3u64 { start[idx[t * 3 + k].to_u64() + 1] += 1 }
+    }
+    for i in 0..nv { start[i + 1] += start[i] }
+    let (round, at) = (Vec.filled<u64>(idx.len(), 0), start.clone())
+    for i in 0..idx.len() {
+        let v = idx[i].to_u64()
+        round[at[v]] = i / 3
+        at[v] += 1
+    }
+    // Triangles that lie flat next to each other make one face.
+    let edges = Map.new<u64, u64>()
+    for t in 0..nt { for k in 0..3u64 {
+        let (a, b) = (idx[t * 3 + k].to_u64(), idx[t * 3 + (k + 1) % 3].to_u64())
+        let e = if a < b { a * 65536 + b } else { b * 65536 + a }
+        let s = edges.get(e) ?? nt
+        if s == nt { edges.insert(e, t) } else if dot(n[s], n[t]) > 0.9995 {
+            let (from, to) = (top_of(mut face, t), top_of(mut face, s))
+            face[from] = to
+        }
+    } }
+    let whole = Vec.filled<f64>(nt, 0.0)
+    for t in 0..nt { face[t] = top_of(mut face, t) }
+    for t in 0..nt { whole[face[t]] = single(whole[face[t]] + size[t]) }
+    let g = Geo.new(nt * 3)
+    let met = Vec.new<u64>()
+    for t in 0..nt {
+        let shade = (0.04 + 0.96 * pow(glow[t].to_f64() / 255.0, 1.3)).to_f32()
+        for k in 0..3u64 {
+            let (v, s) = (idx[t * 3 + k].to_u64(), n[t])
+            if whole[face[t]] < 25.0 {
+                s = [0.0; 3]
+                met.clear()
+                for i in start[v]..start[v + 1] {
+                    let q = round[i]
+                    if dot(n[q], n[t]) <= 0.8 { continue }
+                    let f = face[q]
+                    let w: f64 = if met.contains(f) { 0.0 } else { whole[f] * whole[f] + 1e-6 }
+                    met.push(f)
+                    s = plus(s, scaled(n[q], w))
+                }
+            }
+            let l = long(s)
+            if l == 0.0 { l = 1.0 }
+            g.corner(at3(pos, v), [s[0] / l, s[1] / l, s[2] / l])
+            for q in 0..3u64 { g.c.push(shade) }
+        }
+    }
+    g
+}
+fn single(x: f64) -> f64 { x.to_f32().to_f64() }
+fn top_of(mut face: Vec<u64>, from: u64) -> u64 {
+    let i = from
+    while face[i] != i {
+        face[i] = face[face[i]]
+        i = face[i]
+    }
+    i
+}
+/// A printed part, or two that are drawn as one.
+fn printed(goods: Goods, names: [str]) -> Shape {
+    let o = Shape { p: [], n: [], uv: [], color: [], surf: [], link: [], idx: [] }
+    for name in names {
+        let q = goods.mesh(name)
+        let g = crisp(q.p, q.idx, q.light)
+        more(mut o.p, g.p)
+        more(mut o.n, g.n)
+        more(mut o.color, g.c)
+    }
+    o
+}
+
+// ---- The belts
+/// Pushes an outline [along, out] across the belt; each end draws in by `cut` above the band.
+fn bar(line: [[f64; 2]], wide: f64, x: f64, z: f64, cut: f64) -> Geo {
+    let m = line.len()
+    let (pos, idx) = (Vec.new<f32>(), Vec.new<u32>())
+    for s in SIDES { for q in line {
+         pos.push((x + s * (wide / 2.0 - max(0.0, (q[1] - HALF - 0.25) * cut))).to_f32())
+         pos.push(q[1].to_f32())
+         pos.push((z + q[0]).to_f32())
+     } }
+    for i in 0..m {
+        let j = (i + 1) % m
+        if j != 0 { six(mut idx, i, j, i + m, j, j + m, i + m) }
+        if i > 1 { six(mut idx, 0, i, i - 1, m, m + i - 1, m + i) }
+    }
+    creased(pos, idx)
+}
+/// Both belts rolled out flat: x across the tank, y out from the middle of the band, z along it. `link` is the place along the belt
+/// that a point goes round the wheels with: its own for the band, the middle of the bar for stiff bars and teeth.
+fn belts() -> Shape {
+    let o = Shape { p: [], n: [], uv: [], color: [], surf: [], link: [], idx: [] }
+    let rib: Vec<[f64; 2]> = [[-1.4, HALF - 0.05]]
+    for a in [15f64, 45.0, 75.0, 105.0, 135.0, 165.0] {
+        let q = a * PI / 180.0
+        rib.push([-0.8 * cos(q), HALF + 1.6 + 0.8 * sin(q)])
+    }
+    rib.push([1.4, HALF - 0.05])
+    let tooth: [[f64; 2]; 6] = [[1.3, 0.05 - HALF], [1.3, -1.1], [0.7, -3.4], [-0.7, -3.4], [-1.3, -1.1], [-1.3, 0.05 - HALF]]
+    for x in [-SIDE, SIDE] {
+        for i in steps(LINKS) {
+            let z = (i + 0.5) * LINK
+            for g in [bar(rib, WIDE, x, z, 1.395), bar(tooth, 4.0, x, z, 0.0)] {
+                more(mut o.p, g.p)
+                more(mut o.n, g.n)
+                for q in 0..g.count() { o.link.push(z.to_f32()) }
+            }
+        }
+        let (n, w) = (LINKS.to_f64() * 4.0, WIDE / 2.0)
+        let band: [[f64; 2]; 4] = [[-w, HALF], [w, HALF], [w, -HALF], [-w, -HALF]]
+        let out: [[f64; 2]; 4] = [[0.0, 1.0], [1.0, 0.0], [0.0, -1.0], [-1.0, 0.0]]
+        for i in steps(LINKS * 4) { for k in 0..4u64 {
+            let (a, c, z0, z1) = (band[k], band[(k + 1) % 4], i / n * LOOP, (i + 1.0) / n * LOOP)
+            for (q, z) in [(a, z0), (a, z1), (c, z0), (c, z0), (a, z1), (c, z1)] {
+                for v in [x + q[0], q[1], z] { o.p.push(v.to_f32()) }
+                for v in [out[k][0], out[k][1], 0.0] { o.n.push(v.to_f32()) }
+                o.link.push(z.to_f32())
+            }
+        } }
+    }
+    o
+}
+/// How far a belt has run when its drive wheel has turned by `angle`.
+fn belt_run(angle: f64) -> f64 { (-angle * RUN) % LOOP }
+/// GLSL for the coat with `belt`: where a corner of the belts goes. It wants `link` as an attribute and `Model.belts` as the uniform
+/// beltRun. n: outwards, t: along. Along the ground to the front, up round the front wheel, back over the top and down round the
+/// drive wheel. Take p as the corner and n * normal.y + t * normal.z + (normal.x, 0, 0) as its side.
+pub fn belt_glsl() -> str {
+    r#"void beltAt(vec3 position, float link, vec2 beltRun, out vec3 p, out vec3 n, out vec3 t) {
+  const float R = 18.4333, B = 41.3643; float s = mod(link + (position.x < 0. ? beltRun.x : beltRun.y), 281.2773), arc = 57.9100, a;
+  if (s < 2. * B) { n = vec3(0., -1., 0.); t = vec3(0., 0., -1.); p = vec3(0., -R, B - s); } else if (s < 2. * B + arc) { a = (s - 2. * B) / R; n = vec3(0., -cos(a), -sin(a)); t = vec3(0., sin(a), -cos(a)); p = n * R - vec3(0., 0., B); }
+  else if (s < 4. * B + arc) { n = vec3(0., 1., 0.); t = vec3(0., 0., 1.); p = vec3(0., R, s - 3. * B - arc); } else { a = (s - 4. * B - arc) / R; n = vec3(0., cos(a), sin(a)); t = vec3(0., -sin(a), cos(a)); p = n * R + vec3(0., 0., B); }
+  p += vec3(position.x, 21.4333, 0.) + n * position.y + t * (position.z - link); }"#
+}
+
+/// A box between two corners of the CAD.
+fn Part.cad_box(mut p: Part, mat: Mat, x: [f64; 2], y: [f64; 2], z: [f64; 2]) {
+    let q = cad((x[0] + x[1]) / 2.0, (y[0] + y[1]) / 2.0, (z[0] + z[1]) / 2.0)
+    p.box(x[1] - x[0], z[1] - z[0], y[1] - y[0], mat, q[0], q[1], q[2])
+}
+/// A socket head screw: `dir` is where its head looks.
+fn Part.screw(mut p: Part, k: Kit, q: [f64; 3], axis: Axis, dir: f64) {
+    for (r, h, d, dark, n) in [(2.75f64, 2.6f64, 1.3f64, false, 22u64), (2.45, 0.4, 2.8, false, 22), (1.45, 0.1, 3.0, true, 6)] {
+        let (dx, dy): (f64, f64) = if axis == .X { (d * dir, 0.0) } else { (0.0, d * dir) }
+        p.disc(r, h, if dark { k.dark } else { k.black }, q[0] + dx, q[1] + dy, q[2], axis, n)
+    }
+}
+/// The turret's own measures: its shaft is at 0.
+fn on_turret(x: f64, y: f64, z: f64) -> [f64; 3] { [x, z + GROUND, 70.5 - y] }
+fn print_coat(mut m: Model, color: u32, layers: Layers) -> u64 {
+    m.coats.push(Coat { color: light(color), rough: 0.6, painted: true, layers })
+    m.coats.len() - 1
+}
+
+/// The tank. `Pose.turret` turns its turret, and `muzzle` sits at the end of the barrel. With a plain lid there is neither.
+fn build_tank(goods: Goods, b: Look) -> Model {
+    let (m, armed, level) = (Model.new(), b.top != "lid", vehicle("tank").size.cg)
+    let k = Kit.new(mut m, Look { paint: b.hull, roof: b.cover, ..b.clone() })
+    let root = m.joint(-1)
+    let mm = m.joint(root.to_i64(), 0.0, -level / 1000.0)
+    m.nodes[mm].scale = [0.001; 3]
+    let (hull, cover, grey) = (print_coat(mut m, b.hull, .Y), print_coat(mut m, b.cover, .Y), print_coat(mut m, b.wheels, .X))
+    m.coats.push(Coat { color: light(0x1b1b1c), rough: 0.72, belt: true })
+    let (rubber, bush) = (m.coats.len() - 1, plain(0xc9c7c0, 0.6))
+    let p = Part.on(mut m, mm.to_i64(), k)
+    for x in [-30.9f64, 30.9] { for y in [-10f64, 82.891] { p.screw(k, cad(x, y, 44.9), .Y, 1.0) } }
+    // The board under the vents: what shows of it through them and through the opening for the plug. Light can't be kept out of a closed
+    // box here, so what is inside has dark colours, in a black box that is only seen from within.
+    let (green, blue, clamps, tin, mid) = (plain(0x052412, 0.6), plain(0x0b1322, 0.6), plain(0x0d3a1a, 0.6), plain(0x26282a, 0.5, 0.4), cad(0.0, 36.8, 34.7))
+    p.add(flip(box_geo(67.6, 17.4, 97.8).loose()), k.dark, mid[0], mid[1], mid[2])
+    p.cad_box(green, [-27.0, 27.0], [-11.8, 51.7], [30.3, 31.9])
+    p.cad_box(blue, [-18.6, 10.4], [-10.2, 42.8], [34.4, 36.0])
+    p.cad_box(tin, [-8.6, 0.4], [-11.2, -4.4], [36.0, 39.2])
+    p.cad_box(tin, [-13.0, 5.0], [20.0, 38.0], [36.0, 39.0])
+    for x in [-26.4f64, 19.5] { for y in [-5f64, 2.8] { p.cad_box(clamps, [x, x + 6.9], [y, y + 7.0], [31.9, 41.9]) } }
+    for y in [10.6f64, 18.4] { p.cad_box(clamps, [-26.4, -19.5], [y, y + 7.0], [31.9, 41.9]) }
+    p.cad_box(k.black, [-24.3, 21.4], [44.7, 63.7], [31.9, 34.4])
+    for x in [-18f64, 8.6] { p.cad_box(k.black, [x, x + 1.8], [-9.0, 41.0], [31.9, 34.4]) }
+    // The rocker switch on the right: a frame, and the rocker pressed in at one end.
+    let r = cad(0.0, 35.5, 9.0)
+    p.block(2.2, 15.0, 21.0, 0.5, k.black, 46.4, r[1], r[2])
+    p.box(0.2, 12.6, 18.6, k.dark, 47.5, r[1], r[2])
+    p.block(1.8, 12.0, 17.8, 0.4, plain(0x222223, 0.55), 47.3, r[1], r[2], 0.0, 0.055, 0.0)
+    p.box(0.2, 5.0, 0.9, k.white, 48.4, r[1], r[2] - 5.0, 0.0, 0.055, 0.0)
+    // Lamps for the game: in the real one the two recesses at the front are empty.
+    for s in SIDES {
+        let x = s * 21.5
+        p.cad_box(k.black, [x - 5.9, x + 5.9], [89.7, 91.4], [32.7, 35.4])
+        for o in [-2.6f64, 2.6] {
+            let c = cad(x + o, 91.4, 34.35)
+            p.block(4.8, 3.1, 1.6, 0.5, k.lens, c[0], c[1], c[2] - 0.6)
+        }
+    }
+    // Idlers turn on a bush, held by a screw.
+    for s in SIDES {
+        let c = cad(0.0, BACK + BASE, 8.1)
+        p.disc(5.0, 13.2, bush, s * 42.6, c[1], c[2], .X, 28)
+        p.screw(k, [s * 49.2, c[1], c[2]], .X, s)
+    }
+    p.build(mut m)
+
+    let body = m.shape(printed(goods, ["hull", "hatch"]))
+    m.part(mm, body, hull, true)
+    let lid = m.shape(printed(goods, [if armed { "plate" } else { "lid" }]))
+    m.part(mm, lid, cover, true)
+    let wheels = [m.shape(printed(goods, ["idler"])), m.shape(printed(goods, ["drive"]))]
+    for (z, shape) in [(-BASE, wheels[0]), (BASE, wheels[1])] { for s in [1f64, -1.0] {
+        let g = m.joint(mm.to_i64(), s * SIDE, REACH, z)
+        let n = m.part(g, shape, grey, true)
+        m.nodes[n].at[0] = s * (36.6 - SIDE)
+        if s < 0.0 { m.nodes[n].turn = quat_y(PI) }
+        m.wheels.push(g)
+    } }
+    let round = m.shape(belts())
+    m.part(mm, round, rubber, true)
+
+    if armed {
+        let tower = m.joint(mm.to_i64(), 0.0, 0.0, SHAFT)
+        m.gear.tower = tower.to_i64()
+        let t = Part.on(mut m, tower.to_i64(), k)
+        let gun = m.shape(printed(goods, ["turret", "barrel"]))
+        m.part(tower, gun, cover, true)
+        for s in SIDES { t.screw(k, on_turret(s * 15.0, 70.5, 65.2), .Y, 1.0) }
+        let (e, q, o) = (on_turret(0.0, 123.0, 65.0), on_turret(0.0, 37.7, 74.4), on_turret(0.0, 130.6, 65.0))
+        t.disc(2.6, 0.4, k.dark, e[0], e[1], e[2], .Z, 16)
+        // The eye that sees the shots of the others stands up through the roof and looks to the rear.
+        t.block(5.4, 4.8, 1.9, 0.3, k.black, q[0], q[1] + 2.4, q[2])
+        t.ball(2.0, plain(0x0b0b0d, 0.12), q[0], q[1] + 2.5, q[2] + 0.8, 1.0, 1.0, 0.9, 16)
+        t.disc(2.05, 0.6, k.black, q[0], q[1] + 2.5, q[2] + 1.0, .Z, 18)
+        for d in [-1.6f64, 0.0, 1.6] { t.box(0.5, 1.6, 0.4, k.steel, d, q[1] - 0.6, q[2]) }
+        t.build(mut m)
+        m.muzzle = m.joint(tower.to_i64(), o[0], o[1], o[2]).to_i64()
+    }
+    m.gear.tank = true
+    m.bright = 0.8
+    let (lamp, eye): ([f64; 3], [f64; 3]) = (cad(0.0, 98.6, 34.6), if armed { [0.0, 80.0 + GROUND, SHAFT - 16.0] } else { [0.0, 56.0 + GROUND, -30.0] })
+    m.lamp = [lamp[0] / 1000.0, (lamp[1] - level) / 1000.0, lamp[2] / 1000.0]
+    m.mount = [eye[0] / 1000.0, (eye[1] - level) / 1000.0, eye[2] / 1000.0]
+    m.sorted()
+}

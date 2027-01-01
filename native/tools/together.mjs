@@ -1,0 +1,23 @@
+// The three.js version and the Blood one drive together through a server of their own, on a free port; pictures from both.
+//   node native/tools/together.mjs <three.js page.html> <Blood page.html> <out folder>
+import { createRequire } from 'node:module'; import { mkdirSync, readFileSync } from 'node:fs'; import { createServer } from 'node:http'; import { spawn } from 'node:child_process'; import net from 'node:net';
+const { chromium } = createRequire(import.meta.url)('playwright-core'), [a, b, out] = process.argv.slice(2), wait = (ms) => new Promise((r) => { setTimeout(r, ms); }); mkdirSync(out, { recursive: true });
+const port = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); }), server = spawn('python3', ['-B', new URL('../../tools/serve.py', import.meta.url).pathname, String(port)], { stdio: 'ignore' }); process.on('exit', () => server.kill('SIGKILL'));
+const files = createServer((q, r) => { r.setHeader('content-type', 'text/html'); r.end(q.url === '/a' ? readFileSync(a) : q.url === '/b' ? readFileSync(b) : ''); }).listen(0); await new Promise((r) => files.once('listening', r));
+// A page always asks the server it came from, so what is for the game's server goes on to it.
+files.on('upgrade', (q, from, head) => { const to = net.connect(port, '127.0.0.1', () => { to.write(`${q.method} ${q.url} HTTP/1.1\r\n`); for (let i = 0; i < q.rawHeaders.length; i += 2) to.write(`${q.rawHeaders[i]}: ${q.rawHeaders[i + 1]}\r\n`); to.write('\r\n'); to.write(head); from.pipe(to); to.pipe(from); }); for (const x of [from, to]) x.on('error', () => { from.destroy(); to.destroy(); }); });
+const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', args: ['--no-sandbox', '--use-angle=vulkan', '--enable-features=Vulkan', '--ignore-gpu-blocklist', '--enable-gpu', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'] });
+const open = async (path, name, truck, cam) => {
+  const c = await browser.newContext({ viewport: { width: 960, height: 540 } }), p = await c.newPage(); p.on('console', (m) => { if (m.type() === 'error') console.log(name, m.text().slice(0, 300)); }); p.on('pageerror', (e) => console.log(name, e.message));
+  await p.addInitScript((s) => localStorage.setItem('crawler.settings', s), JSON.stringify({ map: 'rocks', truck, cam, name, room: 'trial', server: `127.0.0.1:${port}`, online: 'yes', lamps: 'on', volume: 0 }));
+  await p.goto(`http://127.0.0.1:${files.address().port}${path}`); for (let i = 0; i < 600 && !(await p.evaluate(() => (window.s1 ? s1.loading.then(() => true) : !!window.game?.ready()))); i++) await wait(100); return p;
+};
+const three = await open('/a', 'Three', 'racer', 'pilot'), blood = await open('/b', 'Blood', 'tank', 'pilot'), both = [['three', three], ['blood', blood]], shoot = async (n) => { for (const [k, p] of both) await p.screenshot({ path: `${out}/${n}-${k}.png` }); };
+const where = async (n) => console.log(n, await three.evaluate(() => [...s1.sim.pos].map((x) => +x.toFixed(3)).join(' ')), '|', await blood.evaluate(() => JSON.stringify(game.tell())));
+for (const [, p] of both) { await p.mouse.click(200, 502); await wait(1500); } await wait(2500); await shoot('1'); await where('start');
+// The three.js truck stands behind the other one and pushes it.
+const [tx, , tz] = await blood.evaluate(() => game.tell().at); await three.evaluate(([x, z]) => s1.standAt(x, z + 0.32, 0), [tx, tz]); await wait(800); await where('behind it'); await three.keyboard.down('KeyW'); await wait(2500); await shoot('push'); await three.keyboard.up('KeyW'); await where('pushed'); await three.evaluate(([x, z]) => s1.standAt(x - 0.34, z, 0), [tx, tz]); await wait(300);
+await blood.keyboard.down('KeyW'); await wait(2500); await shoot('2'); await blood.keyboard.up('KeyW'); await where('blood drove'); await three.keyboard.down('KeyW'); await three.keyboard.down('KeyD'); await wait(2500); await shoot('3'); await three.keyboard.up('KeyW'); await three.keyboard.up('KeyD'); await where('three drove');
+await three.keyboard.press('Escape'); await blood.keyboard.press('Escape'); await wait(400); for (const [, p] of both) await p.mouse.click(160, 126); await wait(500); await shoot('4');
+await three.close(); await wait(1500); await shoot2(); async function shoot2() { await blood.screenshot({ path: `${out}/5-blood.png` }); } await where2(); async function where2() { console.log('three left:', await blood.evaluate(() => JSON.stringify(game.tell()))); }
+await browser.close(); files.close(); server.kill('SIGKILL');

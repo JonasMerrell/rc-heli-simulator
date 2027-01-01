@@ -1,0 +1,226 @@
+/// The ways to watch the truck: walking beside it, low behind it, from on board, and around it while it stands in the garage
+/// (web/drive.js).
+namespace crawler
+
+const EASY: f64 = 0.54
+
+@derive(Copy)
+pub struct Cam {
+    set: bool = false
+    fov: f64 = 30.0
+    zoom_by: f64 = 1.0
+    /// Around the truck and up, while you look at it in the garage.
+    spin: f64 = 3.75
+    tilt_up: f64 = 0.3
+    /// How high you look from: -1 is just above the ground, 1 is straight from above.
+    high: f64 = 0.0
+    /// How far you looked around it, and how far you still have to walk around it.
+    turned: f64 = 0.0
+    around: f64 = 0.0
+    idle: f64 = 9.0
+    gaze_x: f64 = 0.0
+    gaze_y: f64 = 0.0
+    gaze_at: f64 = 0.0
+    bearing: f64 = 0.0
+    /// Nothing helps to see it: the view has dropped in behind it.
+    ducked: bool = false
+    hidden: f64 = 0.0
+    raise: f64 = 0.0
+    glance: f64 = 0.0
+    walk_x: f64 = 0.0
+    walk_z: f64 = -0.6
+    chase: heli.Vec3 = heli.Vec3.ZERO
+    aim: heli.Vec3 = heli.Vec3.ZERO
+}
+@derive(Copy, Eq)
+pub enum View { Beside, Behind, Aboard }
+/// What the player asks of the camera, and the settings that matter to it.
+@derive(Copy)
+pub struct Wish {
+    /// The right stick or its keys, from -1 to 1: right and up are positive.
+    x: f64 = 0.0, y: f64 = 0.0
+    centre: bool = false
+    /// The picture is held by a finger or the mouse.
+    held: bool = false
+    /// Look at the truck from all around, as in the garage.
+    show: bool = false
+    view: View = .Beside
+    /// The camera on board: how far it is tilted and how wide it sees, in degrees.
+    tilt: f64 = -5.0, wide: f64 = 80.0
+    /// How much you want to see beside it, in metres.
+    span: f64 = 0.85
+    /// Width of the picture over its height, and how much of its left side a menu covers, as a share of its width.
+    shape: f64 = 1.7778, covered: f64 = 0.0
+}
+
+fn Cam.level(c: Cam, usual: f64) -> f64 { usual + (if c.high > 0.0 { c.high * (1.45 - usual) } else { c.high * (usual - 0.05) }) }
+fn turned_by(a: f64) -> f64 { std.f64.atan2(std.f64.sin(a), std.f64.cos(a)) }
+fn eased(dt: f64, rate: f64) -> f64 { 1.0 - std.f64.exp(-dt * rate) }
+
+/// A place to watch from: `a` around the truck, `d` away, `up` higher than you asked for; never inside a rock or a wall.
+fn Cam.spot_from(c: Cam, l: Land, at: heli.Vec3, a: f64, d: f64, up: f64) -> heli.Vec3 {
+    let e = c.level(EASY)
+    let k = std.f64.cos(e) / std.f64.cos(EASY) * d
+    let (x, z) = (bounded(at.x + std.f64.sin(a) * k, l.walk[0] + 0.1, l.walk[1] - 0.1), bounded(at.z + std.f64.cos(a) * k, l.walk[2] + 0.1, l.walk[3] - 0.1))
+    let y = std.num.max(at.y + 0.02 + std.f64.sin(e) * d * 1.13 + up, l.height(x, z, 9.0) + 0.07 + 0.15 * bounded(c.high + 1.0, 0.0, 1.0))
+    v3(x, std.num.min(if l.open { 9.0 } else { 3.1 }, y), z)
+}
+fn sees(l: Land, from: heli.Vec3, at: heli.Vec3, all: bool, slack: u64) -> bool { l.clear(from, v3(at.x, at.y + 0.06, at.z), slack) && (!all || l.clear(from, v3(at.x, at.y - 0.015, at.z), slack)) }
+/// Where you stand: how far around the truck and how far away.
+fn Cam.stands(c: Cam, at: heli.Vec3) -> (f64, f64) { (std.f64.atan2(c.walk_x - at.x, c.walk_z - at.z), std.f64.hypot(c.walk_x - at.x, c.walk_z - at.z)) }
+fn Cam.step_to(mut c: Cam, at: heli.Vec3, a: f64, d: f64) { c.walk_x = at.x + std.f64.sin(a) * d; c.walk_z = at.z + std.f64.cos(a) * d }
+/// Finds the nearest place around the truck that you can see it from, down to its wheels if `all`.
+fn Cam.seek(mut c: Cam, l: Land, at: heli.Vec3, all: bool) -> bool {
+    let (a, _d) = c.stands(at)
+    for up in [0.0f64, 0.45, 0.9] { for i in 0..15u64 {
+        let b = a + (if i % 2 == 1 { 1.0f64 } else { -1.0 }) * std.f64.ceil(i.to_f64() / 2.0) * 0.42
+        for d in [1.35f64, 1.05, 0.8] { if sees(l, c.spot_from(l, at, b, d, up), at, all, if all { 0 } else { 2 }) { c.step_to(at, b, d); c.raise = up; return true } }
+    } }
+    false
+}
+/// When rock hides the truck, you step aside or stretch; where nothing helps, the view drops in behind it until it is out again.
+fn Cam.watch(mut c: Cam, l: Land, at: heli.Vec3, dt: f64) {
+    if !c.set && !c.ducked {
+        c.walk_x = at.x
+        c.walk_z = at.z + 1.3
+        c.raise = 0.0
+        c.hidden = 0.0
+        if !sees(l, c.spot_from(l, at, 0.0, 1.3, 0.0), at, true, 0) && !c.seek(l, at, true) && !c.seek(l, at, false) { c.ducked = true; c.hidden = 1.0 }
+        return
+    }
+    c.glance += dt
+    if c.glance < 0.1 { return }
+    let step = c.glance
+    c.glance = 0.0
+    if c.ducked {
+        let (x, z, up) = (c.walk_x, c.walk_z, c.raise)
+        c.step_to(at, c.bearing, 1.3)
+        c.hidden = if c.seek(l, at, true) || c.seek(l, at, false) { c.hidden - step } else { 1.0 }
+        if c.hidden <= 0.0 {
+            c.ducked = false
+            c.hidden = 0.0
+            let (a, _d) = c.stands(at)
+            c.chase = c.spot_from(l, at, a, 1.3, c.raise)
+            c.set = true
+            c.aim = at
+        } else { c.walk_x = x; c.walk_z = z; c.raise = up }
+        return
+    }
+    let (a, d) = c.stands(at)
+    if sees(l, c.spot_from(l, at, a, d, c.raise), at, true, 2) {
+        c.hidden = 0.0
+        if c.raise > 0.0 && sees(l, c.spot_from(l, at, a, d, c.raise - 0.15), at, true, 0) { c.raise = std.num.max(0.0, c.raise - 0.03) }
+        if d < 1.1 && sees(l, c.spot_from(l, at, a, d + 0.05, c.raise), at, true, 0) { c.step_to(at, a, d + 0.05) }
+        return
+    }
+    c.hidden += step
+    if c.hidden > 0.3 && !c.seek(l, at, true) && !sees(l, c.spot_from(l, at, a, d, c.raise), at, false, 3) && !c.seek(l, at, false) { c.ducked = true; c.hidden = 1.0; c.set = false }
+}
+
+/// The picture was dragged by so many dots.
+pub fn Cam.drag(mut c: Cam, w: Wish, dx: f64, dy: f64) {
+    if w.show { c.spin -= dx * 0.008; c.tilt_up = bounded(c.tilt_up + dy * 0.006, 0.06, 1.45); return }
+    c.idle = 0.0
+    if w.view == .Aboard { c.turned = bounded(c.turned - dx * 0.005, -2.6, 2.6); c.gaze_at = bounded(c.gaze_at + dy * 0.004, -1.2, 1.2); return }
+    c.high = bounded(c.high + dy * 0.005, -1.0, 1.0)
+    if w.view == .Beside && !c.ducked { c.around -= dx * 0.006 } else { c.turned -= dx * 0.006 }
+}
+/// Two fingers moved, or the wheel turned: more than 1 sees more.
+pub fn Cam.zoom(mut c: Cam, by: f64) { c.zoom_by = bounded(c.zoom_by * by, 0.4, 2.5) }
+/// Another view, or another place: nothing to glide over from.
+pub fn Cam.cut(mut c: Cam) { c.set = false }
+pub fn Cam.fresh(mut c: Cam) { c.set = false; c.turned = 0.0; c.gaze_x = 0.0; c.gaze_y = 0.0 }
+
+/// The right stick: you push it to where you want to look. What you looked at swings back once you drive on.
+fn Cam.look(mut c: Cam, w: Wish, vel: heli.Vec3, dt: f64) {
+    let k = eased(dt, 12.0)
+    c.gaze_x += (w.x - c.gaze_x) * k
+    c.gaze_y += (w.y - c.gaze_y) * k
+    if std.f64.abs(c.gaze_x) + std.f64.abs(c.gaze_y) < 0.001 { c.gaze_x = 0.0; c.gaze_y = 0.0 }
+    if w.centre { c.turned = 0.0; c.high = 0.0; c.gaze_at = 0.0; c.zoom_by = 1.0; c.idle = 9.0 }
+    c.idle = if w.x != 0.0 || w.y != 0.0 || w.held { 0.0 } else { c.idle + dt }
+    let back = if c.idle > 1.5 && std.f64.hypot(vel.x, vel.z) > 0.12 { std.f64.exp(-dt * 1.6) } else { 1.0 }
+    if w.view == .Aboard { c.turned *= back; c.gaze_at *= back; return }
+    c.high = bounded(c.high - c.gaze_y * dt * 1.1, -1.0, 1.0)
+    if w.view == .Beside && !c.ducked { c.around -= c.gaze_x * dt * 2.2; return }
+    c.turned = turned_by(c.turned - c.gaze_x * dt * 2.8) * back
+}
+
+/// Moves the camera along and says where it is now. `mount`: the camera on board, from the middle of the model at `root`.
+/// `base`: half the distance of the axles.
+pub fn Cam.pass(mut c: Cam, l: Land, at: heli.Vec3, q: heli.Rot, vel: heli.Vec3, root: heli.Vec3, mount: heli.Vec3, base: f64, w: Wish, dt: f64) -> Eye {
+    c.look(w, vel, dt)
+    let up = v3(0.0, 1.0, 0.0)
+    let tall = if w.shape < 1.0 { 1.35f64 } else { 1.0 }
+    let eye = Eye { at, ahead: up, up, wide: w.shape, near: 0.05, far: 400.0, shift: w.covered }
+    if w.show {
+        let p = v3(std.f64.sin(c.spin) * std.f64.cos(c.tilt_up), std.f64.sin(c.tilt_up), std.f64.cos(c.spin) * std.f64.cos(c.tilt_up)).scale(0.6).add(at)
+        p.y = std.num.max(p.y, l.height(p.x, p.z, 9.0) + 0.04)
+        c.set = false
+        eye.at = p
+        eye.ahead = at.add(v3(0.0, 0.02, 0.0)).sub(p).unit()
+        eye.fov = 30.0 * tall
+        return eye
+    }
+    if w.view == .Aboard {
+        // Bolted to the truck, so it leans and shakes along with it. It never looks out from under the ground.
+        c.around = 0.0
+        c.ducked = false
+        c.set = true
+        let p = q.turn(mount).add(root)
+        p.y = std.num.max(p.y, l.height(p.x, p.z, at.y) + 0.012)
+        let r = q.mul(heli.Rot.about_y(c.turned - c.gaze_x * 2.4)).mul(heli.Rot.about_x(bounded(w.tilt * PI / 180.0 + c.gaze_at + c.gaze_y * 1.2, -1.4, 1.4)))
+        eye.at = p
+        eye.ahead = r.turn(v3(0.0, 0.0, -1.0))
+        eye.up = r.turn(up)
+        eye.fov = bounded(w.wide * c.zoom_by * tall, 6.0, 115.0)
+        eye.near = 0.006
+        return eye
+    }
+    let to = at
+    if w.view == .Behind { c.ducked = false } else { c.watch(l, at, dt) }
+    if w.view == .Behind || c.ducked {
+        let b = q.turn(v3(0.0, 0.0, 1.0))
+        let want = std.f64.atan2(b.x, b.z)
+        if !c.set { c.bearing = want }
+        c.bearing += turned_by(want - c.bearing) * eased(dt, 2.2)
+        c.turned += c.around
+        c.around = 0.0
+        // Go back from the truck until rock is in the way, and keep between floor and roof.
+        let (sn, cs) = (std.f64.sin(c.bearing + c.turned), std.f64.cos(c.bearing + c.turned))
+        let e = c.level(0.4)
+        let (flat, steep) = (std.f64.cos(e), std.f64.sin(e))
+        let most = 0.65 * std.num.max(0.94, base / 0.07)
+        let p = at
+        let d: f64 = 0.06
+        while d <= most {
+            let (x, z) = (at.x + sn * d * flat, at.z + cs * d * flat)
+            if x < l.walk[0] + 0.04 || x > l.walk[1] - 0.04 || z < l.walk[2] + 0.04 || z > l.walk[3] - 0.04 { break }
+            let roof = l.ceiling(x, z, p.y)
+            let high = std.num.min(at.y + 0.03 + d * steep, roof - 0.035)
+            let y = std.num.max(high, l.height(x, z, p.y) + 0.035)
+            if d > 0.24 && (y > roof - 0.02 || y - high > 0.09 || !l.clear(v3(x, y, z), v3(at.x, at.y + 0.05, at.z), 3)) { break }
+            p = v3(x, y, z)
+            d += 0.03
+        }
+        c.chase = if c.set { lerp(c.chase, p, eased(dt, 7.0)) } else { p }
+        to = v3(at.x - sn * 0.06 * flat, at.y, at.z - cs * 0.06 * flat)
+        c.fov = 46.0
+    } else {
+        // You walk along with it, a good step away.
+        let (a0, d0) = c.stands(at)
+        let (a, d) = (a0 + c.around, bounded(d0, 0.78, 1.5))
+        c.around = 0.0
+        c.step_to(at, a, d)
+        let p = c.spot_from(l, at, a, d, c.raise)
+        c.chase = if c.set { lerp(c.chase, p, eased(dt, 5.0)) } else { p }
+        let see = bounded(2.0 * std.f64.atan(w.span / 2.0 / far(c.chase, at)) * 180.0 / PI, 9.0, 48.0)
+        c.fov = if c.set { c.fov + (see - c.fov) * eased(dt, 2.5) } else { see }
+    }
+    c.aim = if c.set { lerp(c.aim, to, eased(dt, 8.0)) } else { to }
+    c.set = true
+    eye.at = c.chase
+    eye.ahead = c.aim.sub(c.chase).unit()
+    eye.fov = bounded(c.fov * c.zoom_by * tall, 6.0, 80.0)
+    eye
+}

@@ -1,0 +1,173 @@
+/// What a truck does to the ground and the ground to it: prints, dust, grit and drops from the wheels, and dirt that builds
+/// up on the truck and washes off in the river. For the trucks of the others and for your own.
+namespace net
+
+/// What the ground is like somewhere. The map knows.
+pub trait Ground {
+    /// Height of what a truck at height `y` stands on.
+    fn height(g: Self, x: f64, z: f64, y: f64) -> f64
+    /// Height of the water, or -9.
+    fn water(g: Self, x: f64, z: f64) -> f64
+    /// 0 rock, 1 sand, 2 mud, 3 gravel, 4 water, 5 road, 6 snow, 7 ice, 8 dirt, 9 grass.
+    fn kind(g: Self, x: f64, z: f64) -> u64
+    /// Whether `y` is up on a bridge or a deck.
+    fn high(g: Self, x: f64, z: f64, y: f64) -> bool
+    /// How light it is there, from 0.5 to 1.3.
+    fn light(g: Self, x: f64, z: f64) -> f64
+    /// How deep the water is.
+    fn depth(g: Self, x: f64, z: f64) -> f64
+    /// Where the map ends: least and most x, least and most z.
+    fn edges(g: Self) -> [f64; 4]
+}
+
+/// The numbers of a vehicle that are needed here, from its spec in the garage. Metres.
+@derive(Copy, Show)
+pub struct Body {
+    pub tyre: f64 = 0.032,
+    /// Metres driven per radian where that is not the tyre, or 0.
+    pub roll: f64 = 0.0,
+    /// Half as wide as the print (`v_row`).
+    pub half: f64 = 0.0125,
+    pub tracks: bool = false,
+    /// From the balance point up to where the model has its middle: (rise - cg) / 1000.
+    pub sunk: f64 = 0.0,
+    /// Wheel speed at full throttle (`v_free`), rad/s.
+    pub free: f64 = 50.0,
+    /// Half width, height and length, and how far its middle is above the balance point.
+    pub box: [f64; 4] = [0.0, 0.0, 0.0, 0.0],
+}
+/// Where a wheel is: its middle, and the direction of its axle to the right, which is that of what the wheel hangs on.
+/// In the order of the model: front left first, or front right first for a tank.
+@derive(Copy)
+pub struct Hub { pub at: [f64; 3], pub axle: [f64; 3] }
+
+/// What a wheel stands on.
+@derive(Copy, Show)
+pub struct Wheel {
+    /// Its middle.
+    pub c: [f64; 3] = [0.0, 0.0, 0.0],
+    p: [f64; 3] = [0.0, 0.0, 0.0],
+    l: [f64; 3] = [0.0, 0.0, 0.0],
+    r: [f64; 3] = [0.0, 0.0, 0.0],
+    run: f64 = 0.0,
+    /// Touches the ground.
+    pub on: bool = false,
+    pub wet: f64 = 0.0,
+    pub mud: f64 = 0.0,
+    spill: f64 = 0.0,
+    /// The kind of ground, once it is known.
+    pub under: Option<u64> = .None,
+}
+@derive(Copy, Show)
+pub struct Car {
+    pub body: Body = Body {},
+    /// 0 to 1.
+    pub mud: f64 = 0.0,
+    pub dust: f64 = 0.12,
+    pub wet: f64 = 0.0,
+    /// How light it is where the truck is.
+    pub light: f64 = 1.0,
+    /// Front right, front left, rear right, rear left.
+    pub at: [Wheel; 4] = [Wheel {}; 4],
+}
+/// One piece of a print on the ground: corners left and right where it starts, then right and left where it ends.
+/// `from` and `to` count along the tread, `deep` is negative for the bars of a track.
+@derive(Copy, Show)
+pub struct Print { pub a: [f64; 3], pub b: [f64; 3], pub c: [f64; 3], pub d: [f64; 3], pub from: f64, pub to: f64, pub deep: f64, pub wet: f64, pub mud: f64 }
+/// Something that flies off a wheel. `kind`: 0 a puff of dust, 1 a grain.
+@derive(Copy, Show)
+pub struct Speck { pub kind: u64, pub at: [f64; 3], pub speed: [f64; 3], pub size: f64, pub alpha: f64, pub last: f64, pub tone: [f64; 3] }
+/// What all wheels left behind this frame. Clear it before the first truck.
+pub struct Marks { pub prints: Vec<Print> = [], pub specks: Vec<Speck> = [] }
+pub fn Marks.clear(mut m: Marks) { m.prints.clear(); m.specks.clear() }
+
+const SOFT: [f64; 10] = [0.12, 1.0, 1.0, 0.55, 0.0, 0.1, 1.0, 0.06, 0.4, 0.2]
+const TONES: [[f64; 3]; 10] = [[0.3, 0.28, 0.25], [0.62, 0.45, 0.25], [0.09, 0.06, 0.04], [0.34, 0.29, 0.23], [0.5, 0.46, 0.4], [0.12, 0.12, 0.12], [0.85, 0.9, 1.0], [0.7, 0.8, 0.9], [0.42, 0.31, 0.19], [0.24, 0.22, 0.12]]
+
+/// The light of the place reaches a truck: at once, or slowly for your own.
+pub fn Car.shine<G: Ground>(mut car: Car, at: [f64; 3], ground: G, dt: f64, own: bool) {
+    let light = ground.light(at[0], at[2])
+    car.light = if own { car.light + (light - car.light) * (1.0 - std.f64.exp(-dt * 6.0)) } else { light }
+}
+/// One truck: what its wheels press into the ground and throw up, and how dirty that makes it. `own_kind`: for your own
+/// truck, the ground as the simulation has it. Not while the game is paused.
+pub fn Car.tread<G: Ground>(mut car: Car, s: State, hubs: [Hub; 4], own_kind: Option<u64>, dt: f64, ground: G, mut dice: Dice, mut marks: Marks) {
+    let (x, y, z) = (s.pos[0], s.pos[1], s.pos[2])
+    let light = ground.light(x, z)
+    let on_deck = ground.high(x, z, y)
+    let (tyre, half, tracks) = (car.body.tyre, car.body.half, car.body.tracks)
+    let roll = if car.body.roll > 0.0 { car.body.roll } else { tyre }
+    let ahead = turn_by(s.quat, [0.0, 0.0, -1.0])
+    let going = dot(s.vel, ahead)
+    let fast = std.f64.abs(going)
+    let all_rough = std.f64.abs(s.wheel * roll - going)
+    let kind: u64 = if on_deck { 0 } else if own_kind is .Some(k) { k } else if ground.water(x, z) > ground.height(x, z, y) + 0.004 { 4 } else { ground.kind(x, z) }
+    for n in 0..4u64 {
+        let i = if tracks { n } else { n ^ 1 }
+        let left = n % 2 == 1
+        let w = car.at[i]
+        let turning = (if !tracks { s.wheel } else if left { s.wheel_l } else { s.wheel_r }) * roll
+        let slip = turning - going - (if !tracks { 0.0 } else { s.omega[1] * (if left { -0.05 } else { 0.05 }) })
+        let rough = std.f64.abs(slip)
+        let c = hubs[n].at
+        w.c = c
+        let e = hubs[n].axle
+        let flat = std.f64.sqrt(e[0] * e[0] + e[2] * e[2])
+        let axle = if flat > 0.0 { [e[0] / flat, 0.0f64, e[2] / flat] } else { [1.0f64, 0.0f64, 0.0f64] }
+        let h = ground.height(c[0], c[2], y)
+        let touch = c[1] - tyre < h + 0.006 && c[1] > h
+        let under: u64 = if on_deck { 0 } else if ground.water(c[0], c[2]) > h + 0.003 { 4 } else { std.num.min(ground.kind(c[0], c[2]), 9) }
+        if under == 4 { w.wet = 1.0; w.mud = std.f64.max(0.0, w.mud - dt * 0.8) }
+        else if under == 2 { w.mud = std.f64.min(1.0, w.mud + dt * fast * 2.0); w.wet = std.f64.max(w.wet, 0.5) }
+        else { w.wet = std.f64.max(0.0, w.wet - fast * dt * 0.7); w.mud = std.f64.max(0.0, w.mud - fast * dt * 0.45) }
+        let a = [c[0], h, c[2]]
+        let (l, r) = (plus(a, axle, -half), plus(a, axle, half))
+        let fresh = true
+        // A track leaves one print, where it lets go of the ground.
+        if touch && w.on && !on_deck && under != 4 && !(tracks && (n < 2) == (going > 0.0)) {
+            let (dx, dz) = (a[0] - w.p[0], a[2] - w.p[2])
+            let step = std.f64.sqrt(dx * dx + dz * dz)
+            fresh = step > 0.0015
+            if fresh && step < 0.12 {
+                let to = w.run + step
+                marks.prints.push(Print { a: w.l, b: w.r, c: r, d: l, from: w.run, to, deep: if tracks { -SOFT[under] } else { SOFT[under] }, wet: w.wet, mud: w.mud })
+                w.run = to
+            }
+        }
+        if fresh { w.p = a; w.l = l; w.r = r }
+        w.on = touch
+        w.under = .Some(under)
+        if touch && under != 0 && under != 4 && under != 5 {
+            let tone = times(TONES[under], 0.25 + light * 1.5)
+            let way = if slip < 0.0 { -1.0f64 } else { 1.0f64 }
+            let base = [a[0] - ahead[0] * way * 0.018, h + 0.004, a[2] - ahead[2] * way * 0.018]
+            w.spill = w.spill + (fast * 6.0 + rough * 60.0) * (if under == 2 { 0.9 } else if under == 7 { 0.25 } else { 1.2 }) * dt
+            let many = std.f64.floor(w.spill)
+            w.spill = w.spill - many
+            for _i in 0..std.f64.min(many, 12.0).to_u64() {
+                let t = [
+                    -ahead[0] * way * rough * 0.55 + dice.between(-0.06, 0.06), dice.between(0.15, 0.75) * std.f64.min(rough + fast * 0.3, 1.6),
+                    -ahead[2] * way * rough * 0.55 + dice.between(-0.06, 0.06),
+                ]
+                let dusty = under != 2 && dice.roll() < (if under == 1 || under == 6 || under == 8 { 0.45 } else { 0.3 })
+                marks.specks.push(if dusty {
+                    Speck { kind: 0, at: base, speed: [t[0] * 0.35, 0.05 + t[1] * 0.15, t[2] * 0.35], size: dice.between(0.012, 0.03), alpha: dice.between(0.07, 0.2) * std.f64.min(1.0, 0.3 + rough + fast * 0.4), last: dice.between(0.7, 1.7), tone }
+                } else {
+                    Speck { kind: 1, at: base, speed: t, size: dice.between(0.0007, if under == 2 { 0.0034 } else { 0.0019 }), alpha: 1.0, last: 0.9, tone }
+                })
+            }
+        }
+        car.at[i] = w
+    }
+    if kind == 2 {
+        car.mud = std.f64.min(1.0, car.mud + dt * (fast * 0.12 + all_rough * 0.1))
+        car.wet = std.f64.max(car.wet, 0.35)
+    } else if kind == 4 {
+        car.wet = std.f64.min(1.0, car.wet + dt * 1.5)
+        car.mud = std.f64.max(0.12 * car.mud, car.mud - dt * 0.12)
+        car.dust = std.f64.max(0.0, car.dust - dt * 0.2)
+    } else {
+        car.wet = std.f64.max(0.0, car.wet - dt / 40.0)
+        if kind == 1 || kind == 3 || kind == 8 { car.dust = std.f64.min(0.85, car.dust + dt * (fast + all_rough) * (1.0 - car.wet) * 0.05) }
+    }
+}

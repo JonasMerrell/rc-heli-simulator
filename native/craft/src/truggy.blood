@@ -1,0 +1,271 @@
+/// The trail truggy: a 3D-printed pickup shell with a narrow open bed on a 1/24 crawler chassis, drawn after photos of a real one.
+/// The real one has no lamps: the two small ones are ours.
+namespace craft
+
+fn truggy(mut p: Part, k: Kit, c: Cut) -> Places {
+    let cowl: f64 = -39.0
+    let back: f64 = 26.0
+    let nose: f64 = -106.0
+    let end_: f64 = 100.0
+    let sill: f64 = 40.0
+    let belt: f64 = 84.0
+    let top: f64 = 110.4
+    let band = plain(0xb98d58, 0.7)
+    let foam = plain(0x1b1b1d, 1.0)
+    let cork = plain(0x7d5f42, 0.95)
+    let grey = plain(0x8f9194, 0.55)
+    // Doors, in one with the cab: nearly upright, a fold along the middle.
+    let rows: Vec<f64> = [sill, 43.0, 47.0, 53.0, 59.4, 60.0, 60.8, 61.4, 67.0, 73.0, 79.0, belt]
+    // Bigger tyres need the lower front corner cut back.
+    let g = c.trim
+    for s in SIDES {
+        p.add(sheet(8, rows.len() - 1, { i, j => [s * (truggy_side(rows[j.to_u64()]) - truggy_dent(rows[j.to_u64()])), rows[j.to_u64()], mix(truggy_front(rows[j.to_u64()], g), back, i / 8.0)] }, t: 1.3), k.paint)
+        // Seams and the raised strip at the front edge follow the curve of the door.
+        truggy_seam({ _a => 21.6 }, mut p, k, rows, s)
+        truggy_seam({ y => truggy_rim(y, g) + 0.5 }, mut p, k, rows, s)
+        p.add(sheet(2, rows.len() - 1, { i, j => [truggy_width(rows[j.to_u64()], 0.7, s), rows[j.to_u64()], mix(truggy_front(rows[j.to_u64()], g) - 0.5, truggy_rim(rows[j.to_u64()], g), i / 2.0)] }, t: 1.2), k.paint)
+        p.block(1.7, 2.0, 9.0, 0.6, k.paint, truggy_width(77.4, 0.7, s), 77.4, 14.6)
+        p.block(1.3, 3.4, 3.0, 0.5, k.paint, truggy_width(76.0, 0.4, s), 76.4, 17.4)
+        p.disc(0.75, 0.6, k.dark, truggy_width(73.0, 0.1, s), 73.0, 17.6, .X, 10)
+        p.rod([truggy_width(belt, -0.5, s), belt, -36.0], [truggy_width(belt, -0.5, s), belt, back], 0.8, k.paint, 0.8, 8)
+        // Window frame with a raised inner edge, and the thin bar of the vent window. No glass.
+        let open = truggy_hole(0.0)
+        p.add(plate([[cowl, belt - 0.6], [-14.6, top], [back - 0.6, top], [back, belt - 0.6]], [open.clone()], { z, y => [s * truggy_lean(y), y, z] }, 1.5), k.paint)
+        p.add(plate(rounded([[-35.6, 84.7], [-15.0, 108.9], [22.0, 108.9], [22.8, 84.7]], 2.0, 3), [rounded([[-33.2, 85.6], [-14.6, 107.9], [21.0, 107.9], [21.8, 85.6]], 1.6, 3)], { z, y => [s * (truggy_lean(y) + 0.35), y, z] }, 0.8), k.paint)
+        p.rod([s * (truggy_lean(86.0) - 0.6), 85.6, -23.6], [s * (truggy_lean(97.0) - 0.6), 97.4, -22.8], 0.6, k.paint, 0.6, 8)
+        // Bed side: as wide as the cab, then straight in to the narrow tail, cut away over the wheel.
+        let zs: Vec<f64> = [back, 27.0, 29.0, 31.0, 34.0, 37.0, 40.0, 44.0, 48.0, 54.0, 61.0, 68.0, 75.0, 84.0, 92.0, end_]
+        p.add(sheet(zs.len() - 1, 5, { i, j =>
+            let z = zs[i.to_u64()]
+            let y = mix(truggy_low(z), truggy_high(z), j / 5.0)
+            [s * (truggy_wide(z) - max(0.0, 58.0 - y) * 0.06), y, z]
+        }, t: 1.6), k.paint)
+        truggy_line([[s * 36.1, 83.6, 26.0], [s * 36.05, 62.0, 26.0], [s * 35.0, 43.0, 26.0]], 0.34, mut p, k)
+        // Top of the wing: a green strip from the door to over the wheel, and the black inner wing under it.
+        p.add(plate([[cowl, 85.0], [cowl, 79.4], [-60.0, 77.4], [-76.0, 75.0], [-76.0, 77.6]], [], { z, y => [s * (truggy_out_(z) + 0.7), y, z] }, 1.4), k.paint)
+        let q: Vec<f64> = [-97.0, -91.0, -84.0, -77.0, -70.0, -63.0, -58.0, -54.0, -51.0, -48.0, -45.4, -43.0, -41.0, cowl + 0.8]
+        p.add(sheet(q.len() - 1, 4, { i, j =>
+            let z = q[i.to_u64()]
+            [s * (truggy_out_(z) - 0.9 + (1.0 - j / 4.0) * 0.8), mix(truggy_under(z, g), truggy_brim(z), j / 4.0), z]
+        }, t: 1.2), k.black)
+        p.wire([[s * (truggy_out_(z) - 0.3), truggy_under(z, g), z] for z in q], 0.85, k.black, 34, 7)
+    }
+    // Hood: low and wide, falling to a thin lip, with two folds that run forward and fade before the front.
+    let over: Vec<f64> = [-1.0, -0.97, -0.9, -0.835, -0.8, -0.765, -0.73, -0.5, -0.25, 0.0, 0.25, 0.5, 0.73, 0.765, 0.8, 0.835, 0.9, 0.97, 1.0]
+    let along: Vec<f64> = [cowl + 1.0, -43.0, -47.0, -51.0, -56.0, -62.0, -70.0, -78.0, -86.0, -93.0, -97.0, -99.0, -101.0, -103.4, nose + 0.6, nose, nose - 0.7, nose - 0.9]
+    p.add(sheet(along.len() - 1, over.len() - 1, { i, j =>
+        let z = along[i.to_u64()]
+        let u = over[j.to_u64()]
+        let r = max(0.0, abs(u) - 0.86) / 0.14
+        let tip = if i > along.len().to_f64() - 5.0 { r * r * 2.4 * ((i - along.len().to_f64() + 5.0) / 4.0) } else { 0.0 }
+        let drop = ([0.0f64, 0.7, 1.9, 3.4])[max(0.0, i - along.len().to_f64() + 4.0).to_u64()]
+        [u * truggy_half(max(nose, z)), truggy_hood(max(nose, z), u) - drop, z + tip]
+    }, t: 1.2, core: [0.0, 40.0, OPEN]), k.paint)
+    // The seam of the scuttle, bowed forward, with a few slots at each end.
+    let n: f64 = 14.0
+    truggy_line([truggy_bow(i / n * 2.0 - 1.0) for i in steps(15)], 0.36, mut p, k)
+    for s in SIDES {
+        for i in steps(5) {
+            let u = 0.62 + i * 0.045
+            let z = truggy_scuttle(u) + 3.4
+            p.box(0.6, 0.5, 3.4, k.inner, s * u * truggy_half(z), truggy_hood(z, u) + 0.05, z, -0.07)
+        }
+    }
+    // Windscreen frame, rear wall with its window and the opening under it, and the roof.
+    p.add(plate([[-34.8, belt], [34.8, belt], [truggy_lean(top), top], [-truggy_lean(top), top]], [rounded([[-31.0, 87.8], [31.0, 87.8], [27.6, 107.2], [-27.6, 107.2]], 1.6, 3)], { x, y => [x, y, truggy_rake(y)] }, 1.7), k.paint)
+    p.add(plate([[-34.6, 52.0], [34.6, 52.0], [34.8, belt], [truggy_lean(top), top], [-truggy_lean(top), top], [-34.8, belt]], [rounded([[-30.0, 86.6], [30.0, 86.6], [26.6, 107.0], [-26.6, 107.0]], 0.8, 2), [[-21.0, 58.0], [21.0, 58.0], [21.0, 75.0], [-21.0, 75.0]]], { x, y => [x, y, back - 1.6] }, 1.7), k.paint)
+    p.add(sheet(8, 12, { i, j =>
+        let u = j / 12.0 * 2.0 - 1.0
+        let bow = 2.6 * (1.0 - u * u)
+        [u * 30.7, top - 0.2 + 1.7 * (1.0 - pow(u, 4.0)) * (0.75 + 0.25 * sin(i / 8.0 * PI)), mix(-15.6 - bow, back + 0.5, i / 8.0)]
+    }, t: 1.5, core: [0.0, 60.0, OPEN]), k.roof)
+    // Bed: tail panel, one brace across, the foam block in a rubber band.
+    p.add(plate([[-19.8, 73.4], [19.8, 73.4], [19.8, 86.9], [-19.8, 86.9]], [], { x, y => [x, y, end_ - 0.8] }, 1.6), k.paint)
+    p.box(54.6, 7.6, 2.4, k.paint, 0.0, 81.4, 60.0)
+    p.box(54.0, 1.6, 4.6, k.paint, 0.0, 84.6, 60.0)
+    p.block(27.0, 12.0, 31.0, 3.4, foam, 0.0, 76.4, 80.0, 0.06, 0.05)
+    p.box(25.0, 2.0, 52.0, k.print, 0.0, 56.2, 70.0)
+    p.block(20.0, 14.0, 24.0, 1.0, k.black, 0.0, 63.4, 80.0)
+    p.disc(12.0, 2.6, cork, 3.0, 58.6, 92.0, .Y, 22)
+    p.block(11.0, 8.0, 7.0, 0.8, k.black, 0.0, 72.0, 36.0)
+    p.box(8.0, 16.0, 4.0, k.black, 0.0, 63.0, 36.0)
+    for s in SIDES {
+        p.tube([[s * 27.6, 86.0, 60.0], [s * 21.0, 87.7, 98.6], [s * 12.0, 87.8, 100.2], [s * 3.4, 74.6, 105.0]], 0.62, band, 8)
+    }
+    p.rod([-27.6, 86.0, 60.0], [27.6, 86.0, 60.0], 0.62, band, 0.62, 8)
+    p.tube([[-3.4, 74.6, 105.0], [0.0, 73.0, 105.0], [3.4, 74.6, 105.0]], 0.62, band, 8)
+    // Tail of the chassis: an arched plate with a post sticking out, over a bar with an eye at each end.
+    p.add(plate([[-16.4, 44.0], [-16.4, 61.0], [-11.0, 69.6], [-5.4, 71.0], [-5.4, 79.4], [5.4, 79.4], [5.4, 71.0], [11.0, 69.6], [16.4, 61.0], [16.4, 44.0]], [joined2(arc(12.6, 56.6, 0.25, PI - 0.25, 10.0), arc(9.4, 55.0, PI - 0.35, 0.35, 10.0)), joined2([[-12.6, 48.6], [-12.6, 53.0]], joined2(arc(11.0, 50.6, PI - 0.5, 0.5, 8.0), [[12.6, 53.0], [12.6, 48.6]]))], { x, y => [x, y, 102.0] }, 2.4), k.black)
+    p.add(plate(rounded([[-29.4, 42.6], [-24.0, 42.2], [24.0, 42.2], [29.4, 42.6], [29.4, 49.0], [22.0, 49.4], [-22.0, 49.4], [-29.4, 49.0]], 2.4, 3), [[[s * 26.4 + cos(i / 6.0 * PI) * 1.7, 45.8 + sin(i / 6.0 * PI) * 1.7] for i in steps(12)] for s in SIDES], { x, y => [x, y, 104.0] }, 3.0), k.black)
+    p.rod([0.0, 75.6, 101.0], [0.0, 75.6, 118.0], 3.2, k.print, 3.2, 20)
+    p.disc(1.5, 0.3, k.dark, 0.0, 75.6, 118.1, .Z, 14)
+    for s in SIDES {
+        p.box(2.0, 9.0, 36.0, k.print, s * 14.0, 49.0, 85.0)
+        p.box(3.4, 5.0, 20.0, k.black, s * 14.0, 47.6, 94.0)
+        for (y, z) in [(51.0f64, 74.0f64), (47.0f64, 74.0f64), (48.0f64, 90.0f64), (48.0f64, 98.0f64)] {
+            p.disc(1.0, 0.9, k.steel, s * (if z > 80.0 { 16.0 } else { 15.3 }), y, z, .X, 8)
+        }
+        for y in [56.0f64, 64.0] {
+            p.disc(1.0, 0.8, k.steel, s * 14.2, y - 2.0, 104.6, .Z, 8)
+        }
+    }
+    for s in SIDES {
+        p.add(plane(15.0, 3.75).by(turn_y(s * PI / 2.0)), k.word, s * 15.12, 49.0, 57.0)
+    }
+    // Nose under the hood: a ribbed black box, the front plate, a post with its clip and ring.
+    p.block(36.0, 10.0, 25.0, 1.0, k.black, 0.0, 65.6, -84.0)
+    p.block(27.0, 6.0, 5.0, 0.8, k.black, 0.0, 65.0, -98.0)
+    for i in steps(9) {
+        p.box(0.7, 8.4, 0.6, k.plastic, 9.0 + i * 0.95, 65.6, -96.7)
+    }
+    p.box(24.0, 4.0, 30.0, k.print, 0.0, 59.4, -80.0)
+    p.disc(3.2, 6.0, k.black, 12.4, 62.0, -99.0, .Y, 14)
+    p.box(6.0, 3.0, 8.0, k.black, 12.0, 62.0, -96.0)
+    p.add(torus(2.5, 0.35, 6, 18), k.steel, 12.4, 54.4, -102.0)
+    p.wire([[12.4, 60.0, -102.4], [13.2, 58.4, -103.0], [12.4, 56.8, -102.0]], 0.35, k.steel, 10, 5)
+    p.block(4.6, 3.0, 1.0, 0.4, plain(0xc4441c, 0.5), -20.0, 70.4, -92.0)
+    for s in SIDES {
+        p.disc(2.5, 1.4, k.black, s * 8.4, 65.2, -100.8, .Z, 18)
+        p.disc(2.0, 0.5, k.silver, s * 8.4, 65.2, -101.5, .Z, 18)
+        p.ball(1.8, k.lens, s * 8.4, 65.2, -101.6, 1.0, 1.0, 0.5, 14)
+    }
+    // In the cab: the speed control and its wires, the motor, a servo with a label.
+    electronics(mut p, Kit { orange: grey, white: grey, yellow: k.wire_black, ..k.clone() }, -14.0, -12.0, 0.72)
+    p.block(30.0, 13.0, 15.0, 1.0, k.black, 0.0, 65.0, 14.0)
+    p.box(22.0, 9.4, 0.4, k.silver, 0.0, 65.4, 21.7)
+    p.box(24.0, 0.6, 9.0, k.silver, 0.0, 71.8, 14.0)
+    p.rod([-10.0, 78.0, -8.0], [6.0, 78.0, -8.0], 6.0, k.red, 6.0, 20)
+    p.disc(4.0, 1.0, k.orange, 6.6, 78.0, -8.0, .X, 18)
+    p.disc(1.6, 1.4, k.steel, 6.8, 78.0, -8.0, .X, 10)
+    p.box(14.0, 6.0, 12.0, k.black, -2.0, 73.0, -8.0)
+    for (m, o) in [(grey, 0.0f64), (k.wire_black, 2.4f64), (grey, 4.6f64), (k.wire_black, 6.6f64), (k.red, 8.4f64)] {
+        p.wire([[-13.0 + o, 70.0, 18.0], [-15.0 + o * 1.4, 77.0 + o * 0.3, 12.0], [-6.0 + o, 83.0 + o * 0.35, 2.0], [9.0 + o * 0.7, 82.0 - o * 0.3, -14.0], [17.0, 74.0, -24.0]], 0.85, m)
+    }
+    p.wire([[14.0, 70.0, 16.0], [20.0, 78.0, 8.0], [22.0, 80.0, -6.0], [16.0, 70.0, -20.0]], 0.9, k.red)
+    // The wide bar on its tube frame, as in the last photo, with a small winch in it.
+    if k.b.bumper {
+        truggy_guard(if c.grow > 0.0 { c.grow } else { 0.0 }, mut p, k)
+    }
+    Places {
+        lamp: [0.0, 65.2, -102.0]
+        mount: [0.0, 97.0, -46.0]
+        rack: RackSpot { y: 112.0, z: 5.0, x: 26.0, l: 18.0 }
+        bar: .Some(BarSpot { y: 111.4, z: -14.0, x: 24.0 })
+        spare: SpareSpot { at: [0.0, 100.0, 76.0], lean: 0.0, legs: [[24.6, 86.6, 72.0], [21.6, 87.2, 88.0]] }
+        snorkel: SnorkelSpot { from: [33.0, 80.0, -52.0], foot: [36.0, 86.0, -37.0], top: [31.0, 112.0, -13.6] }
+        bumper: .None
+    }
+}
+fn truggy_line(pts: [[f64; 3]], r: f64, mut p: Part, k: Kit) {
+    for i in steps(pts.len() - 1) {
+        p.rod(pts[i.to_u64()], pts[(i + 1.0).to_u64()], r, k.inner, r, 5)
+    }
+}
+fn truggy_side(x: f64) -> f64 {
+    let sill = 40.0f64
+    let belt = 84.0f64
+    curve([[sill, 34.4], [46.0, 35.5], [60.0, 36.0], [72.0, 35.8], [belt, 34.8]], x)
+}
+fn truggy_dent(y: f64) -> f64 { if y > 59.6 && y < 61.2 { 0.55 } else { 0.0 } }
+fn truggy_front(y: f64, g: f64) -> f64 {
+    let cowl = -39.0f64
+    cowl + 0.9 * g * min(1.0, max(0.0, (58.0 - y) / 14.0))
+}
+fn truggy_width(y: f64, o: f64, s: f64) -> f64 { s * (truggy_side(y) + o) }
+fn truggy_seam(at: f64 -> f64, mut p: Part, k: Kit, rows: [f64], s: f64) { truggy_line([[truggy_width(min(y, 83.4), 0.05 - truggy_dent(y), s), min(y, 83.4), at(y)] for y in rows[1..rows.len()]], 0.3, mut p, k) }
+fn truggy_rim(y: f64, g: f64) -> f64 {
+    let sill = 40.0f64
+    let belt = 84.0f64
+    mix(-35.6 + g * 0.9, -30.8, pow((y - sill) / (belt - sill), 1.4))
+}
+fn truggy_lean(y: f64) -> f64 {
+    let belt = 84.0f64
+    34.9 - (y - belt) * 0.185
+}
+fn truggy_hole(d: f64) -> Vec<[f64; 2]> { rounded([[-32.4 + d, 86.0 - d * 0.6], [-14.2 + d * 0.4, 107.4 - d], [20.6 - d, 107.4 - d], [21.4 - d, 86.0 - d * 0.6]], 1.6, 3) }
+fn truggy_wide(z: f64) -> f64 {
+    let end_ = 100.0f64
+    if z < 31.0 { 36.0 - max(0.0, z - 27.0) * 0.1 } else { mix(35.6, 19.6, (z - 31.0) / (end_ - 31.0)) }
+}
+fn truggy_low(x: f64) -> f64 {
+    let back = 26.0f64
+    let end_ = 100.0f64
+    curve([[back, 41.0], [29.0, 48.0], [34.0, 56.6], [40.0, 61.8], [48.0, 65.8], [61.0, 70.0], [75.0, 72.6], [end_, 73.6]], x)
+}
+fn truggy_high(x: f64) -> f64 {
+    let back = 26.0f64
+    let end_ = 100.0f64
+    curve([[back, 84.4], [40.0, 84.6], [end_, 86.8]], x)
+}
+fn truggy_out_(z: f64) -> f64 {
+    let cowl = -39.0f64
+    mix(35.6, 25.4, pow(max(0.0, (cowl - z) / 67.0), 1.1))
+}
+fn truggy_under(x: f64, g: f64) -> f64 {
+    let cowl = -39.0f64
+    curve([[-98.0, 68.2], [-91.0, 67.8], [-77.0, 66.6], [-63.0, 62.6], [-54.0, 59.0 + g * 0.3], [-48.0, 56.0 + g * 0.4], [-43.0, 51.6 + g * 0.5], [cowl - 0.4, 45.0 + g]], x)
+}
+fn truggy_brim(z: f64) -> f64 {
+    let cowl = -39.0f64
+    mix(84.0, 71.4, (cowl - z) / 67.0)
+}
+fn truggy_half(z: f64) -> f64 {
+    let cowl = -39.0f64
+    let nose = -106.0f64
+    mix(35.8, 26.0, pow(max(0.0, (cowl - z) / (cowl - nose)), 1.1))
+}
+fn truggy_mid(x: f64) -> f64 {
+    let nose = -106.0f64
+    let cowl = -39.0f64
+    curve([[nose, 75.2], [-90.0, 78.4], [-60.0, 84.6], [cowl, 87.6]], x)
+}
+fn truggy_edge(z: f64) -> f64 {
+    let cowl = -39.0f64
+    let nose = -106.0f64
+    mix(84.6, 72.0, (cowl - z) / (cowl - nose))
+}
+fn truggy_fold(z: f64) -> f64 {
+    let cowl = -39.0f64
+    let nose = -106.0f64
+    mix(0.8, 0.76, (cowl - z) / (cowl - nose))
+}
+fn truggy_hood(z: f64, u: f64) -> f64 {
+    let a = abs(u)
+    let f = truggy_fold(z)
+    let t = min(1.0, max(0.0, (z + 101.0) / 5.0)) * min(1.0, max(0.0, (-50.0 - z) / 12.0))
+    let w = min(1.0, (1.0 - a) / (1.0 - f))
+    let rise = 0.82 * w + 0.18 * (1.0 - pow(a / f, 2.0) * (if a < f { 1.0 } else { 0.0 })) * (if a < f { 1.0 } else { 0.0 })
+    mix(truggy_edge(z), truggy_mid(z), min(1.0, rise)) + 1.1 * t * max(0.0, 1.0 - abs(a - f) / 0.045) + (if a < f { 0.45 * t } else { 0.0 })
+}
+fn truggy_scuttle(u: f64) -> f64 { -43.5 - 6.5 * (1.0 - u * u) }
+fn truggy_bow(u: f64) -> [f64; 3] { [u * truggy_half(truggy_scuttle(u)) * 0.985, truggy_hood(truggy_scuttle(u), u * 0.985) + 0.02, truggy_scuttle(u)] }
+fn truggy_rake(y: f64) -> f64 {
+    let cowl = -39.0f64
+    let belt = 84.0f64
+    let top = 110.4f64
+    mix(cowl, -14.6, (y - belt) / (top - belt))
+}
+fn truggy_bar(o: f64, z: f64) -> Vec<[f64; 3]> {
+    let y = 60.0f64
+    [[a, b, e + o] for (a, b, e) in [(-44.0f64, y - 5.0, z + 9.0), (-30.0f64, y - 1.0, z + 3.0), (-14.0f64, y, z), (14.0f64, y, z), (30.0f64, y - 1.0, z + 3.0), (44.0f64, y - 5.0, z + 9.0)]]
+}
+fn truggy_guard(g: f64, mut p: Part, k: Kit) {
+    let z = -117.0 - g * 0.8
+    let y: f64 = 60.0
+    let a = truggy_bar(0.0, z)
+    for i in steps(a.len() - 1) {
+        along_bar(mut p, k.black, a[i.to_u64()], a[(i + 1.0).to_u64()])
+    }
+    p.tube([[-17.0, y - 12.0, z + 4.0], [-17.0, y + 8.0, z + 3.0], [17.0, y + 8.0, z + 3.0], [17.0, y - 12.0, z + 4.0], [-17.0, y - 12.0, z + 4.0]], 1.3, k.black)
+    for s in SIDES {
+        p.tube([[s * 9.0, y + 8.0, z + 3.0], [s * 9.0, y - 12.0, z + 4.0]], 1.1, k.black)
+        p.tube([[s * 17.0, y - 12.0, z + 4.0], [s * 14.0, 49.0, -86.0]], 1.5, k.black)
+        p.tube([[s * 17.0, y + 8.0, z + 3.0], [s * 13.0, 62.0, -94.0]], 1.3, k.black)
+        p.disc(3.6, 1.4, k.black, s * 7.4, y - 7.0, z + 8.0, .X, 16)
+    }
+    p.block(30.0, 1.8, 13.0, 0.6, k.black, 0.0, y - 12.6, z + 9.0)
+    p.rod([-7.0, y - 7.0, z + 8.0], [7.0, y - 7.0, z + 8.0], 2.8, plain(0xb9a67a, 0.8), 2.8, 18)
+    p.block(6.0, 6.0, 6.0, 0.8, k.black, 11.4, y - 7.6, z + 8.0)
+    p.block(10.0, 3.4, 1.6, 0.6, k.silver, 0.0, y - 7.0, z + 3.0)
+    p.add(torus(1.8, 0.65, 7, 14, 4.6).by(turn_z(1.2)), k.red, 0.0, y - 10.4, z + 1.8)
+}

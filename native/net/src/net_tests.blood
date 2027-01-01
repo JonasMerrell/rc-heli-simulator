@@ -1,0 +1,338 @@
+/// The same checks as in tools/net.test.mjs, as far as they need no server: the server's part is played here.
+namespace net
+
+fn still(x: f64) -> State { State { pos: [x, 0.0, 0.0] } }
+fn near(a: f64, b: f64, by: f64) -> bool { std.f64.abs(a - b) < by }
+fn chance() -> [u64; 4] { [1, 22, 333, 4444] }
+
+test "addresses" {
+    let cases = [
+        ("http://10.0.0.5:4180/crawler", "", "ws://10.0.0.5:4180/crawler/ws"), ("https://play.example.org/crawler", "other.example.org", "wss://play.example.org/crawler/ws"),
+        ("file:///x.html", "", ""), ("file:///x.html", " play.example.org ", "wss://play.example.org/crawler/ws"), ("", "10.0.0.5", "ws://10.0.0.5/crawler/ws"),
+        ("", "localhost:4180", "ws://localhost:4180/crawler/ws"), ("", "play.example.org:4180", "ws://play.example.org:4180/crawler/ws"),
+        ("", "https://play.example.org/crawler?x=1", "wss://play.example.org/crawler/ws"), ("", "http://play.example.org", "ws://play.example.org/crawler/ws"),
+        ("", "[::1]:4180", "ws://[::1]:4180/crawler/ws"), ("", "wss://a.example.org:8443/deep/ws", "wss://a.example.org:8443/deep/ws"), ("", "a b", ""), ("", "ftp://a.example.org", ""),
+    ]
+    for c in cases { assert (server_for(c.0, c.1) ?? "") == c.2 }
+}
+
+test "a state goes there and back" {
+    let s = State {
+        pos: [-39.1234, 1.5, 40.0], quat: [0.1, 0.7, -0.1, 0.7], vel: [5.0, -3.0, 0.01], omega: [1.0, 2.0, 3.0], front_y: 0.0123, rear_y: -0.01, front_tilt: 0.3, rear_tilt: -0.2,
+        steer: 0.5, wheel: 100.0, wheel_angle: 6.0, wheel_l: -90.0, wheel_r: 90.0, angle_l: -1.0, angle_r: 700.0, throttle: -0.5, turret: 3.0, flags: 2147483653,
+    }
+    let b = encode(s, 123456.7, 0.0, 0.0)
+    assert b.len() == BYTES
+    let .Some(m) = decode(b) else { assert false; return }
+    assert m.time == 123456.7 && m.state.flags == s.flags && near(m.state.angle_l, TAU - 1.0, 1e-3)
+    for i in 0..3u64 { assert near(m.state.pos[i], s.pos[i], 1e-5) }
+    for i in LINES { assert near(m.state.row()[i], s.row()[i], 0.01) }
+    assert decode(b[1..]).is_none()
+    assert decode(encode(State {}, 0.0, 0.0, 0.0)).is_some()
+    assert decode(encode(State { pos: [std.f64.NAN, std.f64.INFINITY, 0.0], quat: [std.f64.NAN; 4] }, 0.0, 0.0, 0.0)).is_some()
+}
+
+test "texts as a browser writes them" {
+    let s = ""
+    push_quoted(mut s, "a\"b\\c\n\u{1}é")
+    assert s == "\"a\\\"b\\\\c\\n\\u0001é\""
+    let n = ""
+    for x in [0.0f64, 12.0, 1234.5, 0.1, 86400000.123] { push_number(mut n, x); n.push(" ") }
+    assert n == "0 12 1234.5 0.1 86400000.123 "
+    let o = Info { truck: "tank", build: [Choice { part: "motor", option: "speed" }], map: "rocks" }
+    assert o.to_json() == "{\"truck\":\"tank\",\"build\":{\"motor\":\"speed\"},\"map\":\"rocks\"}"
+}
+
+/// Connected as number 1, at `now`.
+fn there(now: f64) -> Net {
+    let n = Net.new(chance())
+    n.server = .Some("ws://x/ws")
+    n.join(now, "Ann", "")
+    n.opened(n.line)
+    n.received_text(now, n.line, "{\"t\":\"welcome\",\"id\":1,\"name\":\"Ann\",\"room\":\"everyone\",\"players\":[]}")
+    n
+}
+fn states(w: Vec<Wish>) -> Vec<Vec<u8>> {
+    let out = Vec.new<Vec<u8>>()
+    for x in w { if x is .Bytes { bytes, .. } { out.push(bytes.clone()) } }
+    out
+}
+fn texts(w: Vec<Wish>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for x in w { if x is .Text { text, .. } { out.push(text.clone()) } }
+    out
+}
+
+test "how often a state is sent" {
+    let t: f64 = 0.0
+    let n = there(t)
+    for hz in [30.0f64, 60.0, 75.0, 144.0] {
+        let got: u64 = 0
+        let end = t + 4000.0
+        while t < end {
+            t += 1000.0 / hz
+            n.heard = t
+            got += states(n.step(t, .Some(Mine { at: t, state: State { vel: [1.0, 0.0, 0.0], ..still(t / 1000.0) } }))).len()
+        }
+        assert got.to_f64() / 4.0 <= 30.5 && got.to_f64() / 4.0 > 24.0
+    }
+    let x = t / 1000.0
+    let _ = n.step(t, .Some(Mine { at: t, state: still(x) }))
+    t += 50.0
+    let got: u64 = 0
+    let end = t + 4000.0
+    while t < end {
+        t += 1000.0 / 60.0
+        n.heard = t
+        got += states(n.step(t, .Some(Mine { at: t, state: still(x + std.f64.sin(t) * 1e-4) }))).len()
+    }
+    assert got >= 14 && got <= 18
+    t += 1000.0 / 60.0
+    let last = states(n.step(t, .Some(Mine { at: t, state: still(x + 0.01) })))
+    assert last.len() == 1
+    let .Some(m) = decode(last[0]) else { assert false; return }
+    assert m.held > 15.0 && m.held < 18.0
+    // The line is stuck.
+    n.waiting = 1001
+    t += 100.0
+    assert states(n.step(t, .Some(Mine { at: t, state: still(x + 1.0) }))).len() == 0
+}
+
+test "joining, others, and leaving" {
+    let n = Net.new(chance())
+    n.join(0.0, "x", "")
+    assert n.status is .Off && n.problem != ""
+    n.server = .Some("ws://x/ws")
+    let _ = n.tell_info(0.0, Info { truck: "scout", map: "rocks" })
+    n.join(0.0, "Ann", "R")
+    let w = n.step(0.0, .None)
+    assert w == [Wish.Open { line: 1, url: "ws://x/ws" }]
+    n.opened(1)
+    let hello = texts(n.step(5.0, .None))
+    assert hello.len() == 1 && hello[0].starts_with("{\"t\":\"hello\",\"v\":1,\"name\":\"Ann\",\"room\":\"R\",\"info\":{\"truck\":\"scout\",\"build\":{},\"map\":\"rocks\"},\"key\":\"")
+    n.received_text(10.0, 1, "{\"t\":\"welcome\",\"id\":3,\"name\":\"Ann 2\",\"room\":\"R\",\"players\":[{\"id\":2,\"name\":\"Bob\",\"info\":{\"truck\":\"tank\",\"build\":{\"motor\":\"speed\",\"x\":[1]},\"map\":\"rocks\"}}]}")
+    assert n.status is .On && n.me == Me { id: 3, name: "Ann 2", room: "R" } && n.players.len() == 1
+    assert n.players[0].info == Info { truck: "tank", build: [Choice { part: "motor", option: "speed" }], map: "rocks" }
+    assert texts(n.step(10.0, .None)) == ["{\"t\":\"ping\",\"n\":10}"]
+    n.received_text(30.0, 1, "{\"t\":\"pong\",\"n\":10}")
+    assert n.ping() == 20.0
+    let o = Others.new()
+    assert o.greet(n).len() == 0
+    n.received_text(31.0, 1, "{\"t\":\"join\",\"player\":{\"id\":4,\"name\":\"Cy\",\"info\":{}}}")
+    n.received_text(31.0, 1, "{\"t\":\"leave\",\"id\":2}")
+    let hi = o.greet(n)
+    assert hi.len() == 2 && hi[0].note == "Cy is here" && hi[1].note == "Bob left"
+    n.received_text(32.0, 1, "{\"t\":\"event\",\"from\":4,\"kind\":\"horn\",\"data\":{\"long\":true}}")
+    assert n.events() == [Event { from: 4, kind: "horn", data: "{\"long\":true}" }]
+    // A slider being dragged: the first at once, then the last one after a while.
+    for i in 0..5u64 { let _ = n.tell_json(100.0 + i.to_f64(), "{\"i\":$i}") }
+    assert texts(n.step(105.0, .None)) == ["{\"t\":\"info\",\"info\":{\"i\":0}}"]
+    assert texts(n.step(299.0, .None)).len() == 0
+    assert texts(n.step(301.0, .None)) == ["{\"t\":\"info\",\"info\":{\"i\":4}}"]
+    // Rubbish is passed over, and so is what an old line still says.
+    for bad in ["", "x", "[]", "{}", "{\"t\":5}", "{\"t\":\"join\"}", "{\"t\":\"welcome\"}", "{\"t\":\"leave\",\"id\":\"2\"}"] { n.received_text(302.0, 1, bad) }
+    n.received(302.0, 1, [])
+    n.received(302.0, 1, [4, 1, 2])
+    n.closed(302.0, 0)
+    assert n.status is .On && n.players.len() == 1
+    n.leave()
+    assert n.status is .Off && n.players.len() == 0
+    assert n.step(303.0, .None) == [Wish.Close { line: 1 }]
+    n.received_text(304.0, 1, "{\"t\":\"sorry\",\"why\":\"full\"}")
+    assert n.problem == ""
+}
+
+test "turned away, lost, and back again" {
+    let n = there(0.0)
+    n.received_text(1.0, 1, "{\"t\":\"sorry\",\"why\":\"full\"}")
+    assert n.status is .Off && n.problem.contains("full")
+    n = there(0.0)
+    let _ = n.step(0.0, .None)
+    n.closed(100.0, 1)
+    assert n.status is .Lost && n.problem.contains("Trying again")
+    // Half a second, then ever longer, up to eight, a fifth more or less.
+    let t: f64 = 100.0
+    for wait in [500.0f64, 1000.0, 2000.0, 4000.0, 8000.0, 8000.0] {
+        assert n.step(t + wait * 0.79, .None).len() == 0
+        let w = n.step(t + wait * 1.2, .None)
+        assert w.len() == 1 && w[0] is .Open { .. }
+        t += wait * 1.2
+        n.closed(t, n.line)
+    }
+    let _ = n.step(t + 9600.0, .None)
+    t += 9600.0
+    // No answer at all is given up after eight seconds.
+    let _ = n.step(t + 7900.0, .None)
+    assert n.there
+    let _ = n.step(t + 8000.0, .None)
+    assert !n.there && n.problem == "The server does not answer. Trying again."
+    // Gone without a word: noticed after two and a half seconds.
+    n = there(0.0)
+    t = 0.0
+    while n.status is .On && t < 60000.0 { t += 16.0; let _ = n.step(t, .None) }
+    assert t > 2400.0 && t < 2700.0
+    n = there(0.0)
+    n.refused(1, false)
+    assert n.status is .Off && n.problem == "That address does not work."
+}
+
+// A winding drive: 2 to 4 m/s in bends down to half a metre, over bumps.
+fn place(t: f64) -> [f64; 3] {
+    let (s, c) = (std.f64.sin(0.55 * t), std.f64.sin(0.43 * t + 1.0))
+    [4.0 * s + 0.8 * std.f64.sin(1.9 * t), 0.02 * std.f64.sin(9.0 * t), 4.0 * c + 0.7 * std.f64.cos(2.1 * t)]
+}
+fn truth(t: f64) -> State {
+    let d: f64 = 1e-4
+    let (p, a, b, c, e) = (place(t), place(t - d), place(t + d), place(t + 2.0 * d), place(t - 2.0 * d))
+    let vel = times(plus(b, a, -1.0), 0.5 / d)
+    let h = std.f64.atan2(vel[0], vel[2])
+    let w = wrap(std.f64.atan2(c[0] - p[0], c[2] - p[2]) - std.f64.atan2(p[0] - e[0], p[2] - e[2])) / 2.0 / d
+    State { pos: p, vel, quat: [0.0, std.f64.sin(h / 2.0), 0.0, std.f64.cos(h / 2.0)], omega: [0.0, w, 0.0], wheel: 90.0 + 10.0 * std.f64.sin(t), wheel_angle: 90.0 * t - 10.0 * std.f64.cos(t) }
+}
+struct Ride { mean: f64, most: f64, back: f64 }
+/// Plays a minute through a made-up line, where messages are on their way for `late` ms and never overtake each other.
+fn ride(kind: u64) -> Ride {
+    let d = Dice.new(7)
+    let track = Track.new()
+    let queue = Vec.new<(f64, Vec<u8>)>()
+    let (free, t) = (0.0f64, 0.0f64)
+    while t < 60000.0 {
+        let late: f64 = 20.0
+        if kind > 0 { late += d.roll() * 30.0 }
+        if kind > 1 && d.roll() < 0.05 { late += 60.0 + d.roll() * 100.0 }
+        if kind > 2 { late += std.f64.max(0.0, 300.0 - rest(t, 5000.0)) }
+        free = std.f64.max(free, t + late)
+        queue.push((free, encode(truth(t / 1000.0), t + 777777.0, 0.0, 10.0)))
+        t += 1000.0 / 30.0
+    }
+    let (at, sum, most, back, n) = (0u64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let before: Option<[f64; 3]> = .None
+    let dt = 1000.0f64 / 60.0
+    t = 0.0
+    while t < 60000.0 {
+        let real = t + 3.0 * d.roll()
+        while at < queue.len() && queue[at].0 <= real {
+            if decode(queue[at].1) is .Some(m) { track.push(m, queue[at].0) }
+            at += 1
+        }
+        let shown = track.sample(dt / 1000.0, real)
+        t += dt
+        let .Some(s) = shown else { continue }
+        if t > 1000.0 {
+            let about = (t - dt - 20.0 - track.delay) / 1000.0
+            let (best, when) = (1e9f64, about)
+            for i in 0..100u64 {
+                let u = about - 0.15 + i.to_f64() * 0.003
+                let e = long(plus(place(u), s.pos, -1.0))
+                if e < best { best = e; when = u }
+            }
+            n += 1.0
+            sum += best
+            most = std.f64.max(most, best)
+            let v = truth(when).vel
+            if before is .Some(b) { back = std.f64.min(back, dot(plus(s.pos, b, -1.0), v) / long(v)) }
+        }
+        before = .Some(s.pos)
+    }
+    Ride { mean: sum / n * 1000.0, most: most * 1000.0, back: back * 1000.0 }
+}
+test "smooth over a bad line" {
+    for c in [(0u64, 6.0f64, 10.0f64), (1, 8.0, 60.0), (2, 10.0, 130.0), (3, 17.0, 500.0)] {
+        let r = ride(c.0)
+        assert r.mean < c.1 && r.most < c.2 && r.back > -1.0
+    }
+}
+test "a teleport is one step, and silence makes one go" {
+    let track = Track.new()
+    let (t, n) = (0.0f64, 0u64)
+    while t < 2000.0 {
+        if n % 2 == 0 { if decode(encode(still(if t < 1000.0 { 0.0 } else { 3.0 }), t, 0.0, 0.0)) is .Some(m) { track.push(m, t + 10.0) } }
+        if track.sample(1.0 / 60.0, t + 11.0) is .Some(s) { assert s.pos[0] == 0.0 || s.pos[0] == 3.0 }
+        n += 1
+        t += 1000.0 / 60.0
+    }
+    assert track.sample(1.0 / 60.0, 6000.0).is_none()
+}
+
+struct Flat { deep: f64 = -9.0, sort: u64 = 0 }
+impl Ground for Flat {
+    fn height(g: Self, x: f64, z: f64, y: f64) -> f64 { 0.0 }
+    fn water(g: Self, x: f64, z: f64) -> f64 { g.deep }
+    fn kind(g: Self, x: f64, z: f64) -> u64 { g.sort }
+    fn high(g: Self, x: f64, z: f64, y: f64) -> bool { false }
+    fn light(g: Self, x: f64, z: f64) -> f64 { 1.0 }
+    fn depth(g: Self, x: f64, z: f64) -> f64 { 0.0 }
+    fn edges(g: Self) -> [f64; 4] { [-5.0, 5.0, -5.0, 5.0] }
+}
+test "the others: built one by one, bumped into, heard, and made room for" {
+    let n = there(0.0)
+    let t = Others.new()
+    let gone = Vec.new<u64>()
+    for id in 2..11u64 {
+        n.received_text(0.0, 1, "{\"t\":\"join\",\"player\":{\"id\":$id,\"name\":\"P$id\",\"info\":{\"truck\":\"scout\",\"map\":\"${if id == 10 { "coast" } else { "rocks" }}\"}}}")
+        for k in 0..3u64 {
+            let b = [id.to_u8()]
+            let m = Vec.new<u8>()
+            m.push(b[0])
+            for x in encode(State { pos: [id.to_f64() * 0.1, 0.0, 0.0], vel: [0.5, 0.0, 0.0], wheel: 30.0, flags: LAMPS }, 1.0 + k.to_f64() * 33.0, 0.0, 0.0) { m.push(x) }
+            n.received(5.0 + k.to_f64() * 33.0, 1, m)
+        }
+    }
+    let built: u64 = 0
+    while t.to_build(n, "rocks", mut gone) is .Some(o) { built += 1; t.fitted(o.id, Body { sunk: 0.01, box: [0.06, 0.05, 0.1, 0.01] }) }
+    assert built == 8 && t.all.len() == 9
+    for i in 0..20u64 { t.update(mut n, 0.016, 80.0 + i.to_f64() * 16.0, "rocks", [0.0, 0.0, 0.0]) }
+    assert t.all[0].seen && near(t.all[0].root[1], 0.01, 1e-9) && t.all[0].lamps > 0.9 && !t.all[8].seen
+    assert t.shining() == Option.Some(0u64)
+    let foe: [f64; 119] = [0.0; 119]
+    assert t.meet(n, 400.0, mut foe) == 7.0
+    assert foe[6] == 1.0 && foe[7] == 0.5 && foe[13] == 0.06 && foe[0] > 0.2 && foe[102] > 0.8
+    let v = t.voices(Flat { sort: 3 })
+    assert v.len() == 8 && v[0].wheel == 30.0 && v[0].motor == 1.0 && v[0].kind == 3
+    let p = t.all[0].state.pos
+    assert t.under(p[0], p[2], 3) && !t.under(p[0], p[2], 2) && !t.room(p[0], p[2])
+    let (x, z) = t.spot_near(Flat {}, p[0], p[2], 0.0, 9.0)
+    assert t.room(x, z)
+    n.received_text(410.0, 1, "{\"t\":\"leave\",\"id\":2}")
+    assert t.to_build(n, "rocks", mut gone).is_none() && gone == [2u64] && t.all.len() == 8
+    let page = players_page(n, [("scout", "Scout")], [("rocks", "Rocks"), ("coast", "Coast")], "scout", "rocks")
+    assert page.rows.len() == 9 && page.many == 9 && page.rows[0].you && page.rows[1].reach is .GoThere && page.rows[8].reach is .SameMap && page.rows[8].about == "Scout, Coast"
+}
+test "names stay at the edge of the picture" {
+    let t = Others.new()
+    let one: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let lens: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0, -0.1, 0.0]
+    t.all.push(Other { id: 1, seen: true, far: 4.4, state: State { pos: [0.0, -0.085, -2.0] } })
+    t.all.push(Other { id: 2, seen: true, away: true, state: State { pos: [9.0, -0.085, -2.0] } })
+    t.all.push(Other { id: 3, seen: true, state: State { pos: [-1.0, 0.0, 2.0] } })
+    let g = t.tags(one, lens, 0.05, 1300.0, 700.0)
+    assert g[0].x == 650.0 && g[0].y == 350.0 && !g[0].off && g[0].more == "4 m"
+    assert g[1].off && near(g[1].x, 1235.0, 0.1) && g[1].more == "in the menu"
+    assert g[2].off && near(g[2].x, 65.0, 0.1)
+}
+fn hub(x: f64, z: f64) -> Hub { Hub { at: [x, 0.03, z], axle: [1.0, 0.0, 0.0] } }
+test "wheels leave prints and get dirty" {
+    let car = Car {}
+    let marks = Marks {}
+    let dice = Dice.new(1)
+    for i in 0..60u64 {
+        marks.clear()
+        let z = -i.to_f64() * 0.01
+        let hubs = [hub(-0.05, z - 0.07), hub(0.05, z - 0.07), hub(-0.05, z + 0.07), hub(0.05, z + 0.07)]
+        car.tread(State { pos: [0.0, 0.04, z], vel: [0.0, 0.0, -0.6], wheel: 25.0 }, hubs, .None, 1.0 / 60.0, Flat { sort: 2 }, mut dice, mut marks)
+    }
+    assert marks.prints.len() == 4 && marks.prints[0].deep == 1.0 && near(marks.prints[0].to - marks.prints[0].from, 0.01, 1e-9)
+    assert car.mud > 0.05 && car.wet >= 0.35 && car.at[0].mud > 0.9
+    let mud = car.mud
+    for _i in 0..60u64 { car.tread(State { pos: [0.0, 0.04, 0.0] }, [Hub { at: [0.0, 0.03, 0.0], axle: [1.0, 0.0, 0.0] }; 4], .None, 1.0 / 60.0, Flat { deep: 0.05 }, mut dice, mut marks) }
+    assert car.wet > 0.9 && car.mud < mud
+}
+test "only what the garage has" {
+    let g = Garage { vehicles: [
+        Vehicle { key: "pickup", parts: [Part { key: "motor", usual: "stock", options: ["stock", "speed"] }, Part { key: "paint", usual: "", options: ["red"] }] },
+        Vehicle { key: "tank", parts: [Part { key: "motor", usual: "stock", options: ["stock"] }] },
+    ] }
+    let l = known(Info { truck: "nonsense", build: [Choice { part: "motor", option: "speed" }, Choice { part: "paint", option: "<b>" }, Choice { part: "x", option: "y" }] }, g)
+    assert l == Look { truck: "pickup", build: [Choice { part: "motor", option: "speed" }] }
+    assert known(Info { truck: "tank", build: [Choice { part: "motor", option: "speed" }] }, g).get("motor") == Option.Some("stock")
+}

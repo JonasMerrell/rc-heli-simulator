@@ -1,0 +1,8 @@
+/// Draws the game without a window, for pictures to compare and to measure.
+Package {
+    name: "shot"
+    src: "src"
+    entry: "shot.main"
+    deps: [Dep { name: "crawler", allow_ffi: true }, Dep { name: "heli", allow_ffi: true }, Dep { name: "craft" }, Dep { name: "play", allow_ffi: true }, Dep { name: "menu" }, Dep { name: "image", source: .Blood }]
+    ffi: Ffi { symbols: ["egl*", "gl*"], linux: Link { libs: ["EGL", "GLESv2"] } }
+}

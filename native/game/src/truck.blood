@@ -1,0 +1,190 @@
+/// A truck as it is drawn: what `craft` has built, on the graphics chip, and the dirt on it.
+namespace crawler
+
+@derive(Copy)
+struct Skin { program: u64, deep: u64, paint: [f32; 4], look: [f32; 4], shines: [f32; 4], map: u32, bump: u32, clear: bool, offset: bool, lens: bool, both: bool, belt: bool }
+@derive(Copy)
+struct Body { array: u32, n: i32, indexed: bool }
+/// `lit`: how far the headlights are on. `dirt`: mud, dust, wet, and the light of the place.
+pub struct Truck {
+    pub model: craft.Model
+    skins: Vec<Skin>, bodies: Vec<Body>, worlds: Vec<Mat>, buffers: Vec<u32>, pictures: Vec<u32>
+    pub dirt: [f64; 4], pub lit: f64, pub lamp: heli.Vec3, pub mount: heli.Vec3, pub bright: f64
+    /// Who drives it, for the trucks of others, and whether it is there to be seen.
+    pub id: u64, pub shown: bool
+}
+
+fn Shaders.coat(mut s: Shaders, c: craft.Coat) -> u64 needs { Gl } fails { Broken } {
+    let (painted, map, bump) = (c.painted || c.mixed, c.map >= 0, c.normal_map >= 0)
+    let layers = match c.layers { .X => "#define LAYERS vec3(1., 0., 0.)\n", .Y => "#define LAYERS vec3(0., 1., 0.)\n", _ => "" }
+    let d = "${if painted { "#define PAINTED\n" } else { "" }}${if c.mixed { "#define MIXED\n" } else { "" }}${if map || bump { "#define UV\n" } else { "" }}${if bump { "#define NORMALS\n" } else { "" }}${if c.clear { "#define CLEAR\n" } else { "" }}${if c.varnish > 0.0 { "#define VARNISH\n" } else { "" }}${if c.worn { "#define WORN\n" } else { "" }}${if c.printed { "#define PRINTED\n" } else { "" }}${if c.belt { "#define BELT\n" } else { "" }}${if c.both_sides { "#define TWOSIDED\n" } else { "" }}$layers"
+    let key = "truck $d"
+    if s.find(key) is .Some(i) { return i }
+    s.add(key, solid_vert(d, TRUCK_VERT_DECL, TRUCK_VERT_MAIN), solid_frag(Own { defs: d.clone(), decl: "$NOISE$TRUCK_DECL", map: TRUCK_MAP, rough: TRUCK_ROUGH, light: TRUCK_LIGHT }))?
+}
+fn half(x: f64) -> u16 { x.to_f32().to_f16().to_bits() }
+fn unit16(x: f64) -> u16 { (bounded(x, -1.0, 1.0) * 32767.0).to_i32().cast_unsigned().to_u16() }
+fn single(x: f64) -> f32 { x.to_f32() }
+
+/// Hands a finished model to the graphics chip. Its shapes and pictures are let go of here.
+pub fn Truck.of(move model: craft.Model, mut shaders: Shaders) -> Truck needs { Gl } fails { Broken } {
+    let m = model
+    let pictures = Vec.new<u32>()
+    for i in 0..m.pictures.len() {
+        let was = std.mem.replace(mut m.pictures[i], craft.Picture { w: 0, h: 0, data: [] })
+        let q = Picture { w: was.w, h: was.h, data: std.slice.to_vec(was.data) }
+        q.flip()
+        let color = true
+        for c in m.coats { if c.normal_map == i.to_i64() { color = false } }
+        pictures.push(q.texture(color, CLAMP))
+    }
+    let skins = Vec.new<Skin>()
+    for i in 0..m.coats.len() {
+        let c = m.coats[i]
+        // The glass of the headlights waits for the switch.
+        let lens = i.to_i64() == m.lens
+        let glow = if lens { 9.0 } else { c.glow }
+        skins.push(Skin {
+            program: shaders.coat(c)?, deep: shaders.deep(if c.belt { "#define BELT\n" } else { "" })?, paint: [single(c.color[0]), single(c.color[1]), single(c.color[2]), single(c.opacity)],
+            look: [1.0, single(c.rough), single(c.metal), single(c.sky)], shines: [single(c.shine[0] * glow), single(c.shine[1] * glow), single(c.shine[2] * glow), 0.0],
+            map: if c.map >= 0 { pictures[c.map.to_u64()] } else { 0 }, bump: if c.normal_map >= 0 { pictures[c.normal_map.to_u64()] } else { 0 }, clear: c.clear, offset: c.offset != 0.0, lens, both: c.both_sides, belt: c.belt,
+        })
+    }
+    let (bodies, buffers) = (Vec.new<Body>(), Vec.new<u32>())
+    for i in 0..m.shapes.len() {
+        let g = std.mem.replace(mut m.shapes[i], craft.Shape { p: [], n: [], uv: [], color: [], surf: [], link: [], idx: [] })
+        let n = g.p.len() / 3
+        // Ten numbers a corner: place, side (4 x 16 bits), colour (4 halves), roughness and metal, place in the picture.
+        let v = Vec.with_capacity<u8>(n * 40)
+        for k in 0..n {
+            for q in 0..3u64 { v.push_u32_le(g.p[k * 3 + q].to_bits()) }
+            for q in 0..3u64 { v.push_u16_le(unit16(g.n[k * 3 + q].to_f64())) }
+            v.push_u16_le(0)
+            for q in 0..3u64 { v.push_u16_le(if g.color.len() > 0 { half(g.color[k * 3 + q].to_f64()) } else { 0x3C00 }) }
+            v.push_u16_le(0x3C00)
+            for q in 0..2u64 { v.push_u16_le(if g.surf.len() > 0 { half(g.surf[k * 2 + q].to_f64()) } else { 0 }) }
+            for q in 0..2u64 { v.push_u32_le(if g.uv.len() > 0 { g.uv[k * 2 + q].to_bits() } else { 0 }) }
+        }
+        let array = new_array()
+        Gl.bind_array(array)
+        let b = new_buffer()
+        buffers.push(b)
+        Gl.bind_buffer(ARRAY, b)
+        Gl.fill(ARRAY, size(v.len()), v, STATIC)
+        attribute(0, 3, F32, false, 40, 0)
+        attribute(1, 4, I16, true, 40, 12)
+        attribute(3, 4, HALF, false, 40, 20)
+        attribute(4, 2, HALF, false, 40, 28)
+        attribute(2, 2, F32, false, 40, 32)
+        if g.link.len() > 0 {
+            let l = new_buffer()
+            buffers.push(l)
+            Gl.bind_buffer(ARRAY, l)
+            Gl.fill_f32(ARRAY, size(g.link.len() * 4), g.link, STATIC)
+            attribute(5, 1, F32, false, 4, 0)
+        }
+        if g.idx.len() > 0 {
+            let e = new_buffer()
+            buffers.push(e)
+            Gl.bind_buffer(INDEX, e)
+            Gl.fill_u32(INDEX, size(g.idx.len() * 4), g.idx, STATIC)
+        }
+        bodies.push(Body { array, n: (if g.idx.len() > 0 { g.idx.len() } else { n }).to_i32(), indexed: g.idx.len() > 0 })
+    }
+    Gl.bind_array(0)
+    let (lamp, mount, bright, n) = (of3(m.lamp), of3(m.mount), m.bright, m.nodes.len())
+    Truck { model: move m, skins, bodies, worlds: Vec.filled<Mat>(n, Mat.unit()), buffers, pictures, dirt: [0.0, 0.12, 0.0, 1.0], lit: 0.0, lamp, mount, bright, id: 0, shown: true }
+}
+pub fn of3(a: [f64; 3]) -> heli.Vec3 { v3(a[0], a[1], a[2]) }
+/// Gives back what it took of the graphics chip.
+pub fn Truck.drop(mut t: Truck) needs { Gl } {
+    for b in t.bodies { let list: [u32; 1] = [b.array]; Gl.drop_arrays(1, list) }
+    for b in t.buffers { let list: [u32; 1] = [b]; Gl.drop_buffers(1, list) }
+    for b in t.pictures { let list: [u32; 1] = [b]; Gl.drop_textures(1, list) }
+    t.bodies.clear()
+    t.buffers.clear()
+    t.pictures.clear()
+    t.shown = false
+}
+
+/// Puts the truck somewhere, with all that hangs on it.
+pub fn Truck.stand(mut t: Truck, at: heli.Vec3, turn: heli.Rot) {
+    t.model.nodes[0].at = [at.x, at.y, at.z]
+    t.model.nodes[0].turn = [turn.x, turn.y, turn.z, turn.w]
+    for i in 0..t.model.nodes.len() {
+        let p = t.model.nodes[i]
+        let own = Mat.place(of3(p.at), heli.Rot { x: p.turn[0], y: p.turn[1], z: p.turn[2], w: p.turn[3] }, of3(p.scale))
+        t.worlds[i] = if p.up >= 0 { t.worlds[p.up.to_u64()].mul(own) } else { own }
+    }
+}
+/// The headlights, for a place where they shine `power` strong.
+pub fn Truck.lights(t: Truck, power: f64) -> Lamps { Lamps { power: t.lit * power * t.bright, at: t.worlds[0].at(t.lamp), to: t.worlds[0].at(v3(0.0, t.lamp.y - 0.104, t.lamp.z - 0.5)) } }
+pub fn Truck.place(t: Truck) -> heli.Vec3 { of3(t.model.nodes[0].at) }
+/// Where a wheel is, in the order of the model, and which way its axle points to the right: that of what the wheel hangs on.
+pub fn Truck.hub(t: Truck, i: u64) -> (heli.Vec3, heli.Vec3) {
+    let w = t.model.wheels[i]
+    let up = t.model.nodes[w].up
+    let o = heli.Vec3.ZERO
+    (t.worlds[w].at(o), t.worlds[if up >= 0 { up.to_u64() } else { w }].along(v3(1.0, 0.0, 0.0)).unit())
+}
+
+fn Truck.draw(t: Truck, mut shaders: Shaders, clear: bool) needs { Gl } {
+    if !t.shown { return }
+    let back = t.worlds[0].inverse().gpu()
+    let now: u64 = std.u64.MAX
+    Gl.cull(BACK)
+    Gl.enable(CULLING)
+    for i in 0..t.model.nodes.len() {
+        let p = t.model.nodes[i]
+        if p.shape < 0 || !p.shown { continue }
+        let c = t.skins[p.coat]
+        if c.clear != clear { continue }
+        shaders.take(c.program)
+        let g: view Program = shaders.all.view_of()[c.program]
+        if now != p.coat {
+            now = p.coat
+            Gl.set_vec4(g.paint, c.paint[0], c.paint[1], c.paint[2], c.paint[3])
+            Gl.set_vec4(g.look, c.look[0], c.look[1], c.look[2], c.look[3])
+            Gl.set_vec4(g.extra, t.dirt[0].to_f32(), t.dirt[1].to_f32(), t.dirt[2].to_f32(), t.dirt[3].to_f32())
+            let s = if c.lens { t.lit.to_f32() } else { 1.0f32 }
+            Gl.set_vec4(g.shines, c.shines[0] * s, c.shines[1] * s, c.shines[2] * s, 0.0)
+            Gl.set_matrix(g.inverse, 1, 0, back)
+            if c.belt { Gl.set_vec2(g.belt, single(t.model.belts[0]), single(t.model.belts[1])) }
+            if c.map != 0 { bind(0, FLAT, c.map) }
+            if c.bump != 0 { bind(1, FLAT, c.bump) }
+            if c.offset { Gl.enable(0x8037); Gl.slope(-1.0, 0.0) } else { Gl.disable(0x8037) }
+            if c.both { Gl.disable(CULLING) } else { Gl.enable(CULLING) }
+        }
+        Gl.set_matrix(g.model, 1, 0, t.worlds[i].gpu())
+        t.bodies[p.shape.to_u64()].draw(mut shaders)
+    }
+    Gl.disable(0x8037)
+    Gl.disable(CULLING)
+}
+fn Body.draw(b: Body, mut shaders: Shaders) needs { Gl } {
+    shaders.count(b.n, 1)
+    Gl.bind_array(b.array)
+    if b.indexed { Gl.draw_indexed(TRIANGLES, b.n, U32, size(0)) } else { Gl.draw(TRIANGLES, 0, b.n) }
+}
+fn Truck.draw_deep(t: Truck, mut shaders: Shaders, light: Mat) needs { Gl } {
+    if !t.shown { return }
+    let was: u64 = std.u64.MAX
+    for i in 0..t.model.nodes.len() {
+        let p = t.model.nodes[i]
+        if p.shape < 0 || !p.shown || !p.casts { continue }
+        let c = t.skins[p.coat]
+        let g: view Program = shaders.all.view_of()[c.deep]
+        if was != c.deep {
+            shaders.take(c.deep)
+            Gl.set_matrix(g.inverse, 1, 0, light.gpu())
+            if c.belt { Gl.set_vec2(g.belt, single(t.model.belts[0]), single(t.model.belts[1])) }
+            Gl.enable(CULLING)
+            Gl.cull(FRONT)
+            was = c.deep
+        }
+        Gl.set_matrix(g.model, 1, 0, t.worlds[i].gpu())
+        t.bodies[p.shape.to_u64()].draw(mut shaders)
+    }
+    Gl.cull(BACK)
+    Gl.disable(CULLING)
+}

@@ -1,0 +1,173 @@
+/// The wire between `net` and the server, for a program on a computer: a WebSocket, with or without TLS. Every connection
+/// has a thread of its own, so a slow name server or a dead line never holds up the picture.
+///
+///   let w = wire.Wire.new(); defer w.close()
+///   every frame: w.pour(mut n); .. sample and draw the others ..; w.send(n.step(wire.now_ms(), mine))
+///   at the end: n.leave(); w.send(n.step(wire.now_ms(), .None))
+///
+/// `main` provides what it needs with `provide { std.sys.Host, wire.Live } { .. }`.
+/// Use `now_ms` for all times that `net` is given: it is the clock that says when something came in.
+namespace wire
+
+/// How long a thread waits for something to come in before it looks for something to send, in ns.
+const TURN: u64 = 2000000
+/// A message that cannot be sent for this long means that the line is dead, in ns.
+const STUCK: u64 = 5000000000
+
+/// What a function needs that hands wishes to the wire, and what `main` provides for it beside `std.sys.Host`.
+pub bundle Outside = { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+pub layer Live = { std.sys.Threads.Live, http.DnsLookup }
+
+enum Order { Text(str), Bytes(Vec<u8>), Close }
+enum Heard { Opened, Closed, Refused, Text(str), Bytes(Vec<u8>) }
+struct News { at: f64, line: u64, what: Heard }
+
+linear struct Job { line: u64, url: str, orders: std.sync.Channel<Order>, news: std.sync.Sink<News>, waiting: std.sync.Shared<std.sync.Atomic<u64>> }
+linear struct Line { number: u64, orders: std.sync.Sink<Order>, waiting: std.sync.Shared<std.sync.Atomic<u64>>, thread: std.sys.Thread<()> }
+/// `mouth` is kept for as long as the wire is there: a channel closes for good when its last sink goes, and then no second
+/// connection could be heard.
+pub linear struct Wire { lines: Vec<Line>, news: std.sync.Channel<News>, mouth: std.sync.Sink<News> }
+
+/// The clock, in ms.
+pub fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1000000.0 }
+pub fn Wire.new() -> Wire {
+    let news = std.sync.Channel.new<News>(0)
+    let mouth = news.sink()
+    Wire { lines: Vec.new_linear<Line>(), news, mouth }
+}
+
+/// Does what `Net.step` asks for.
+pub fn Wire.send(mut w: Wire, wishes: Vec<net.Wish>) needs { Outside } {
+    for x in wishes {
+        match x {
+            .Open { line, url } => w.dial(line, url),
+            .Close { line } => w.order(line, .Close),
+            .Text { line, text } => w.order(line, .Text(text.clone())),
+            .Bytes { line, bytes } => w.order(line, .Bytes(bytes.clone())),
+        }
+    }
+    w.tidy()
+}
+/// Tells `net` all that came in since the last time, and how much is still waiting to go out.
+pub fn Wire.pour(w: Wire, mut n: net.Net) {
+    loop {
+        let r = w.news.try_recv()
+        let .Ok(x) = move r else { break }
+        match x.what {
+            .Opened => n.opened(x.line),
+            .Closed => n.closed(x.at, x.line),
+            .Refused => n.refused(x.line, false),
+            .Text(t) => n.received_text(x.at, x.line, t),
+            .Bytes(b) => n.received(x.at, x.line, b),
+        }
+    }
+    n.waiting = 0
+    for l in w.lines.view_linear() { if l.number == n.line { n.waiting = bytes_in(l.waiting) } }
+}
+/// Hangs up everything and waits until that is done: at most a moment, unless a connection is just being made.
+pub fn Wire.close(move w: Wire) {
+    let Wire { lines, news, mouth } = move w
+    for l in lines.view_linear() { let _ = l.orders.try_send(.Close) }
+    lines.drain_with { move l => hang_up(move l) }
+    std.sync.Sink.release(move mouth)
+    std.sync.Channel.release(move news)
+}
+
+fn bytes_in(s: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 { s.with { a => a.load(.Acquire) } }
+fn Order.size(o: Order) -> u64 { match o { .Text(t) => t.len(), .Bytes(b) => b.len(), .Close => 0 } }
+
+fn Wire.dial(mut w: Wire, number: u64, url: str) needs { Outside } {
+    let orders = std.sync.Channel.new<Order>(0)
+    let to = orders.sink()
+    let waiting = std.sync.Shared.new_atomic<u64>(0)
+    let job = Job { line: number, url: url.clone(), orders, news: w.news.sink(), waiting: waiting.share() }
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("wire") }, work) {
+        .Ok(thread) => w.lines.push_linear(Line { number, orders: to, waiting, thread }),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+            tell(arg.news, number, .Closed)
+            finish(move arg)
+            std.sync.Sink.release(move to)
+            std.sync.Shared.release_atomic(move waiting)
+        },
+    }
+}
+fn Wire.order(w: Wire, line: u64, move what: Order) {
+    for l in w.lines.view_linear() { if l.number == line {
+        l.waiting.with { a => let _ = a.fetch_add(what.size(), .AcqRel) }
+        let _ = l.orders.try_send(move what)
+        return
+    } }
+}
+/// Lets go of the threads that are done.
+fn Wire.tidy(mut w: Wire) {
+    let left = Vec.new_linear<Line>()
+    let all = std.mem.replace(mut w.lines, Vec.new_linear<Line>())
+    all.drain_with { move l => if l.thread.is_finished() { hang_up(move l) } else { left.push_linear(move l) } }
+    left.drain_with { move l => w.lines.push_linear(move l) }
+}
+fn hang_up(move l: Line) {
+    let Line { number: _, orders, waiting, thread } = move l
+    std.sys.Thread.join(move thread)
+    std.sync.Sink.release(move orders)
+    std.sync.Shared.release_atomic(move waiting)
+}
+
+// ---- On the thread --------------------------------------------------------------------------------
+fn tell(news: std.sync.Sink<News>, line: u64, move what: Heard) needs { std.sys.Clock } { let _ = news.try_send(News { at: now_ms(), line, what }) }
+fn finish(move j: Job) {
+    let Job { line: _, url: _, orders, news, waiting } = move j
+    std.sync.Channel.release(move orders)
+    std.sync.Sink.release(move news)
+    std.sync.Shared.release_atomic(move waiting)
+}
+fn work(move j: Job) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let how = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 8000 }
+    let made = try {
+        Result<http.WsConn, http.WsConnError>.Ok(http.WsConn.connect(j.url, [], .None, how)?)
+    } catch { e => Result<http.WsConn, http.WsConnError>.Err(e) }
+    match move made {
+        .Ok(c) => {
+            tell(j.news, j.line, .Opened)
+            talk(move c, j)
+        },
+        .Err(e) => tell(j.news, j.line, if e is .Protocol(p) && p is .BadUrl { .. } { .Refused } else { .Closed }),
+    }
+    finish(move j)
+}
+fn talk(move c: http.WsConn, j: Job) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let well = try {
+        while turn(mut c, j)? {}
+        true
+    } catch { _ => false }
+    if well { c.close(http.WsClose.normal(), 500) } else {
+        tell(j.news, j.line, .Closed)
+        c.abort()
+    }
+}
+/// Sends what is waiting and hears what comes. False once it is told to stop.
+fn turn(mut c: http.WsConn, j: Job) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+    loop {
+        let r = j.orders.try_recv()
+        let .Ok(o) = move r else { break }
+        let end = std.sys.Clock.now() + STUCK
+        let size = o.size()
+        match o {
+            .Close => return false,
+            .Text(t) => c.send_text(t, end)?,
+            .Bytes(b) => c.send_binary(b, end)?,
+        }
+        j.waiting.with { a => let _ = a.fetch_sub(size, .AcqRel) }
+    }
+    let heard = try { c.next_event(std.sys.Clock.now() + TURN)? } catch {
+        http.WsConnError.Transport(http.FetchError.Timeout {}) => return true,
+        e => fail e,
+    }
+    match move heard {
+        .Some(.Message(.Text(t))) => tell(j.news, j.line, .Text(t)),
+        .Some(.Message(.Binary(b))) => tell(j.news, j.line, .Bytes(b)),
+        .Some(.Closed(_)) | .None => fail http.WsConnError.Transport(http.FetchError.Short {}),
+        _ => (),
+    }
+    true
+}

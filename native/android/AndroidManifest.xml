@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="games.rockcrawler.app" android:installLocation="auto">
+  <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+  <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+  <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+  <uses-permission android:name="android.permission.INTERNET" />
+  <application android:label="Rock Crawler" android:icon="@mipmap/icon" android:appCategory="game" android:isGame="true" android:hasCode="true"
+      android:allowBackup="true" android:extractNativeLibs="false" android:theme="@style/Game">
+    <meta-data android:name="SDL_ENV.SDL_ACCELEROMETER_AS_JOYSTICK" android:value="0" />
+    <!-- The back button goes to the game -->
+    <meta-data android:name="SDL_ENV.SDL_ANDROID_TRAP_BACK_BUTTON" android:value="1" />
+    <activity android:name="games.rockcrawler.app.Main" android:exported="true" android:launchMode="singleInstance" android:alwaysRetainTaskState="true"
+        android:screenOrientation="sensorLandscape" android:resizeableActivity="false" android:windowSoftInputMode="adjustPan|stateHidden"
+        android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|density|fontScale|keyboard|keyboardHidden|navigation|touchscreen">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>

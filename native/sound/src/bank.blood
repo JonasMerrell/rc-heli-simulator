@@ -1,0 +1,736 @@
+/// Every sound of the park, worked out from scratch: no recordings. The numbers come out as in web/sounds.js, which
+/// has the same dice and asks for them in the same order, so both versions sound alike down to the single pebble.
+/// Loops repeat without a seam: what rings on past the end comes back in at the start.
+namespace sound
+
+/// All sounds are made and mixed at this many samples a second.
+pub const RATE: f64 = 44100.0
+const TAU: f64 = 6.283185307179586
+const PI: f64 = 3.141592653589793
+
+/// The dice of the browser version (mulberry32).
+@derive(Copy)
+struct Dice { seed: u32 }
+@overflow(wrap)
+fn Dice.one(mut d: Dice) -> f64 {
+    d.seed = d.seed + 0x6D2B79F5u32
+    let s = d.seed
+    let t = (s ^ (s >> 15)) * (1u32 | s)
+    t = (t + (t ^ (t >> 7)) * (61u32 | t)) ^ t
+    (t ^ (t >> 14)).to_f64() / 4294967296.0
+}
+fn Dice.span(mut d: Dice, a: f64, b: f64) -> f64 { a + (b - a) * d.one() }
+/// Even over octaves, as pitches are heard.
+fn Dice.pitch(mut d: Dice, a: f64, b: f64) -> f64 { a * std.f64.pow(b / a, d.one()) }
+
+/// A sine that goes on by the same angle every sample, which is much quicker than asking for each sine anew.
+@derive(Copy)
+struct Turn { s: f64, c: f64, ds: f64, dc: f64 }
+fn Turn.new(phase: f64, step: f64) -> Turn { Turn { s: std.f64.sin(phase), c: std.f64.cos(phase), ds: std.f64.sin(step), dc: std.f64.cos(step) } }
+@inline
+fn Turn.next(mut t: Turn) -> f64 {
+    let v = t.s
+    t.s = v * t.dc + t.c * t.ds
+    t.c = t.c * t.dc - v * t.ds
+    v
+}
+
+fn samples(s: f64) -> u64 { std.f64.floor(s * RATE + 0.5).to_u64() }
+fn blank(s: f64) -> Vec<f32> { Vec.filled<f32>(samples(s), 0.0) }
+fn hiss(mut d: Dice, s: f64) -> Vec<f32> {
+    let n = samples(s)
+    let o = Vec.with_capacity<f32>(n)
+    for _ in 0..n { o.push(d.span(-1.0, 1.0).to_f32()) }
+    o
+}
+
+@derive(Copy, Eq)
+enum Pass { Low, High, Band }
+/// Filters in place. A loop runs through twice, so that its end leads into its start.
+fn filt(mut x: Vec<f32>, kind: Pass, f: f64, q: f64, round: bool) {
+    let w = TAU * std.f64.min(f, RATE * 0.45) / RATE
+    let c = std.f64.cos(w)
+    let al = std.f64.sin(w) / 2.0 / q
+    let n = 1.0 + al
+    let b: [f64; 3] = match kind {
+        .Low => [(1.0 - c) / 2.0, 1.0 - c, (1.0 - c) / 2.0],
+        .High => [(1.0 + c) / 2.0, -1.0 - c, (1.0 + c) / 2.0],
+        .Band => [al, 0.0, -al],
+    }
+    let (b0, b1, b2, a1, a2) = (b[0] / n, b[1] / n, b[2] / n, -2.0 * c / n, (1.0 - al) / n)
+    let (x1, x2, y1, y2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    if round {
+        for s in x {
+            let v = s.to_f64()
+            let y = b0 * v + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            x2 = x1
+            x1 = v
+            y2 = y1
+            y1 = y
+        }
+    }
+    for s in mut x {
+        let v = s.to_f64()
+        let y = b0 * v + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        x2 = x1
+        x1 = v
+        y2 = y1
+        y1 = y
+        s = y.to_f32()
+    }
+}
+/// Hiss through one filter, which most sounds start from.
+fn air(mut d: Dice, s: f64, kind: Pass, f: f64, q: f64, round: bool) -> Vec<f32> {
+    let x = hiss(mut d, s)
+    filt(mut x, kind, f, q, round)
+    x
+}
+
+/// `a` times `ga` and `b` times `gb`, as long as the longer one.
+fn blend(a: Vec<f32>, ga: f64, b: Vec<f32>, gb: f64) -> Vec<f32> {
+    let n = std.num.max(a.len(), b.len())
+    let o = Vec.filled<f32>(n, 0.0)
+    for i in 0..a.len() { o[i] = (a[i].to_f64() * ga).to_f32() }
+    for i in 0..b.len() { o[i] = (o[i].to_f64() + b[i].to_f64() * gb).to_f32() }
+    o
+}
+/// Puts a short sound into a loop, around the end if need be.
+fn drop_in(mut to: Vec<f32>, x: Vec<f32>, at: f64, g: f64) {
+    let k = std.f64.floor(at).to_u64() % to.len()
+    if k + x.len() <= to.len() {
+        let part = to.items.slice_mut(k, k + x.len())
+        for i in 0..part.len() { part[i] = (part[i].to_f64() + x[i].to_f64() * g).to_f32() }
+        return
+    }
+    for v in x {
+        to[k] = (to[k].to_f64() + v.to_f64() * g).to_f32()
+        k += 1
+        if k == to.len() { k = 0 }
+    }
+}
+/// Takes out what stands still and brings the rest to a loudness.
+fn level(mut x: Vec<f32>, rms: f64) {
+    let n = x.len().to_f64()
+    let m: f64 = 0.0
+    for v in x { m += v.to_f64() }
+    m = m / n
+    let s: f64 = 0.0
+    for v in x { let e = v.to_f64() - m; s += e * e }
+    let mean = s / n
+    let g = rms / std.f64.sqrt(if mean == 0.0 { 1.0 } else { mean })
+    for v in mut x { v = ((v.to_f64() - m) * g).to_f32() }
+}
+fn peak(mut x: Vec<f32>, top: f64) {
+    let m: f64 = 1e-9
+    for v in x { m = std.f64.max(m, std.f64.abs(v.to_f64())) }
+    let len = x.len()
+    let n = std.num.min(len / 2, 200).to_f64()
+    for i in 0..len { x[i] = (x[i].to_f64() / m * top * std.f64.min(1.0, (len - i).to_f64() / n)).to_f32() }
+}
+/// Swells slowly, by a whole number of waves per loop.
+fn swell(mut d: Dice, mut x: Vec<f32>, deep: f64, waves: [f64]) {
+    let n = x.len().to_f64()
+    let w = Vec.with_capacity<Turn>(waves.len())
+    for k in waves { w.push(Turn.new(d.span(0.0, TAU), TAU * k / n)) }
+    let part = deep / waves.len().to_f64()
+    for v in mut x {
+        let s: f64 = 0.0
+        for t in mut w { s += t.next() }
+        v = (v.to_f64() * (1.0 + part * s)).to_f32()
+    }
+}
+
+/// One pitch something rings at.
+@derive(Copy)
+struct Ring { hz: f64, loud: f64, last: f64 }
+fn ring(hz: f64, loud: f64, last: f64) -> Ring { Ring { hz, loud, last } }
+@derive(Copy)
+struct Knock { snap: f64 = 0.0015, click: f64 = 0.6, bright: f64 = 6000.0 }
+/// Something hard that is struck: it rings at its own pitches, after a click of `snap` seconds.
+fn struck(mut d: Dice, s: f64, rings: [Ring], k: Knock) -> Vec<f32> {
+    let o = blank(s)
+    let tick = air(mut d, k.snap * 4.0, .Low, k.bright, 0.7, false)
+    let n = std.num.min(tick.len(), o.len())
+    for i in 0..n { o[i] = (o[i].to_f64() + tick[i].to_f64() * k.click * std.f64.exp(-(i.to_f64()) / k.snap / RATE)).to_f32() }
+    for r in rings {
+        let t = Turn.new(d.span(0.0, TAU), TAU * r.hz / RATE)
+        let m = std.num.min(o.len(), std.f64.ceil(r.last * RATE * 7.0).to_u64())
+        let (g, fade) = (r.loud, std.f64.exp(-1.0 / r.last / RATE))
+        for i in 0..m {
+            let rise = if i < 12 { i.to_f64() / 12.0 } else { 1.0 }
+            o[i] = (o[i].to_f64() + g * t.next() * rise).to_f32()
+            g = g * fade
+        }
+    }
+    o
+}
+fn pebble(mut d: Dice, lo: f64, hi: f64) -> Vec<f32> {
+    let f = d.pitch(lo, hi)
+    let a = ring(f, 1.0, d.span(0.002, 0.006))
+    let up = f * d.span(1.4, 1.8)
+    let b = ring(up, 0.6, d.span(0.0015, 0.004))
+    let c = ring(f * d.span(2.2, 2.9), 0.35, 0.002)
+    struck(mut d, 0.05, [a, b, c], Knock { snap: 0.0007, click: 0.8, bright: 9000.0 })
+}
+/// A bubble: its pitch climbs as it closes.
+fn bubble(f: f64, last: f64, up: f64) -> Vec<f32> {
+    let n = samples(last * 6.0)
+    let o = Vec.with_capacity<f32>(n)
+    let (g, fade) = (1.0f64, std.f64.exp(-1.0 / RATE / last))
+    // Every sample turns on by a little more than the one before, so the step is a sine that turns on as well.
+    let step = Turn.new(TAU * f / RATE, TAU * f * up / last / RATE / RATE)
+    let (s, c) = (step.s, step.c)
+    for i in 0..n {
+        o.push((s * g * (if i < 30 { i.to_f64() / 30.0 } else { 1.0 })).to_f32())
+        g = g * fade
+        let _ = step.next()
+        let old = s
+        s = old * step.c + c * step.s
+        c = c * step.c - old * step.s
+    }
+    o
+}
+fn many(mut d: Dice, s: f64, count: u64, loud: f64, make: (mut Dice) -> Vec<f32>) -> Vec<f32> {
+    let o = blank(s)
+    let n = o.len().to_f64()
+    for _ in 0..count {
+        let x = make(mut d)
+        let at = d.span(0.0, n)
+        let g = std.f64.pow(d.one(), loud) + 0.05
+        drop_in(mut o, x, at, g)
+    }
+    o
+}
+/// A puff of noise that swells and dies away.
+fn puff(mut d: Dice, s: f64, f: f64, q: f64, attack: f64) -> Vec<f32> {
+    let x = air(mut d, s, .Band, f, q, false)
+    let n = x.len().to_f64()
+    for i in 0..x.len() { let t = i.to_f64() / n; x[i] = (x[i].to_f64() * std.f64.min(1.0, t / attack) * (1.0 - t) * (1.0 - t)).to_f32() }
+    x
+}
+/// Adds `x` to `o` from sample `at` on; what does not fit is left out.
+fn lay(mut o: Vec<f32>, x: Vec<f32>, at: u64, g: f64) {
+    if at >= o.len() { return }
+    for i in 0..std.num.min(x.len(), o.len() - at) { o[at + i] = (o[at + i].to_f64() + x[i].to_f64() * g).to_f32() }
+}
+
+// ---- The truck ----------------------------------------------------------------------------------------------------
+const POLES: [f64; 6] = [1.0, 0.8, 1.12, 0.9, 1.05, 0.72]
+/// A brushed motor with three poles at `rev` turns a second: six sparks a turn, its pinion, and a rotor that is not
+/// quite true.
+fn motor(mut d: Dice, rev: f64, s: f64) -> Vec<f32> {
+    let n = samples(s)
+    let turns = std.f64.floor(rev * s + 0.5)
+    let uneven = Vec.with_capacity<f64>(turns.to_u64())
+    for _ in 0..turns.to_u64() { uneven.push(d.span(0.8, 1.2)) }
+    let o = air(mut d, s, .High, 1800.0, 0.7, true)
+    for i in 0..n {
+        let p = i.to_f64() * turns / n.to_f64()
+        let r = std.f64.floor(p)
+        let a = TAU * (p - r)
+        let k = (p - r) * 6.0
+        let j = std.f64.floor(k)
+        let spark = std.f64.exp(-(k - j) * 5.0)
+        let g = POLES[j.to_u64()] * uneven[r.to_u64()]
+        let once = std.f64.sin(a)
+        o[i] = (0.45 * once + (spark - 0.2) * g + 0.28 * std.f64.sin(11.0 * a + 0.5 * once) * (1.0 + 0.35 * once) + 0.16 * std.f64.sin(22.0 * a) + 0.8 * o[i].to_f64() * (0.25 + spark)).to_f32()
+    }
+    o
+}
+/// Gears that mesh `teeth` times a turn, each tooth a little different.
+fn gears(mut d: Dice, rev: f64, teeth: u64, s: f64, rough: f64) -> Vec<f32> {
+    let n = samples(s)
+    let all = std.f64.floor(rev * s + 0.5).to_u64() * teeth
+    let each = Vec.with_capacity<f64>(teeth)
+    for _ in 0..teeth { each.push(d.span(0.55, 1.3)) }
+    let late = Vec.with_capacity<f64>(all)
+    for _ in 0..all { late.push(d.span(0.7, 1.3)) }
+    let o = air(mut d, s, .Band, 2300.0, 0.6, true)
+    for i in 0..n {
+        let p = i.to_f64() * all.to_f64() / n.to_f64()
+        let k = std.f64.floor(p)
+        let f = p - k
+        let g = each[k.to_u64() % teeth] * late[k.to_u64()]
+        let a = TAU * f
+        o[i] = (g * (std.f64.sin(a) * 0.6 + 0.3 * std.f64.sin(2.0 * a) + 0.2 * std.f64.sin(3.0 * a)) + rough * o[i].to_f64() * g * std.f64.exp(-f * 4.0) * 2.4).to_f32()
+    }
+    o
+}
+/// Tread blocks that slap down, 94 a metre, at 1 m/s.
+fn tread(mut d: Dice, s: f64) -> Vec<f32> {
+    let o = air(mut d, s, .Low, 1500.0, 0.6, true)
+    filt(mut o, .High, 120.0, 0.6, true)
+    for v in mut o { v = (v.to_f64() * 0.7).to_f32() }
+    let m = std.f64.floor(94.0 * s + 0.5)
+    let len = o.len().to_f64()
+    for i in 0..m.to_u64() {
+        let x = hiss(mut d, 0.012)
+        for k in 0..x.len() { x[k] = (x[k].to_f64() * std.f64.exp(-(k.to_f64()) / 110.0)).to_f32() }
+        filt(mut x, .Low, d.pitch(500.0, 1100.0), 0.7, false)
+        peak(mut x, 1.0)
+        let at = i.to_f64() * len / m + d.span(-40.0, 40.0) + len
+        let g = d.span(0.5, 1.0)
+        drop_in(mut o, x, at, g)
+    }
+    o
+}
+/// Rubber that slips: it grabs and lets go, many times a second.
+fn scrub(mut d: Dice, s: f64) -> Vec<f32> {
+    let x = air(mut d, s, .Band, 780.0, 2.2, true)
+    let y = air(mut d, s, .Band, 1900.0, 1.2, true)
+    let (n, k) = (x.len(), std.f64.floor(61.0 * s + 0.5))
+    let g = Vec.with_capacity<f64>(k.to_u64())
+    for _ in 0..k.to_u64() { g.push(d.span(0.4, 1.4)) }
+    for i in 0..n {
+        let p = i.to_f64() * k / n.to_f64()
+        let j = std.f64.floor(p)
+        x[i] = ((x[i].to_f64() * 1.8 + y[i].to_f64() * 0.6) * g[j.to_u64()] * (0.35 + std.f64.exp(-(p - j) * 3.0))).to_f32()
+    }
+    x
+}
+/// Hard plastic that is dragged over stone.
+fn drag(mut d: Dice, s: f64) -> Vec<f32> {
+    let x = blank(s)
+    let n = x.len().to_f64()
+    for _ in 0..std.f64.floor(130.0 * s + 0.5).to_u64() {
+        let a = ring(d.pitch(500.0, 900.0), 0.8, 0.006)
+        let b = ring(d.pitch(1300.0, 2600.0), 0.7, 0.004)
+        let c = ring(d.pitch(3000.0, 5200.0), 0.4, 0.002)
+        let one = struck(mut d, 0.05, [a, b, c], Knock { snap: 0.001, click: 1.0, bright: 7000.0 })
+        let at = d.span(0.0, n)
+        let g = std.f64.pow(d.one(), 1.5)
+        drop_in(mut x, one, at, g)
+    }
+    level(mut x, 0.1)
+    let y = air(mut d, s, .Band, 2600.0, 0.7, true)
+    level(mut y, 0.1)
+    blend(x, 1.0, y, 0.5)
+}
+
+// ---- Loops, by number ---------------------------------------------------------------------------------------------
+const LOW: u64 = 0
+const HIGH: u64 = 1
+const GEARS: u64 = 2
+const SERVO: u64 = 3
+const HUM: u64 = 4
+const SCRUB: u64 = 5
+const DRAG: u64 = 6
+/// The nine grounds follow: rock, sand, mud, gravel, water, road, snow, ice and wood.
+const BED: u64 = 7
+const ROCK: u64 = 0
+const SAND: u64 = 1
+const MUD: u64 = 2
+const GRAVEL: u64 = 3
+const WATER: u64 = 4
+const ROAD: u64 = 5
+const SNOW: u64 = 6
+const ICE: u64 = 7
+const DECK: u64 = 8
+const BEDS: u64 = 9
+/// The ten sounds of the park follow, which are wide: their right side is the same sound from another place in it.
+const FAR: u64 = 16
+const ROAR: u64 = 0
+const SPLASH: u64 = 1
+const BROOK: u64 = 2
+const LAP: u64 = 3
+const LEAVES: u64 = 4
+const WIND: u64 = 5
+const CRICKETS: u64 = 6
+const ROOM: u64 = 7
+const FIRE: u64 = 8
+const SEA: u64 = 9
+const FARS: u64 = 10
+const LOOPS: u64 = 26
+const LOOP_NAMES: [str; 26] = ["motorLow", "motorHigh", "gears", "servo", "hum", "scrub", "drag", "rock", "sand", "mud", "gravel", "water", "road", "snow", "ice", "wood", "roar", "splash", "brook", "lap", "leaves", "wind", "crickets", "room", "fire", "sea"]
+
+/// Two sounds, each brought to the same loudness, `a` and `b` times.
+fn both(move x: Vec<f32>, a: f64, move y: Vec<f32>, b: f64) -> Vec<f32> {
+    level(mut x, 0.1)
+    level(mut y, 0.1)
+    blend(x, a, y, b)
+}
+fn swelling(mut d: Dice, s: f64, kind: Pass, f: f64, q: f64, deep: f64, waves: [f64]) -> Vec<f32> {
+    let x = air(mut d, s, kind, f, q, true)
+    swell(mut d, mut x, deep, waves)
+    x
+}
+fn make_loop(i: u64) -> Vec<f32> {
+    let name = LOOP_NAMES[i]
+    let d = Dice { seed: (name.len() * 7919 + name.byte(0).to_u64()).to_u32() }
+    let x = shape_loop(i, mut d)
+    level(mut x, 0.1)
+    // One more sample, the first again: whoever reads between two samples then need not look out for the end.
+    x.push(x[0])
+    x
+}
+fn shape_loop(i: u64, mut d: Dice) -> Vec<f32> {
+    if i == LOW { return motor(mut d, 60.0, 4.0) }
+    if i == HIGH { return motor(mut d, 400.0, 3.0) }
+    if i == GEARS { return gears(mut d, 8.0, 31, 4.0, 0.5) }
+    if i == SERVO {
+        let a = gears(mut d, 26.0, 12, 2.0, 0.8)
+        let b = gears(mut d, 150.0, 9, 2.0, 0.2)
+        filt(mut b, .High, 900.0, 0.7, true)
+        return blend(a, 1.0, b, 0.5)
+    }
+    if i == HUM {
+        let o = blank(1.0)
+        let (a, b, c) = (Turn.new(0.0, TAU * 1000.0 / RATE), Turn.new(0.0, TAU * 2000.0 / RATE), Turn.new(0.0, TAU * 100.0 / RATE))
+        for v in mut o { v = (a.next() + 0.35 * b.next() + 0.25 * c.next()).to_f32() }
+        return o
+    }
+    if i == SCRUB { return scrub(mut d, 3.0) }
+    if i == DRAG { return drag(mut d, 3.0) }
+    if i == BED + ROCK {
+        // Rubber on rock: a soft rumble, with a little grit under it. No ringing.
+        let a = air(mut d, 5.0, .Low, 420.0, 0.6, true)
+        filt(mut a, .High, 90.0, 0.6, true)
+        swell(mut d, mut a, 0.5, [7.0, 12.0, 19.0, 31.0])
+        let b = swelling(mut d, 5.0, .Band, 1300.0, 0.5, 0.6, [9.0, 17.0, 26.0])
+        return both(move a, 1.0, move b, 0.22)
+    }
+    if i == BED + SAND {
+        let a = air(mut d, 4.0, .Band, 2700.0, 0.5, true)
+        let b = air(mut d, 4.0, .Band, 600.0, 0.6, true)
+        let x = blend(a, 1.0, b, 0.6)
+        swell(mut d, mut x, 0.4, [7.0, 11.0, 19.0, 31.0])
+        return x
+    }
+    if i == BED + MUD {
+        let a = many(mut d, 4.0, 150, 2.0) { (mut d: Dice) -> Vec<f32> => let f = d.pitch(140.0, 620.0); bubble(f, d.span(0.008, 0.025), -0.3) }
+        let b = swelling(mut d, 4.0, .Band, 520.0, 0.8, 0.7, [13.0, 17.0, 29.0, 41.0])
+        return both(move a, 0.8, move b, 0.8)
+    }
+    if i == BED + GRAVEL {
+        let a = many(mut d, 4.0, 1500, 3.0) { (mut d: Dice) -> Vec<f32> => pebble(mut d, 800.0, 2600.0) }
+        let b = air(mut d, 4.0, .Band, 1100.0, 0.5, true)
+        return both(move a, 0.8, move b, 0.7)
+    }
+    if i == BED + WATER {
+        let a = many(mut d, 4.0, 260, 2.0) { (mut d: Dice) -> Vec<f32> => let f = d.pitch(350.0, 2400.0); bubble(f, d.span(0.004, 0.018), 0.35) }
+        let b = swelling(mut d, 4.0, .Band, 1500.0, 0.5, 0.6, [5.0, 9.0, 14.0, 23.0])
+        return both(move a, 0.8, move b, 0.7)
+    }
+    if i == BED + ROAD { return tread(mut d, 4.0) }
+    if i == BED + SNOW {
+        let a = swelling(mut d, 5.0, .Band, 1500.0, 0.6, 0.6, [11.0, 23.0, 37.0, 53.0])
+        let b = air(mut d, 5.0, .Band, 420.0, 0.7, true)
+        return both(move a, 0.7, move b, 0.7)
+    }
+    if i == BED + ICE { return swelling(mut d, 4.0, .Band, 2400.0, 0.6, 0.4, [5.0, 11.0, 19.0]) }
+    if i == BED + DECK {
+        let x = air(mut d, 4.0, .Low, 900.0, 0.7, true)
+        let (a, b) = (x.clone(), x.clone())
+        filt(mut a, .Band, 210.0, 5.0, true)
+        filt(mut b, .Band, 430.0, 6.0, true)
+        return both(move x, 0.5, blend(a, 1.0, b, 0.8), 1.0)
+    }
+    if i == FAR + ROAR {
+        let a = air(mut d, 7.0, .Low, 420.0, 0.5, true)
+        let b = air(mut d, 7.0, .Band, 1100.0, 0.4, true)
+        let x = both(move a, 1.0, move b, 0.75)
+        swell(mut d, mut x, 0.12, [5.0, 8.0, 13.0, 21.0])
+        return x
+    }
+    if i == FAR + SPLASH {
+        let a = many(mut d, 6.0, 2600, 3.0) { (mut d: Dice) -> Vec<f32> => let f = d.pitch(500.0, 4200.0); bubble(f, d.span(0.002, 0.012), 0.35) }
+        let b = swelling(mut d, 6.0, .High, 2400.0, 0.5, 0.3, [7.0, 19.0, 33.0])
+        return both(move a, 0.9, move b, 0.55)
+    }
+    if i == FAR + BROOK {
+        let a = many(mut d, 8.0, 620, 2.5) { (mut d: Dice) -> Vec<f32> => let f = d.pitch(330.0, 1900.0); bubble(f, d.span(0.006, 0.03), 0.35) }
+        let b = air(mut d, 8.0, .Band, 850.0, 0.5, true)
+        return both(move a, 1.0, move b, 0.35)
+    }
+    if i == FAR + LAP {
+        let a = many(mut d, 9.0, 34, 2.0) { (mut d: Dice) -> Vec<f32> => let f = d.pitch(190.0, 620.0); bubble(f, d.span(0.02, 0.05), 0.2) }
+        let b = many(mut d, 9.0, 14, 2.0) { (mut d: Dice) -> Vec<f32> => let s = d.span(0.5, 1.1); let f = d.pitch(350.0, 800.0); puff(mut d, s, f, 0.8, 0.4) }
+        return both(move a, 0.6, move b, 0.8)
+    }
+    if i == FAR + LEAVES {
+        let x = air(mut d, 9.0, .Band, 3400.0, 0.5, true)
+        filt(mut x, .High, 900.0, 0.7, true)
+        swell(mut d, mut x, 0.75, [2.0, 3.0, 5.0])
+        return x
+    }
+    if i == FAR + WIND { return swelling(mut d, 9.0, .Band, 330.0, 1.1, 0.6, [1.0, 2.0, 5.0]) }
+    if i == FAR + CRICKETS {
+        let o = blank(8.0)
+        let kinds: [[f64; 3]; 3] = [[4150.0, 0.8, 5.0], [4620.0, 1.143, 4.0], [3900.0, 1.6, 7.0]]
+        for q in kinds {
+            let len = samples(0.016)
+            let c = Vec.with_capacity<f32>(len)
+            for i in 0..len { let e = std.f64.sin(PI * i.to_f64() / len.to_f64()); c.push((std.f64.sin(TAU * q[0] * i.to_f64() / RATE) * e * e).to_f32()) }
+            let t = d.span(0.0, q[1])
+            while t < 8.0 {
+                for k in 0..q[2].to_u64() { drop_in(mut o, c, (t + k.to_f64() * 0.031) * RATE, 0.4 + 0.12 * k.to_f64()) }
+                t += q[1]
+            }
+        }
+        return o
+    }
+    if i == FAR + ROOM {
+        let x = air(mut d, 7.0, .Low, 170.0, 0.6, true)
+        level(mut x, 0.1)
+        let (a, b) = (Turn.new(0.0, TAU * 100.0 / RATE), Turn.new(0.0, TAU * 300.0 / RATE))
+        for v in mut x { v = (v.to_f64() + 0.03 * a.next() + 0.012 * b.next()).to_f32() }
+        return x
+    }
+    if i == FAR + FIRE {
+        let a = swelling(mut d, 6.0, .Low, 260.0, 0.6, 0.5, [7.0, 11.0, 17.0])
+        let b = many(mut d, 6.0, 95, 3.0) { (mut d: Dice) -> Vec<f32> => let r = ring(d.pitch(900.0, 3800.0), 0.6, 0.002); struck(mut d, 0.03, [r], Knock { snap: 0.0012, click: 1.0, bright: 7000.0 }) }
+        for v in mut b { if v != 0.0 { v = std.f64.tanh(v.to_f64() * 2.5).to_f32() } }
+        return both(move a, 0.7, move b, 0.6)
+    }
+    // Waves that roll in and draw back over the stones.
+    let a = swelling(mut d, 16.0, .Low, 520.0, 0.5, 0.95, [2.0, 3.0])
+    let b = swelling(mut d, 16.0, .Band, 2100.0, 0.4, 1.1, [2.0, 3.0, 5.0])
+    both(move a, 1.0, move b, 0.5)
+}
+
+// ---- Short sounds, by number --------------------------------------------------------------------------------------
+const PAT: u64 = 0
+const SCRUNCH: u64 = 1
+const CRUNCH: u64 = 2
+const GRAIN: u64 = 3
+const SQUELCH: u64 = 4
+const PLIP: u64 = 5
+const SLOSH: u64 = 6
+const PLANK: u64 = 7
+const SHELL: u64 = 8
+const METAL: u64 = 9
+const THUD: u64 = 10
+const LASH: u64 = 11
+const SHOCK: u64 = 12
+const SHIFT: u64 = 13
+const TICK: u64 = 14
+const RELAY: u64 = 15
+const LIFTED: u64 = 16
+const DROWNED: u64 = 17
+const DRIP: u64 = 18
+const BIRD: u64 = 19
+const FROG: u64 = 20
+const SHOTS: u64 = 21
+const SHOT_NAMES: [str; 21] = ["pat", "scrunch", "crunch", "grain", "squelch", "plip", "slosh", "plank", "shell", "metal", "thud", "lash", "shock", "shift", "tick", "relay", "lifted", "drowned", "drip", "bird", "frog"]
+/// How many of each there are.
+const TAKES: [u64; 21] = [8, 8, 10, 6, 8, 10, 6, 7, 7, 5, 6, 5, 4, 1, 1, 1, 1, 1, 6, 9, 5]
+/// Where the first of each stands in the list of all.
+fn first_take(k: u64) -> u64 { let n: u64 = 0; for i in 0..k { n += TAKES[i] }; n }
+
+/// Hiss through a band that moves: `band` says where it is and how it damps.
+fn sweep(mut d: Dice, s: f64, damp: f64, band: f64 -> f64, loud: f64 -> f64) -> Vec<f32> {
+    let x = hiss(mut d, s)
+    let n = x.len().to_f64()
+    let (l, b) = (0.0f64, 0.0f64)
+    for i in 0..x.len() {
+        let t = i.to_f64() / n
+        let f = 2.0 * std.f64.sin(PI * band(t) / RATE)
+        l += f * b
+        b += f * (x[i].to_f64() - l - damp * b)
+        let w = loud(t)
+        x[i] = (b * w * w).to_f32()
+    }
+    x
+}
+fn shape_shot(kind: u64, mut d: Dice) -> Vec<f32> {
+    if kind == PAT {
+        // A tyre lug that lets go of rock and lands on the next bit.
+        let f = d.pitch(130.0, 260.0)
+        let x = hiss(mut d, 2600.0 / RATE)
+        filt(mut x, .Low, d.pitch(380.0, 800.0), 0.7, false)
+        let p: f64 = 0.0
+        for i in 0..x.len() {
+            let k = i.to_f64()
+            p += TAU * f * (1.0 + 0.5 * std.f64.exp(-k / 300.0)) / RATE
+            x[i] = ((x[i].to_f64() * 1.6 + 0.5 * std.f64.sin(p)) * std.f64.exp(-k / 420.0) * std.f64.min(1.0, k / 60.0)).to_f32()
+        }
+        return x
+    }
+    if kind == SCRUNCH {
+        // Snow that packs under a tyre: many tiny grains giving way.
+        let s = d.span(0.07, 0.14)
+        let x = hiss(mut d, s)
+        filt(mut x, .Band, d.pitch(900.0, 1700.0), 0.8, false)
+        filt(mut x, .Low, 4000.0, 0.7, false)
+        let (n, g) = (x.len().to_f64(), 0.0f64)
+        for i in 0..x.len() {
+            if i % 90 == 0 { let r = d.one(); g = r * r }
+            x[i] = (x[i].to_f64() * (0.25 + g) * std.f64.pow(std.f64.sin(PI * i.to_f64() / n), 0.8)).to_f32()
+        }
+        return x
+    }
+    if kind == CRUNCH {
+        let o = blank(0.13)
+        let n = std.f64.floor(d.span(6.0, 16.0)).to_u64()
+        for _ in 0..n {
+            let x = pebble(mut d, 700.0, 2400.0)
+            let at = std.f64.floor(std.f64.pow(d.one(), 1.6) * 0.07 * RATE)
+            let (k, g) = (at.to_u64(), 1.0 - at / RATE / 0.09)
+            for i in 0..std.num.min(x.len(), o.len() - k) { o[k + i] = (o[k + i].to_f64() + x[i].to_f64() * d.span(0.98, 1.0) * g).to_f32() }
+        }
+        return o
+    }
+    if kind == GRAIN { let s = d.span(0.05, 0.1); let f = d.pitch(1700.0, 3600.0); return puff(mut d, s, f, 0.6, 0.15) }
+    if kind == SQUELCH {
+        let s = d.span(0.09, 0.2)
+        // The pitches are thrown after the hiss, so the hiss comes from a copy of the dice first.
+        let x = hiss(mut d, s)
+        let f0 = d.pitch(260.0, 520.0)
+        let f1 = f0 * d.span(1.6, 2.8)
+        let n = x.len().to_f64()
+        let (l, b) = (0.0f64, 0.0f64)
+        for i in 0..x.len() {
+            let t = i.to_f64() / n
+            let f = 2.0 * std.f64.sin(PI * (f0 + (f1 - f0) * t * t) / RATE)
+            l += f * b
+            b += f * (x[i].to_f64() - l - 0.16 * b)
+            let e = std.f64.sin(PI * std.f64.pow(t, 0.6))
+            x[i] = (b * e * e).to_f32()
+        }
+        peak(mut x, 1.0)
+        return blend(x, 1.0, bubble(d.pitch(170.0, 420.0), 0.02, 0.8), 0.6)
+    }
+    if kind == PLIP { let f = d.pitch(420.0, 2100.0); return bubble(f, d.span(0.006, 0.02), 0.5) }
+    if kind == SLOSH {
+        let s = d.span(0.16, 0.34)
+        let f = d.pitch(900.0, 2200.0)
+        let o = puff(mut d, s, f, 0.5, 0.12)
+        peak(mut o, 1.0)
+        for v in mut o { v = (v.to_f64() * 0.8).to_f32() }
+        for _ in 0..7u64 {
+            let f = d.pitch(400.0, 1800.0)
+            let b = bubble(f, d.span(0.005, 0.015), 0.35)
+            let at = std.f64.floor(d.span(0.02, s * 0.6) * RATE).to_u64()
+            for i in 0..std.num.min(b.len(), o.len() - at) { o[at + i] = (o[at + i].to_f64() + b[i].to_f64() * d.span(0.29, 0.31)).to_f32() }
+        }
+        return o
+    }
+    if kind == PLANK {
+        let f = d.pitch(170.0, 290.0)
+        return struck(mut d, 0.3, [ring(f, 1.0, 0.035), ring(f * 2.3, 0.6, 0.022), ring(f * 3.9, 0.35, 0.012), ring(f * 6.1, 0.2, 0.007)], Knock { snap: 0.002, click: 0.4, bright: 2500.0 })
+    }
+    if kind == SHELL {
+        let f = d.pitch(300.0, 460.0)
+        return struck(mut d, 0.25, [ring(f, 1.0, 0.022), ring(f * 2.05, 0.8, 0.017), ring(f * 3.4, 0.6, 0.011), ring(f * 5.7, 0.35, 0.007), ring(f * 9.0, 0.2, 0.004)], Knock { snap: 0.0016, click: 0.9, bright: 7000.0 })
+    }
+    if kind == METAL {
+        let f = d.pitch(700.0, 1100.0)
+        return struck(mut d, 0.2, [ring(f, 0.7, 0.012), ring(f * 1.83, 0.4, 0.009), ring(f * 2.9, 0.2, 0.006), ring(260.0, 1.0, 0.012)], Knock { snap: 0.0015, click: 0.7, bright: 4000.0 })
+    }
+    if kind == THUD {
+        let f = d.span(95.0, 140.0)
+        let o = hiss(mut d, 0.22)
+        for i in 0..o.len() { o[i] = (o[i].to_f64() * std.f64.exp(-(i.to_f64()) / 700.0)).to_f32() }
+        filt(mut o, .Low, 650.0, 0.7, false)
+        peak(mut o, 0.55)
+        let p: f64 = 0.0
+        for i in 0..o.len() {
+            let k = i.to_f64()
+            p += TAU * f * (1.0 + 1.1 * std.f64.exp(-k / 500.0)) / RATE
+            o[i] = (o[i].to_f64() + std.f64.sin(p) * std.f64.exp(-k / 1700.0)).to_f32()
+        }
+        return o
+    }
+    if kind == LASH {
+        let a = ring(d.pitch(700.0, 1000.0), 0.7, 0.006)
+        let b = ring(d.pitch(1900.0, 2700.0), 0.8, 0.004)
+        let c = ring(d.pitch(3600.0, 4600.0), 0.4, 0.003)
+        return struck(mut d, 0.08, [a, b, c], Knock { snap: 0.0008, click: 0.7, bright: 8000.0 })
+    }
+    if kind == SHOCK {
+        let a = ring(d.pitch(230.0, 330.0), 1.0, 0.012)
+        let b = ring(d.pitch(900.0, 1300.0), 0.4, 0.006)
+        return struck(mut d, 0.12, [a, b], Knock { snap: 0.0015, click: 0.5, bright: 3500.0 })
+    }
+    if kind == SHIFT {
+        let o = blank(0.2)
+        let z = gears(mut d, 90.0, 11, 0.09, 0.8)
+        for i in 0..z.len() { o[i] = (z[i].to_f64() * 0.22 * std.f64.sin(PI * i.to_f64() / z.len().to_f64())).to_f32() }
+        let c = struck(mut d, 0.1, [ring(820.0, 0.8, 0.008), ring(2300.0, 0.7, 0.005), ring(410.0, 0.9, 0.012)], Knock {})
+        lay(mut o, c, 3900, 1.0)
+        return o
+    }
+    if kind == TICK { return struck(mut d, 0.03, [ring(2600.0, 0.6, 0.002), ring(1400.0, 0.6, 0.003)], Knock { snap: 0.0006, click: 0.6, bright: 7000.0 }) }
+    if kind == RELAY {
+        let a = struck(mut d, 0.09, [ring(3100.0, 0.6, 0.002), ring(1500.0, 0.8, 0.003)], Knock { snap: 0.0006, click: 0.7, bright: 9000.0 })
+        for k in 1500..a.len() { a[k] = (a[k].to_f64() + a[k - 1500].to_f64() * 0.45).to_f32() }
+        return a
+    }
+    if kind == LIFTED { return sweep(mut d, 0.32, 0.8, { (t: f64) -> f64 => 500.0 + 1500.0 * t }, { (t: f64) -> f64 => std.f64.sin(PI * t) }) }
+    if kind == DROWNED {
+        let o = blank(1.5)
+        for _ in 0..46u64 {
+            let t = std.f64.pow(d.one(), 1.5) * 1.2
+            let f = d.pitch(150.0, 700.0) * (1.0 - 0.3 * t)
+            let b = bubble(f, d.span(0.015, 0.045), 0.35)
+            lay(mut o, b, std.f64.floor(t * RATE).to_u64(), d.span(0.3, 1.0))
+        }
+        let f = air(mut d, 1.5, .High, 3000.0, 0.7, false)
+        for i in 0..o.len() { let e = (i.to_f64() / RATE - 0.12) / 0.12; o[i] = (o[i].to_f64() + f[i].to_f64() * 0.5 * std.f64.exp(-e * e)).to_f32() }
+        return o
+    }
+    if kind == DRIP {
+        let f = d.pitch(900.0, 2300.0)
+        let o = blank(0.16)
+        lay(mut o, bubble(f, 0.011, 0.5), 0, 1.0)
+        lay(mut o, bubble(f * 1.35, 0.008, 0.6), 2600, 0.35)
+        return o
+    }
+    if kind == BIRD {
+        // Small songbirds: a few notes that glide, with breaks between them.
+        let n = std.f64.floor(d.span(2.0, 7.0))
+        let (base, kind) = (d.pitch(2500.0, 4600.0), d.one())
+        let o = blank(0.2 + n * 0.17)
+        let at: u64 = 0
+        for k in 0..n.to_u64() {
+            let short = kind < 0.4
+            let m = samples(if short { d.span(0.04, 0.07) } else { d.span(0.07, 0.14) })
+            let f0 = if short { base } else { base * d.span(0.85, 1.2) }
+            let glide = if short { -0.18 } else { d.span(-0.3, 0.3) }
+            let wob = if kind > 0.75 { 0.05f64 } else { 0.0 }
+            let p: f64 = 0.0
+            let tone = 0.7 + 0.3 * std.f64.sin(k.to_f64() + 1.0)
+            for i in 0..m {
+                if at + i >= o.len() { break }
+                let t = i.to_f64() / m.to_f64()
+                p += TAU * f0 * (1.0 + glide * t + wob * std.f64.sin(TAU * 38.0 * i.to_f64() / RATE)) / RATE
+                o[at + i] = (o[at + i].to_f64() + (std.f64.sin(p) + 0.12 * std.f64.sin(2.0 * p)) * std.f64.pow(std.f64.sin(PI * t), 1.3) * tone).to_f32()
+            }
+            at += m + samples(if short { 0.05 } else { d.span(0.03, 0.09) })
+        }
+        return o
+    }
+    // A frog.
+    let f = d.span(190.0, 330.0)
+    let n = std.f64.floor(d.span(8.0, 17.0))
+    let o = blank(n * 0.028 + 0.1)
+    for k in 0..n.to_u64() {
+        let x = struck(mut d, 0.05, [ring(f * 2.0, 0.6, 0.008), ring(f * 4.1, 1.0, 0.006), ring(f * 6.3, 0.4, 0.004)], Knock { snap: 0.001, click: 0.2, bright: 2500.0 })
+        drop_in(mut o, x, k.to_f64() * 0.028 * RATE, std.f64.sin(PI * (k.to_f64() + 1.0) / (n + 1.0)))
+    }
+    o
+}
+
+/// How a room answers, for one ear: the first few walls one by one, then a tail that loses its brightness.
+fn answer(mut d: Dice, s: f64, dark: f64, walls: [f64; 5]) -> Vec<f32> {
+    let o = blank(s)
+    let n = o.len().to_f64()
+    let y: f64 = 0.0
+    for i in 0..o.len() {
+        let t = i.to_f64() / n
+        let k = 1.0 - (1.0 - dark) * (0.25 + 0.75 * t)
+        y += (d.span(-1.0, 1.0) - y) * k
+        o[i] = (y * std.f64.exp(-6.9 * t) * std.f64.min(1.0, i.to_f64() / (walls[0] * RATE))).to_f32()
+    }
+    for w in walls {
+        let at = std.f64.floor(w * d.span(0.9, 1.1) * RATE).to_u64()
+        let v = d.span(0.5, 1.0)
+        o[at] = (o[at].to_f64() + (if d.one() < 0.5 { -v } else { v })).to_f32()
+    }
+    filt(mut o, .High, 140.0, 0.7, false)
+    let e: f64 = 0.0
+    for v in o { e += v.to_f64() * v.to_f64() }
+    let g = 1.0 / std.f64.sqrt(e)
+    for v in mut o { v = (v.to_f64() * g).to_f32() }
+    o
+}

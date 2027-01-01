@@ -1,0 +1,6 @@
+/// Builds the trucks and says how they drive.
+Package {
+    name: "craft"
+    src: "src"
+    entry: "craft.root"
+}

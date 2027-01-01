@@ -1,0 +1,292 @@
+/// Plays the loops, short sounds and beeps and sends them through filters, echoes and the limiter, in the order in which
+/// web/crawler-audio.js has wired them up.
+namespace sound
+
+/// Places in a sound are counted in parts of 2^-32 of a sample.
+const WHOLE: f64 = 4294967296.0
+
+/// A sound that goes round and round.
+@derive(Copy)
+struct Loop { clip: u64 = 0, at: u64 = 0, gain: Glide = Glide {}, rate: Glide = Glide { now: 1.0, to: 1.0 } }
+/// Reads one step, `ahead` samples further on than the loop itself is, and says where it is then.
+@overflow(wrap)
+fn read(x: [f32], at: u64, each: u64, mut to: [f32; 128]) -> u64 {
+    let end = (x.len() - 1) << 32
+    let p = at
+    let from = at >> 32
+    if each == 1u64 << 32 && at & 0xffff_ffffu64 == 0 && from + STEP < x.len() {
+        // At its own speed there is nothing to work out between two samples.
+        for k in 0..16u64 { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(x, from + k * 8), mut to, k * 8) }
+        p += STEP << 32
+        return if p >= end { p - end } else { p }
+    }
+    for i in 0..STEP {
+        let k = p >> 32
+        let f = ((p & 0xffff_ffffu64) >> 8).to_u32().to_f32() * 5.9604645e-8f32
+        let a = x[k]
+        to[i] = a + (x[k + 1] - a) * f
+        p += each
+        if p >= end { p = p - end }
+    }
+    p
+}
+fn each_of(rate: f64) -> u64 { (rate * WHOLE).to_u64() }
+/// Goes on without a sound.
+fn Loop.skip(mut o: Loop, len: u64) { o.at = (o.at + each_of(o.rate.now) * STEP) % ((len - 1) << 32); o.gain.step(); o.rate.step() }
+
+/// A loop of the park, which has a side it comes from and gets dull with distance.
+@derive(Copy)
+struct Place { o: Loop = Loop {}, side: u64 = 0, pan: Glide = Glide {}, dull: Glide = Glide { now: 12000.0, to: 12000.0 }, f: Filter = Filter {} }
+
+@derive(Copy, Eq)
+enum Goes { Truck, World, Page }
+/// A sound that plays once.
+@derive(Copy)
+struct Shot { clip: u64, at: u64 = 0, each: u64, gain: f64, wide: bool = false, left: f64 = 1.0, right: f64 = 1.0, goes: Goes, soft: bool = false, f: Filter = Filter {} }
+/// A beep: it starts at `at` (in samples since the beginning), rises in 6 ms and dies away.
+@derive(Copy)
+struct Beep { at: u64, end: u64, gain: f64, fade: f64, loud: f64 = 0.0, tone: Turn, third: Turn, fifth: Turn, seventh: Turn, parts: u64, goes: Goes, old: u64 = 0 }
+
+/// The truck of someone else.
+@derive(Copy)
+struct Car { id: u64, motor: Loop, gears: Loop, bed: Loop, kind: u64, was: Loop = Loop {}, turned: bool = false, air: Glide = Glide {}, low: Glide = Glide { now: 350.0, to: 350.0 }, pan: Glide = Glide {}, f: Filter, gone: bool = false }
+
+/// No more short sounds than this at once: nobody could tell them apart, and a computer that stopped mixing for a while
+/// must not drown in them.
+const MOST: u64 = 400
+
+struct Desk {
+    clips: Vec<Vec<f32>>
+    turns: Turns
+    halls: Vec<Echo>
+    limit: Limit
+    clock: u64 = 0
+    loops: [Loop; 16] = [Loop {}; 16]
+    far: [Place; 10] = [Place {}; 10]
+    shots: Vec<Shot>
+    beeps: Vec<Beep>
+    cars: Vec<Car>
+    master: Glide = Glide {}
+    hall: Glide = Glide { now: 0.1, to: 0.1 }
+    cave: Glide = Glide {}
+    truck: Glide = Glide {}
+    dull: Glide = Glide { now: 14000.0, to: 14000.0 }
+    pan: Glide = Glide {}
+    world: Glide = Glide {}
+    works: Glide = Glide { now: 0.4, to: 0.4 }
+    motor: Glide = Glide { now: 4000.0, to: 4000.0 }
+    /// How the truck goes to the two ears just now.
+    ears: [f64; 4]
+    f_motor: Filter
+    f_body: Filter
+    f_edge: Filter
+    f_deep: Filter
+    f_air: Filter
+}
+fn Desk.new() -> Desk {
+    Desk {
+        clips: [], turns: Turns.new(), halls: [], limit: Limit.new(), shots: Vec.with_capacity<Shot>(MOST), beeps: Vec.with_capacity<Beep>(MOST), cars: Vec.with_capacity<Car>(16), ears: pan_of(0.0, false), f_motor: Filter.new(Coefs.low(4000.0, 0.8)),
+        f_body: Filter.new(Coefs.peak(1150.0, 1.6, 7.0)), f_edge: Filter.new(Coefs.peak(2900.0, 2.0, 5.0)), f_deep: Filter.new(Coefs.high(130.0, 0.6)), f_air: Filter.new(Coefs.low(14000.0, 0.5)),
+    }
+}
+/// Starts every loop somewhere.
+fn Desk.wire(mut m: Desk, mut d: Dice) {
+    for i in 0..FAR { m.loops[i] = Loop { clip: i, at: m.anywhere(i, mut d) } }
+    for i in 0..FARS {
+        let k = FAR + i
+        let n = m.clips[k].len() - 1
+        m.far[i] = Place { o: Loop { clip: k, at: m.anywhere(k, mut d) }, side: std.f64.floor(n.to_f64() * 0.41).to_u64(), f: Filter.new(Coefs.low(12000.0, 0.4)) }
+    }
+}
+fn Desk.anywhere(m: Desk, clip: u64, mut d: Dice) -> u64 { let n = m.clips[clip].len() - 1; std.num.min(std.f64.floor(d.one() * n.to_f64() + 0.5).to_u64(), n - 1) << 32 }
+
+/// Adds one loop to a bus.
+fn Desk.turn(m: Desk, mut o: Loop, mut to: [f32; 128]) {
+    let x = m.clips[o.clip]
+    if o.gain.still() { o.skip(x.len()); return }
+    let y: [f32; 128] = [0.0; 128]
+    o.at = read(x, o.at, each_of(o.rate.now), mut y)
+    o.rate.step()
+    let a = o.gain.now
+    o.gain.step()
+    add(mut to, y, a, o.gain.now)
+}
+fn silent(x: [f32; 128]) -> bool { for v in x { if v != 0.0 { return false } }; true }
+fn Filter.empty(f: Filter) -> bool { f.x1[0] == 0.0 && f.x2[0] == 0.0 && f.y1[0] == 0.0 && f.y2[0] == 0.0 && f.x1[1] == 0.0 && f.x2[1] == 0.0 && f.y1[1] == 0.0 && f.y2[1] == 0.0 }
+/// A low pass whose pitch glides.
+fn slid(mut g: Glide, f: Filter, db: f64) -> Coefs {
+    if g.now == g.to { return f.c }
+    g.step()
+    Coefs.low(g.now, db)
+}
+/// Sends a sound with two sides on, while where it goes changes from `a` to `b`.
+fn spread(l: [f32; 128], r: [f32; 128], a: [f64; 4], b: [f64; 4], ga: f64, gb: f64, mut to_l: [f32; 128], mut to_r: [f32; 128]) {
+    add(mut to_l, l, a[0] * ga, b[0] * gb)
+    if a[1] != 0.0 || b[1] != 0.0 { add(mut to_l, r, a[1] * ga, b[1] * gb) }
+    if a[2] != 0.0 || b[2] != 0.0 { add(mut to_r, l, a[2] * ga, b[2] * gb) }
+    add(mut to_r, r, a[3] * ga, b[3] * gb)
+}
+
+/// Plays a short sound for one step. Says whether there is more of it.
+fn Desk.shoot(m: Desk, mut s: Shot, mut one: [f32; 128], mut l: [f32; 128], mut r: [f32; 128]) -> bool {
+    let x = m.clips[s.clip]
+    let end = (x.len() - 1) << 32
+    let y: [f32; 128] = [0.0; 128]
+    if s.at + s.each * STEP < end { s.at = read(x, s.at, s.each, mut y) }
+    else {
+        for i in 0..STEP {
+            if s.at >= end { break }
+            let k = s.at >> 32
+            y[i] = x[k] + (x[k + 1] - x[k]) * ((s.at & 0xffff_ffffu64) >> 8).to_f32() * 5.9604645e-8f32
+            s.at += s.each
+        }
+    }
+    if s.soft { let c = s.f.c; s.f.one(mut y, c) }
+    if s.wide { add(mut l, y, s.gain * s.left, s.gain * s.left); add(mut r, y, s.gain * s.right, s.gain * s.right) } else { add(mut one, y, s.gain, s.gain) }
+    s.at < end
+}
+fn Beep.play(mut b: Beep, clock: u64, mut to: [f32; 128]) {
+    for i in 0..STEP {
+        let t = clock + i
+        if t < b.at || t >= b.end { continue }
+        let old = b.old.to_f64() / RATE
+        b.loud = if old < 0.006 { b.gain * old / 0.006 } else { b.loud * b.fade }
+        b.old += 1
+        let v = b.tone.next()
+        // A triangle, from as many of its overtones as there is room for.
+        if b.parts > 1 { v = 0.8105694691 * (v - b.third.next() / 9.0 + (if b.parts > 5 { b.fifth.next() / 25.0 } else { 0.0 }) - (if b.parts > 7 { b.seventh.next() / 49.0 } else { 0.0 })) }
+        to[i] = (to[i].to_f64() + v * b.loud).to_f32()
+    }
+}
+
+/// Works out the next 128 samples, left and right in turns.
+fn Desk.step(mut m: Desk, mut out: [f32]) {
+    let zero: [f32; 128] = [0.0; 128]
+    // ---- The truck: its motor, then its gears, both through the shell, then the ground and what flies about.
+    let (body, works, sum) = (zero, zero, zero)
+    for i in 0..2u64 { let o = m.loops[i]; m.turn(mut o, mut sum); m.loops[i] = o }
+    let to = slid(mut m.motor, m.f_motor, 0.8)
+    if !(m.f_motor.empty() && silent(sum)) { m.f_motor.one(mut sum, to) } else { m.f_motor.c = to }
+    works = sum
+    for i in GEARS..SCRUB { let o = m.loops[i]; m.turn(mut o, mut works); m.loops[i] = o }
+    let was = m.works.now
+    m.works.step()
+    add(mut body, works, was, m.works.now)
+    { let o = m.loops[DRAG]; m.turn(mut o, mut body); m.loops[DRAG] = o }
+    if !(m.f_body.empty() && m.f_deep.empty() && silent(body)) {
+        let (a, b, c) = (m.f_body.c, m.f_edge.c, m.f_deep.c)
+        m.f_body.one(mut body, a)
+        m.f_edge.one(mut body, b)
+        m.f_deep.one(mut body, c)
+    }
+    { let o = m.loops[SCRUB]; m.turn(mut o, mut body); m.loops[SCRUB] = o }
+    for i in BED..FAR { let o = m.loops[i]; m.turn(mut o, mut body); m.loops[i] = o }
+
+    // ---- Short sounds ----
+    let (tl, tr, one, wl, wr, page) = (zero, zero, zero, zero, zero, zero)
+    let (i, wide) = (0u64, false)
+    while i < m.shots.len() {
+        let s = m.shots[i]
+        let more = match s.goes {
+            .Truck => { if s.wide { wide = true }; m.shoot(mut s, mut body, mut tl, mut tr) },
+            .World => m.shoot(mut s, mut one, mut wl, mut wr),
+            .Page => m.shoot(mut s, mut page, mut tl, mut tr),
+        }
+        if more { m.shots[i] = s; i += 1 } else { let last = m.shots.len() - 1; m.shots[i] = m.shots[last]; m.shots.truncate(last) }
+    }
+    i = 0
+    while i < m.beeps.len() {
+        let b = m.beeps[i]
+        if b.goes == .Truck { b.play(m.clock, mut body) } else { b.play(m.clock, mut page) }
+        if m.clock + STEP < b.end { m.beeps[i] = b; i += 1 } else { let last = m.beeps.len() - 1; m.beeps[i] = m.beeps[last]; m.beeps.truncate(last) }
+    }
+
+    // ---- From the truck to the ears, over the air between ----
+    add(mut tl, body, 1.0, 1.0)
+    add(mut tr, body, 1.0, 1.0)
+    let loud = m.truck.now
+    m.truck.step()
+    let (hl, hr) = (zero, zero)
+    let clear_air = slid(mut m.dull, m.f_air, 0.5)
+    m.pan.step()
+    let ears = pan_of(m.pan.now, wide)
+    if m.f_air.empty() && silent(tl) && silent(tr) { m.f_air.c = clear_air } else {
+        scale(mut tl, loud, m.truck.now)
+        scale(mut tr, loud, m.truck.now)
+        m.f_air.pair(mut tl, mut tr, clear_air)
+        spread(tl, tr, m.ears, ears, 1.0, 1.0, mut hl, mut hr)
+    }
+    m.ears = ears
+
+    // ---- The park ----
+    add(mut wl, one, 1.0, 1.0)
+    add(mut wr, one, 1.0, 1.0)
+    for i in 0..FARS {
+        let p = m.far[i]
+        let x = m.clips[p.o.clip]
+        let len = x.len() - 1
+        let (a, was) = (p.o.gain.now, p.pan.now)
+        p.pan.step()
+        let to = slid(mut p.dull, p.f, 0.4)
+        if p.o.gain.still() { p.o.skip(x.len()); p.f = Filter.new(to); m.far[i] = p; continue }
+        let (l, r) = (zero, zero)
+        let each = each_of(p.o.rate.now)
+        let there = p.o.at + (p.side << 32)
+        let _ = read(x, if there >= len << 32 { there - (len << 32) } else { there }, each, mut r)
+        p.o.at = read(x, p.o.at, each, mut l)
+        p.o.gain.step()
+        p.f.pair(mut l, mut r, to)
+        spread(l, r, pan_of(was, true), pan_of(p.pan.now, true), a, p.o.gain.now, mut wl, mut wr)
+        m.far[i] = p
+    }
+    let (ml, mr, cl, cr) = (hl, hr, hl, hr)
+    let was = m.world.now
+    m.world.step()
+    scale(mut wl, was, m.world.now)
+    scale(mut wr, was, m.world.now)
+    add(mut ml, wl, 1.0, 1.0)
+    add(mut mr, wr, 1.0, 1.0)
+    add(mut cl, wl, 1.0, 1.0)
+    add(mut cr, wr, 1.0, 1.0)
+
+    // ---- The others ----
+    i = 0
+    while i < m.cars.len() {
+        let c = m.cars[i]
+        let x = zero
+        m.turn(mut c.motor, mut x)
+        m.turn(mut c.gears, mut x)
+        m.turn(mut c.bed, mut x)
+        // The ground it was on before fades within this one step, so that nothing clicks.
+        if c.turned { c.was.gain.to = 0.0; let g = c.was.gain.now; let y: [f32; 128] = [0.0; 128]; let _ = read(m.clips[c.was.clip], c.was.at, each_of(c.was.rate.now), mut y); add(mut x, y, g, 0.0); c.turned = false }
+        let to = slid(mut c.low, c.f, 1.0)
+        c.f.one(mut x, to)
+        let (a, from) = (c.air.now, pan_of(c.pan.now, false))
+        c.air.step()
+        c.pan.step()
+        let b = if c.gone { 0.0 } else { c.air.now }
+        let to = pan_of(c.pan.now, false)
+        for_both(x, from, to, a, b, mut ml, mut mr)
+        for_both(x, from, to, a, b, mut cl, mut cr)
+        if c.gone { let last = m.cars.len() - 1; m.cars[i] = m.cars[last]; m.cars.truncate(last) } else { m.cars[i] = c; i += 1 }
+    }
+
+    // ---- Echoes, and out ----
+    let (h, c) = (m.hall.now, m.cave.now)
+    m.hall.step()
+    m.cave.step()
+    m.halls[0].step(m.turns, hl, hr, h, m.hall.now, mut ml, mut mr)
+    m.halls[1].step(m.turns, cl, cr, c, m.cave.now, mut ml, mut mr)
+    let was = m.master.now
+    m.master.step()
+    scale(mut ml, was, m.master.now)
+    scale(mut mr, was, m.master.now)
+    add(mut ml, page, 1.0, 1.0)
+    add(mut mr, page, 1.0, 1.0)
+    m.limit.pass(ml, mr, mut out)
+    m.clock += STEP
+}
+fn for_both(x: [f32; 128], from: [f64; 4], to: [f64; 4], a: f64, b: f64, mut l: [f32; 128], mut r: [f32; 128]) {
+    add(mut l, x, from[0] * a, to[0] * b)
+    add(mut r, x, from[3] * a, to[3] * b)
+}

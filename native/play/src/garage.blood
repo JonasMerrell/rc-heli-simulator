@@ -1,0 +1,53 @@
+/// Between the garage and the menu: what can be chosen, what is chosen, and what comes of it.
+namespace play
+
+/// What someone chose for a truck, cut down to what the garage really has: it may come from another player.
+fn chosen(truck: str, picks: [(str, str)]) -> craft.Build {
+    let out = craft.Build.new()
+    for p in craft.parts() { if craft.fits(p.id, truck) { if wanted(picks, p.id) is .Some(v) { for o in p.options { if o.id == v { out.set(p.id, v) } } } } }
+    for l in craft.looks_for(truck) { if wanted(picks, l.id) is .Some(v) { for o in l.options { if o.id == v { out.set(l.id, v) } } } }
+    craft.build_of(truck, out)
+}
+fn wanted(picks: [(str, str)], id: str) -> Option<str> {
+    for p in picks { if p.0 == id { return .Some(p.1.clone()) } }
+    .None
+}
+fn known_truck(key: str) -> str {
+    for v in craft.vehicles() { if v == key { return v.clone() } }
+    "pickup"
+}
+/// The colours a swatch runs through: one, or two of a gradient.
+fn swatch(color: str) -> (str, str) {
+    let (at, out): (u64, Vec<str>) = (0, [])
+    while at + 7 <= color.len() { if color.byte(at) == 35 { out.push(color[at..at + 7].clone()); at += 7 } else { at += 1 } }
+    if out.len() == 0 { ("", "") } else { (out[0].clone(), if out.len() > 1 { out[1].clone() } else { "" }) }
+}
+fn tenths(x: f64) -> str { let n = std.f64.floor(x * 10.0 + 0.5).to_u64(); "${n / 10}.${n % 10}" }
+
+fn garage_of(truck: str, build: craft.Build) -> menu.Garage {
+    let s = craft.spec_of(truck, build)
+    let trucks = Vec.new<menu.TruckCard>()
+    for v in craft.vehicles() { let q = craft.vehicle(v); trucks.push(menu.TruckCard { key: v.clone(), name: q.name, about: q.about }) }
+    let facts: Vec<menu.Fact> = [
+        menu.Fact { label: "Top speed", value: "${tenths(s.top_speed * 3.6 * crawler.HIGH_GEAR)} km/h" },
+        menu.Fact { label: "Weight", value: "${std.f64.floor(s.mass + 0.5).to_u64()} g" },
+        menu.Fact { label: "Tips over at", value: "${std.f64.floor(std.f64.atan(s.track * 1000.0 / s.cg) * 57.29578 + 0.5).to_u64()}°" },
+    ]
+    let (looks, parts, extras) = (Vec.new<menu.Part>(), Vec.new<menu.Part>(), Vec.new<menu.Part>())
+    for l in craft.looks_for(truck) {
+        let choices = Vec.new<menu.Choice>()
+        for o in l.options { let (a, b) = swatch(o.color); choices.push(menu.Choice { id: o.id.clone(), label: o.label.clone(), colour: a, colour2: b }) }
+        looks.push(menu.Part { id: l.id.clone(), label: l.label.clone(), kind: if l.list { menu.PartKind.List } else { menu.PartKind.Swatches }, choices, chosen: build.get(l.id) })
+    }
+    for p in craft.parts() {
+        if !craft.fits(p.id, truck) { continue }
+        let (choices, yes) = (Vec.new<menu.Choice>(), { let y = false; for o in p.options { if o.id == "yes" { y = true } }; y })
+        for o in p.options { choices.push(menu.Choice { id: o.id.clone(), label: craft.part_text(p.id, o.id, truck).label }) }
+        let is = build.get(p.id)
+        let row = menu.Part { id: p.id.clone(), label: p.label.clone(), about: craft.part_text(p.id, if yes { "yes" } else { is }, truck).about, kind: if yes { menu.PartKind.Check } else { menu.PartKind.List }, choices, chosen: is }
+        if yes { extras.push(move row) } else { parts.push(move row) }
+    }
+    let groups: Vec<menu.Group> = [menu.Group { title: "Colours", parts: looks }, menu.Group { title: "Parts", parts }]
+    if extras.len() > 0 { groups.push(menu.Group { title: "Extras", parts: extras }) }
+    menu.Garage { trucks, facts, groups, standard: craft.vehicle(truck).name.lower() }
+}

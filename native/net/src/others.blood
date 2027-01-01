@@ -1,0 +1,308 @@
+/// The other players: where they are for this frame, their dirt, sound, names and headlights, and their shapes for the
+/// simulation, so that you can bump into each other. Drawing them is done elsewhere.
+///
+///   if others.to_build(n, map, mut gone) is .Some(b) { build the model for known(b.info, garage); others.fitted(b.id, body) }
+///   others.update(mut n, dt, now, map, your place)
+///   for o in others.all { if o.seen { put its model at o.root and o.state.quat, let it follow o.state .. } }
+namespace net
+
+const COLOURS: [str; 8] = ["#ffd23f", "#5ec8ff", "#ff7a59", "#b4f000", "#e59bff", "#4de3b0", "#ff9ec4", "#d9c9a3"]
+/// The colour of someone's name.
+pub fn colour_of(id: u64) -> str { COLOURS[id % 8].clone() }
+
+/// What the garage has: for each vehicle its parts and colours. `usual` is what it comes with, or "" if that is not said.
+pub struct Garage { pub vehicles: Vec<Vehicle> }
+pub struct Vehicle { pub key: str, pub parts: Vec<Part> }
+pub struct Part { pub key: str, pub usual: str, pub options: Vec<str> }
+@derive(Eq, Show)
+pub struct Look { pub truck: str, pub build: Vec<Choice> }
+pub fn Look.get(l: Look, part: str) -> Option<str> {
+    for c in l.build { if c.part == part { return .Some(c.option.clone()) } }
+    .None
+}
+/// What someone says they drive, cut down to what the garage really has. An unknown vehicle is the first one.
+pub fn known(info: Info, garage: Garage) -> Look {
+    let k: u64 = 0
+    for i in 0..garage.vehicles.len() { if garage.vehicles[i].key == info.truck { k = i } }
+    let look = Look { truck: garage.vehicles[k].key.clone(), build: [] }
+    for p in garage.vehicles[k].parts {
+        let is = p.usual.clone()
+        for c in info.build { if c.part == p.key { for o in p.options { if o == c.option { is = o.clone() } } } }
+        if !is.is_empty() { look.build.push(Choice { part: p.key.clone(), option: is }) }
+    }
+    look
+}
+
+pub struct Other {
+    pub id: u64,
+    pub name: str = "",
+    /// They are on your map, and heard. Everything below only counts then.
+    pub seen: bool = false,
+    pub state: State = State {},
+    /// Where the middle of the model goes; it is turned by `state.quat`.
+    pub root: [f64; 3] = [0.0, 0.0, 0.0],
+    pub car: Car = Car {},
+    /// The headlights, from 0 to 1, as they come on and go out.
+    pub lamps: f64 = 0.0,
+    pub away: bool = false,
+    /// Metres from you.
+    pub far: f64 = 0.0,
+    /// The model is built, and for what.
+    pub built: bool = false,
+    truck: str = "",
+    build: Vec<Choice> = [],
+    asked: bool = false,
+}
+pub struct Others {
+    pub all: Vec<Other> = [],
+    /// Seconds you still make room at the start, counted from when you see the others.
+    pub waiting: f64 = 0.0,
+    met: Option<Vec<(u64, str)>> = .None,
+}
+pub fn Others.new() -> Others { Others {} }
+/// You left: nobody is there any more.
+pub fn Others.clear(mut t: Others) { t.all.clear() }
+pub fn Others.find(t: Others, id: u64) -> Option<u64> {
+    for i in 0..t.all.len() { if t.all[i].id == id { return .Some(i) } }
+    .None
+}
+pub fn Others.any_seen(t: Others) -> bool {
+    for o in t.all { if o.seen { return true } }
+    false
+}
+
+/// A model that has to be built, or built again.
+@derive(Eq, Show)
+pub struct Order { pub id: u64, pub info: Info }
+/// Someone on your map whose vehicle is not built yet, or not any more what it was. Take one a frame: it takes a moment.
+/// Keeps the list up to date with who is there; `gone` gets the numbers of those who left, whose models can go.
+pub fn Others.to_build(mut t: Others, n: Net, map: str, mut gone: Vec<u64>) -> Option<Order> {
+    let i: u64 = 0
+    while i < t.all.len() {
+        if n.place_of(t.all[i].id).is_some() { i += 1; continue }
+        gone.push(t.all[i].id)
+        try { let _ = t.all.remove(i)? } catch { std.NotFound {} => () }
+    }
+    let order: Option<Order> = .None
+    for p in n.players {
+        if t.find(p.id).is_none() { t.all.push(Other { id: p.id }) }
+        let .Some(k) = t.find(p.id) else { continue }
+        t.all[k].name = p.name.clone()
+        if order.is_some() || p.info.map != map { continue }
+        if t.all[k].asked && t.all[k].truck == p.info.truck && t.all[k].build == p.info.build { continue }
+        t.all[k].asked = true
+        t.all[k].truck = p.info.truck.clone()
+        t.all[k].build = p.info.build.clone()
+        order = .Some(Order { id: p.id, info: p.info.clone() })
+    }
+    order
+}
+/// The model of `id` stands ready. The dirt stays on.
+pub fn Others.fitted(mut t: Others, id: u64, body: Body) {
+    let .Some(i) = t.find(id) else { return }
+    t.all[i].built = true
+    t.all[i].car.body = body
+}
+/// Moves everyone to where they are now. `mine`: your own balance point.
+pub fn Others.update(mut t: Others, mut n: Net, dt: f64, now: f64, map: str, mine: [f64; 3]) {
+    for i in 0..t.all.len() {
+        let here = if n.place_of(t.all[i].id) is .Some(k) { n.players[k].info.map == map } else { false }
+        t.all[i].seen = false
+        if !t.all[i].built || !here { continue }
+        let .Some(s) = n.sample(t.all[i].id, dt, now) else { continue }
+        t.all[i].seen = true
+        t.all[i].state = s
+        t.all[i].away = s.flags & AWAY != 0
+        t.all[i].root = plus(s.pos, turn_by(s.quat, [0.0, t.all[i].car.body.sunk, 0.0]), 1.0)
+        t.all[i].far = long(plus(s.pos, mine, -1.0))
+        let on = if s.flags & LAMPS != 0 { 1.0f64 } else { 0.0f64 }
+        t.all[i].lamps = t.all[i].lamps + (on - t.all[i].lamps) * (1.0 - std.f64.exp(-dt * 14.0))
+    }
+}
+/// Whose headlights really shine: of those with them on, the nearest to you. Every light costs time, so there is only one.
+pub fn Others.shining(t: Others) -> Option<u64> {
+    let best: Option<u64> = .None
+    let far: f64 = 7.0
+    for i in 0..t.all.len() { if t.all[i].seen && t.all[i].lamps > 0.02 && t.all[i].far < far { far = t.all[i].far; best = .Some(i) } }
+    best
+}
+/// Whether you can see the prints, dust and splashes of someone: then call `tread` for their car.
+pub fn Other.leaves(o: Other) -> bool { o.seen && o.far < 5.0 }
+
+/// The shapes for the simulation, of those close by and where they are right now: fills `foe` and gives `foe_n`
+/// (sim/contact.blood). For each: place, rotation, speed, turning speed, box.
+pub fn Others.meet(t: Others, n: Net, now: f64, mut foe: [f64]) -> f64 {
+    let many: u64 = 0
+    for o in t.all {
+        if !o.seen || o.far > 1.2 || many > 6 { continue }
+        let .Some(a) = n.ahead(o.id, now) else { continue }
+        let at = many * 17
+        for i in 0..3u64 { foe[at + i] = a.pos[i]; foe[at + 7 + i] = a.vel[i]; foe[at + 10 + i] = a.omega[i] }
+        for i in 0..4u64 { foe[at + 3 + i] = a.quat[i]; foe[at + 13 + i] = o.car.body.box[i] }
+        many += 1
+    }
+    many.to_f64()
+}
+
+/// How someone sounds: speed of the wheels in rad/s, share of full motor speed, speed in m/s and the kind of ground.
+@derive(Copy, Show)
+pub struct Voice { pub id: u64, pub pos: [f64; 3], pub wheel: f64, pub motor: f64, pub speed: f64, pub kind: u64 }
+pub fn Others.voices<G: Ground>(t: Others, ground: G) -> Vec<Voice> {
+    let out = Vec.new<Voice>()
+    for o in t.all {
+        if !o.seen || o.away { continue }
+        let (s, b) = (o.state, o.car.body)
+        let wheel = if b.tracks { std.f64.max(std.f64.abs(s.wheel_l), std.f64.abs(s.wheel_r)) } else { std.f64.abs(s.wheel) }
+        out.push(Voice { id: o.id, pos: s.pos, wheel, motor: wheel / (b.free * 0.6), speed: long(s.vel), kind: o.car.at[2].under ?? ground.kind(s.pos[0], s.pos[2]) })
+    }
+    out
+}
+
+/// A name above a truck: the middle of its lower edge in dots from the top left, and how clear it is. `off`: they are
+/// outside the picture, and the name stays at the edge on the side they are.
+@derive(Eq, Show)
+pub struct Tag { pub id: u64, pub x: f64, pub y: f64, pub off: bool, pub name: str, pub more: str, pub clear: f64 }
+/// `view` and `lens`: the camera's inverse place and its projection, column by column as OpenGL has them. `near`: where it
+/// starts to see. `w` and `h`: the picture in dots.
+pub fn Others.tags(t: Others, view: [f64; 16], lens: [f64; 16], near: f64, w: f64, h: f64) -> Vec<Tag> {
+    let out = Vec.new<Tag>()
+    for o in t.all {
+        if !o.seen { continue }
+        let p = o.state.pos
+        let e = through(view, [p[0], p[1] + 0.085, p[2]])
+        let behind = e[2] > -near
+        let c = through(lens, e)
+        let (x, y) = (c[0], c[1])
+        if behind {
+            let k = 9.0 / std.f64.max(std.f64.max(std.f64.abs(e[0]), std.f64.abs(e[1])), 0.001)
+            x = e[0] * k
+            y = std.f64.min(e[1] * k, 0.0)
+        }
+        let off = behind || std.f64.abs(x) > 1.0 || std.f64.abs(y) > 1.0
+        if off {
+            let k = std.f64.max(std.f64.max(std.f64.abs(x) / (1.0 - 130.0 / w), std.f64.abs(y) / 0.55), 0.001)
+            x = x / k
+            y = y / k
+        }
+        let more = if o.far > 3.0 { "${round(o.far).to_u64()} m" } else if o.away { "in the menu" } else { "" }
+        out.push(Tag { id: o.id, x: (x + 1.0) / 2.0 * w, y: (1.0 - y) / 2.0 * h, off, name: o.name.clone(), more, clear: bound(1.25 - o.far / 40.0, 0.55, 1.0) })
+    }
+    out
+}
+fn through(m: [f64; 16], p: [f64; 3]) -> [f64; 3] {
+    let k = 1.0 / (m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15])
+    [
+        (m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12]) * k,
+        (m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13]) * k,
+        (m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]) * k,
+    ]
+}
+
+// ---- Room to stand -----------------------------------------------------------------------------
+fn Other.within(o: Other, x: f64, z: f64, far: f64) -> bool {
+    let (a, b) = (o.state.pos[0] - x, o.state.pos[2] - z)
+    o.seen && std.f64.sqrt(a * a + b * b) < far
+}
+/// Is someone who came before you standing where you are?
+pub fn Others.under(t: Others, x: f64, z: f64, id: u64) -> bool {
+    for o in t.all { if o.id < id && o.within(x, z, 0.2) { return true } }
+    false
+}
+/// Is there room for you here?
+pub fn Others.room(t: Others, x: f64, z: f64) -> bool {
+    for o in t.all { if o.within(x, z, 0.3) { return false } }
+    true
+}
+/// Beside a spot, on ground as level as there, where nobody is in the way. `h`: the way you face, `y`: from what height the
+/// ground is looked for.
+pub fn Others.spot_near<G: Ground>(t: Others, ground: G, x: f64, z: f64, h: f64, y: f64) -> (f64, f64) {
+    if t.room(x, z) { return (x, z) }
+    let h0 = ground.height(x, z, y)
+    let e = ground.edges()
+    let ways: [f64; 8] = [TAU / 4.0, -TAU / 4.0, TAU / 2.0, 0.0, 2.4, -2.4, 0.8, -0.8]
+    for d in [0.34f64, 0.5, 0.7, 0.95] { for a in ways {
+        let (u, v) = (x + std.f64.sin(h + a) * d, z + std.f64.cos(h + a) * d)
+        if u < e[0] + 0.2 || u > e[1] - 0.2 || v < e[2] + 0.2 || v > e[3] - 0.2 || !t.room(u, v) || ground.depth(u, v) > 0.01 { continue }
+        let flat = true
+        for p in [(0.0f64, 0.0f64), (0.09, 0.06), (-0.09, 0.06), (0.09, -0.06), (-0.09, -0.06)] { if std.f64.abs(ground.height(u + p.0, v + p.1, y) - h0) > 0.05 { flat = false } }
+        if flat { return (u, v) }
+    } }
+    (x, z)
+}
+/// You were put at the start: from now on you make room there for a moment.
+pub fn Others.at_start(mut t: Others) { t.waiting = 0.7 }
+/// Where the others are is only known a moment after you set off: whoever came last makes room at the start. Says whether
+/// you have to be put there again (with `spot_near`). `moved`: you used the throttle and are not paused. Do not call
+/// `at_start` for that, and set `waiting` to 0 when you are put anywhere else.
+pub fn Others.give_way(mut t: Others, n: Net, dt: f64, moved: bool, driving: bool, at: [f64; 3]) -> bool {
+    if moved { t.waiting = 0.0; return false }
+    if !(t.waiting > 0.0) || !driving || !(n.status is .On) || !t.any_seen() { return false }
+    t.waiting = t.waiting - dt
+    t.under(at[0], at[2], n.me.id)
+}
+
+// ---- Who is there -------------------------------------------------------------------------------
+/// Someone came or left; `note` is what to say about it.
+@derive(Eq, Show)
+pub struct Greeting { pub came: bool, pub name: str, pub note: str }
+/// Who came and who left since the last time. Not those who were there before you.
+pub fn Others.greet(mut t: Others, n: Net) -> Vec<Greeting> {
+    let out = Vec.new<Greeting>()
+    if !(n.status is .On) { if n.status is .Off { t.met = .None }; return out }
+    let now = Vec.new<(u64, str)>()
+    for p in n.players { now.push((p.id, p.name.clone())) }
+    if t.met is .Some(met) {
+        for p in now { if !has(met, p.0) { out.push(Greeting { came: true, name: p.1.clone(), note: "${p.1} is here" }) } }
+        for p in met { if !has(now, p.0) { out.push(Greeting { came: false, name: p.1.clone(), note: "${p.1} left" }) } }
+    }
+    t.met = .Some(now)
+    out
+}
+fn has(list: Vec<(u64, str)>, id: u64) -> bool {
+    for p in list { if p.0 == id { return true } }
+    false
+}
+
+// ---- The Players page of the menu -----------------------------------------------------------------
+/// What can be done about someone on the page.
+@derive(Copy, Eq, Show)
+pub enum Reach { No, GoThere, SameMap }
+@derive(Eq, Show)
+pub struct Row { pub id: u64, pub name: str, pub you: bool, pub about: str, pub colour: str, pub reach: Reach, pub map: str }
+/// Compare it with the one of the last frame to see whether the page has to be drawn again.
+@derive(Eq, Show)
+pub struct Page {
+    /// Show the list and Leave; otherwise the fields and Join.
+    pub joined: bool,
+    pub connected: bool,
+    pub state: str,
+    /// You first.
+    pub rows: Vec<Row>,
+    pub alone: bool,
+    pub problem: str,
+    /// For beside the name of the page: how many you are, or 0.
+    pub many: u64,
+}
+fn title(list: Vec<(str, str)>, key: str, other: str) -> str {
+    for x in list { if x.0 == key { return x.1.clone() } }
+    other.clone()
+}
+/// `trucks` and `maps`: keys with names; `truck` and `map`: what you drive, and where.
+pub fn players_page(n: Net, trucks: Vec<(str, str)>, maps: Vec<(str, str)>, truck: str, map: str) -> Page {
+    let connected = n.status is .On
+    let state = match n.status {
+        .Off => "",
+        .Connecting => "Connecting…",
+        .Lost => "The connection is gone. Trying again…",
+        .On => if n.me.room != "" && n.me.room != "everyone" { "You are in the room “${n.me.room}”." } else { "You are in the room for everyone." },
+    }
+    let page = Page { joined: !(n.status is .Off), connected, state, rows: [], alone: connected && n.players.is_empty(), problem: n.problem.clone(), many: if connected { n.players.len() + 1 } else { 0 } }
+    if !page.joined { return page }
+    page.rows.push(Row { id: 0, name: n.me.name.clone(), you: true, about: "${title(trucks, truck, "Truck")}, ${title(maps, map, "choosing a map")}", colour: "#fff", reach: .No, map: map.clone() })
+    for p in n.players {
+        let place = title(maps, p.info.map, "")
+        let reach: Reach = if p.info.map == map { .GoThere } else if place != "" { .SameMap } else { .No }
+        page.rows.push(Row { id: p.id, name: p.name.clone(), you: false, about: "${title(trucks, p.info.truck, "Truck")}, ${if place == "" { "choosing a map" } else { place.clone() }}", colour: colour_of(p.id), reach, map: p.info.map.clone() })
+    }
+    page
+}

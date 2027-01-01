@@ -1,0 +1,153 @@
+/// The running gear: axles, links, shocks, shafts and steering, and the chassis they hang on.
+namespace craft
+
+/// Upper ends of the shocks: how far out, then height and place of the front and rear ones.
+@derive(Copy)
+struct Shocks { x: f64 = 22.0, front: [f64; 2], rear: [f64; 2] }
+/// base: half the wheelbase; track: half the track; axle: height of the axles, axle0: that of the truck the chassis was drawn for;
+/// pin: where the front wheels turn; sprung: how far the body sits above its usual place.
+struct GearSize { base: f64, track: f64, axle: f64, axle0: f64, pin: f64, sprung: f64, rear_steer: bool, shocks: Option<Shocks>, wheel: WheelSize, spring: Mat, can: Mat }
+
+fn make_axle(mut m: Model, mut w: Wheels, mm: u64, k: Kit, o: GearSize, z: f64, front: bool, steers: bool) {
+    let (loaded, i, f): (bool, u64, f64) = (k.b.weights == "brass", if front { 0 } else { 1 }, if front { -1.0 } else { 1.0 })
+    let g = m.joint(mm.to_i64(), 0.0, o.axle, z)
+    m.gear.axles.push(g)
+    let a = Part.on(mut m, g.to_i64(), k)
+    a.rod([-o.pin, 0.0, 0.0], [o.pin, 0.0, 0.0], 4.0, k.plastic, 4.0, 16)
+    a.rod([-20.0, 0.0, 0.0], [20.0, 0.0, 0.0], 4.8, k.plastic, 4.8, 16)
+    a.box(15.0, 17.0, 15.0, k.plastic, 0.0, -0.5, f * 1.5)
+    a.add(cylinder(9.0, 9.0, 13.0, 8).by(turn_z(PI / 2.0)), k.plastic, 0.0, -1.0, 0.0)
+    a.rod([0.0, 1.0, -f * 6.0], [0.0, 3.0, -f * 15.0], 4.0, k.plastic, 3.0)
+    a.box(14.0, 16.0, 1.6, if loaded { k.heavy } else { k.black }, 0.0, 0.0, f * 9.2)
+    if loaded {
+        a.disc(7.6, 4.0, k.heavy, 0.0, 0.0, f * 11.0, .Z, 20)
+        a.box(17.0, 5.0, 13.0, k.heavy, 0.0, -10.2, f * 1.0)
+        for s in SIDES { a.disc(5.8, 9.0, k.heavy, s * 20.0, 0.0, 0.0, .X, 18) }
+    } else { for n in steps(6) { a.box(9.0 - n * 0.6, 0.55, 0.5, k.brass, 0.0, 5.5 - n * 2.0, f * 10.1, 0.0, 0.0, if n > 2.0 { 0.6 } else { 0.0 }) } }
+    for s in SIDES {
+        for y in [-6.5f64, 0.5, 6.5] { a.disc(1.0, 1.0, k.steel, s * 5.6, y, f * (if loaded { 10.6 } else { 10.2 }), .Z, 8) }
+        a.box(3.0, 8.0, 7.0, k.plastic, s * 24.0, 4.0, 0.0)
+        a.box(3.0, 7.0, 7.0, k.plastic, s * 15.0, -4.0, -f * 3.0)
+    }
+    for s in SIDES {
+        let q = m.joint(g.to_i64(), s * o.pin)
+        if steers || loaded {
+            let p = Part.on(mut m, q.to_i64(), k)
+            if steers {
+                m.gear.knuckles[i].push(q)
+                p.box(6.0, 14.0, 9.0, k.plastic, 0.0, 0.0, 0.0)
+                p.box(5.0, 3.0, 13.0, k.plastic, -s, -3.0, f * 8.0)
+                p.add(cylinder(1.3, 1.3, 8.0, 10), k.brass, -s, -3.0, f * 14.0)
+            }
+            if loaded {
+                p.block(7.4, 15.5, 10.6, 1.0, k.heavy, s * 0.4, 0.0, 0.0)
+                for y in [-5.4f64, 5.4] { p.disc(0.9, 0.6, k.wire_black, -s * 1.0, y, -f * 5.4, .Z, 8) }
+            }
+            p.build(mut m)
+        }
+        let hub = m.joint(q.to_i64(), s * (o.track - o.pin))
+        w.hang(mut m, k, hub, s)
+        m.wheels.push(hub)
+    }
+    a.build(mut m)
+}
+enum Bar { Link, Shock, Shaft }
+fn coil(t: f64) -> [f64; 3] {
+    let a = t * PI * 2.0 * 8.0
+    [cos(a) * 4.2, (0.12 + t * 0.55) * 32.0, sin(a) * 4.2]
+}
+/// A bar of length 1 along y between a point of the body and one of an axle; `pose` stretches it to where it belongs.
+fn strut(mut m: Model, mm: u64, k: Kit, o: GearSize, kind: Bar, mount: [f64; 3], body: [f64; 3], rear: bool) {
+    let g = m.joint(mm.to_i64())
+    let p = Part.on(mut m, g.to_i64(), k)
+    match kind {
+        .Link => {
+            p.rod([0.0, 0.12, 0.0], [0.0, 0.88, 0.0], 1.9, k.steel)
+            p.rod([0.0, 0.0, 0.0], [0.0, 0.14, 0.0], 2.2, k.black)
+            p.rod([0.0, 0.86, 0.0], [0.0, 1.0, 0.0], 2.2, k.black)
+        }
+        .Shaft => {
+            p.rod([0.0, 0.1, 0.0], [0.0, 0.55, 0.0], 2.4, k.black)
+            p.rod([0.0, 0.5, 0.0], [0.0, 0.9, 0.0], 3.1, k.plastic)
+            p.rod([0.0, 0.0, 0.0], [0.0, 0.12, 0.0], 3.4, k.black)
+            p.rod([0.0, 0.88, 0.0], [0.0, 1.0, 0.0], 3.4, k.black)
+        }
+        .Shock => {
+            p.add(tube_geo(120, 0.5, 5, { t => coil(t) }).by(stretched(1.0, 1.0 / 32.0, 1.0)), o.spring)
+            p.rod([0.0, 0.45, 0.0], [0.0, 0.95, 0.0], 3.2, o.can, 3.2, 14)
+            p.rod([0.0, 0.05, 0.0], [0.0, 0.5, 0.0], 1.0, k.steel)
+            p.rod([0.0, 0.09, 0.0], [0.0, 0.12, 0.0], 4.8, k.black, 4.8, 14)
+            p.rod([0.0, 0.66, 0.0], [0.0, 0.7, 0.0], 4.8, k.black, 4.8, 14)
+        }
+    }
+    p.build(mut m)
+    m.gear.struts.push(Strut { node: g, mount, body: [body[0], body[1] + o.sprung, body[2]], rear, turned: kind is .Link | .Shaft })
+}
+/// The parts that move.
+fn running_gear(mut m: Model, mut w: Wheels, mm: u64, k: Kit, o: GearSize) {
+    m.gear.height = o.axle
+    make_axle(mut m, mut w, mm, k, o, -o.base, true, true)
+    make_axle(mut m, mut w, mm, k, o, o.base, false, o.rear_steer)
+    let (dy, z0) = (o.axle0 - 31.0, o.base - 70.0)
+    let tops = o.shocks ?? Shocks { front: [63.0 + dy, -56.0 - z0], rear: [60.0 + dy, 53.0 + z0] }
+    for s in SIDES {
+        strut(mut m, mm, k, o, .Link, [s * 15.0, -5.0, 4.0], [s * 10.0, 33.0 + dy, -20.0], false)
+        strut(mut m, mm, k, o, .Link, [s * 13.0, 7.0, 3.0], [s * 13.0, 45.0 + dy, -24.0], false)
+        strut(mut m, mm, k, o, .Link, [s * 15.0, -5.0, -4.0], [s * 11.0, 33.0 + dy, 12.0], true)
+        strut(mut m, mm, k, o, .Link, [s * 10.0, 8.0, -3.0], [s * 13.0, 45.0 + dy, 16.0], true)
+        strut(mut m, mm, k, o, .Shock, [s * 24.0, 3.0, 0.0], [s * tops.x, tops.front[0], tops.front[1]], false)
+        strut(mut m, mm, k, o, .Shock, [s * 24.0, 3.0, 0.0], [s * tops.x, tops.rear[0], tops.rear[1]], true)
+    }
+    strut(mut m, mm, k, o, .Shaft, [0.0, 3.0, 15.0], [-1.0, 41.0 + dy, -24.0], false)
+    strut(mut m, mm, k, o, .Shaft, [0.0, 3.0, -15.0], [-1.0, 41.0 + dy, 6.0], true)
+    // One steering servo for each axle that steers, with its horn, drag link and tie rod.
+    for rear in [false, true] {
+        if rear && !o.rear_steer { continue }
+        let f: f64 = if rear { 1.0 } else { -1.0 }
+        let horn = m.joint(mm.to_i64(), -f * 6.0, 53.0 + dy + o.sprung, f * (o.base + 18.0))
+        let h = Part.on(mut m, horn.to_i64(), k)
+        h.box(4.6, 15.0, 1.8, k.white, 0.0, -8.0, 0.0)
+        h.disc(2.3, 1.8, k.white, 0.0, -15.5, 0.0, .Z, 14)
+        h.disc(1.7, 1.2, k.steel, 0.0, 0.0, f * 1.4, .Z, 12)
+        h.disc(1.0, 1.6, k.steel, 0.0, -13.0, f * 1.4, .Z, 10)
+        h.build(mut m)
+        let (tie, drag) = (m.joint(mm.to_i64()), m.joint(mm.to_i64()))
+        for g in [tie, drag] {
+            let p = Part.on(mut m, g.to_i64(), k)
+            p.rod([0.0, 0.1, 0.0], [0.0, 0.9, 0.0], 1.9, k.steel)
+            p.rod([0.0, 0.0, 0.0], [0.0, 0.13, 0.0], 2.4, k.black)
+            p.rod([0.0, 0.87, 0.0], [0.0, 1.0, 0.0], 2.4, k.black)
+            p.build(mut m)
+        }
+        m.gear.servos.push(Servo { rear, horn, tie, drag })
+    }
+}
+
+/// front: where the side plates begin; rear: a second servo at the back.
+struct Rails { base: f64, axle0: f64, rails: bool, rear: bool, sliders: bool, front: f64 }
+/// Rails, skid plate, gearbox, motor and steering servo.
+fn chassis(mut p: Part, k: Kit, o: Rails) {
+    let (d, a, b, e) = (o.axle0 - 31.0, -(o.base + 9.0), o.base + 1.0, max(o.front, -25.0))
+    for s in SIDES {
+        if o.rails { p.box(2.0, 9.0, b - a, k.print, s * 14.0, 51.0 + d, (a + b) / 2.0) }
+        if o.sliders { p.box(13.0, 3.4, 6.0 - o.front, k.print, s * 32.0, 40.5 + d, (6.0 + o.front) / 2.0, 0.0, 0.0, s * 0.12) }
+        p.box(10.0, 3.0, 1.0 - e, k.print, s * 21.0, 37.5 + d, (1.0 + e) / 2.0, 0.0, 0.0, s * 0.5)
+    }
+    p.box(26.0, 6.0, 40.0, k.print, 0.0, 35.0 + d, -4.0)
+    p.box(25.0, 1.6, 30.0, k.print, 0.0, 31.4 + d, -4.0)
+    p.box(18.0, 13.0, 26.0, k.black, 0.0, 47.0 + d, -10.0)
+    for z in [-9f64, 1.0] { p.add(cylinder(1.6, 1.6, 1.0, 10), k.steel, 0.0, 30.4 + d, z) }
+    p.rod([9.0, 47.0 + d, -2.0], [9.0, 47.0 + d, 26.0], 7.6, k.purple, 7.6, 24)
+    p.rod([9.0, 47.0 + d, 26.0], [9.0, 47.0 + d, 30.0], 3.0, k.silver)
+    p.disc(4.0, 6.0, k.black, 9.0, 47.0 + d, 27.0)
+    for f in SIDES {
+        // The servo lies across the nose, its horn pointing down.
+        if f > 0.0 && !o.rear { continue }
+        let z = f * o.base
+        p.box(29.0, 15.0, 12.0, k.black, f * 2.0, 54.0 + d, z + f * 6.0)
+        p.box(29.0, 15.0, 3.0, k.silver, f * 2.0, 54.0 + d, z + f * 13.0)
+        p.box(39.0, 5.0, 2.0, k.silver, f * 2.0, 55.0 + d, z + f * 12.0)
+        p.rod([-f * 6.0, 53.0 + d, z + f * 14.0], [-f * 6.0, 53.0 + d, z + f * 18.5], 4.2, k.white, 3.6, 20)
+        for q in [-20f64, 16.0] { for h in [53f64, 57.0] { p.disc(0.9, 1.0, k.wire_black, -f * q, h + d, z + f * 13.4, .Z, 8) } }
+    }
+}

@@ -1,0 +1,106 @@
+/// Maps made-up odd controllers the way a player would; the same cases as tools/mapping.test.mjs.
+namespace menu
+
+priv struct Move { axis: Option<u64> = .None, button: Option<u64> = .None, v: f64 = 0.0, ms: u64 }
+priv fn odd(axes: [f64], buttons: u64) -> Pad { Pad { id: "odd", axes: axes.to_vec(), buttons: Vec.filled<Press>(buttons, Press {}) } }
+priv fn ax(i: u64, v: f64, ms: u64) -> Move { Move { axis: .Some(i), v, ms } }
+priv fn bt(i: u64, v: f64, ms: u64) -> Move { Move { button: .Some(i), v, ms } }
+/// Plays frames and gives what was found.
+priv fn play(mut p: Pad, moves: [Move]) -> Option<Push> {
+    let e = Ear.new(p)
+    let t: f64 = 0.0
+    for m in moves {
+        if m.axis is .Some(i) { p.axes[i] = m.v }
+        if m.button is .Some(i) { p.buttons[i] = Press { pressed: m.v > 0.0, value: m.v } }
+        for _k in 0..(m.ms + 15) / 16 { t += 16.0; if e.step(p, t) is .Some(x) { return .Some(x) } }
+    }
+    .None
+}
+priv fn at(mut p: Pad, x: Option<Push>, i: u64, v: f64) -> f64 { p.axes[i] = v; if x is .Some(y) { p.value_of(y) } else { -9.0 } }
+priv const NEVER: Push = Push.Button { n: 77 }
+
+test "a stick that rests off centre" {
+    let p = odd([0.04, 0.0], 4)
+    let x = play(mut p, [ax(0, 0.6, 30), ax(0, 1.0, 200), ax(0, 0.04, 300)])
+    assert at(mut p, x, 0, 1.0) == 1.0 && at(mut p, x, 0, 0.04) == 0.0 && at(mut p, x, 0, -1.0) == 0.0
+    let m = Binds.empty()
+    let _ = m.assign(RIGHT, x ?? NEVER, .None, false)
+    assert at(mut p, .Some(m.lists[LEFT][0]), 0, -1.0) == 1.0
+}
+test "a trigger sent as an axis" {
+    let p = odd([0.0, 0.0, -1.0], 4)
+    let x = play(mut p, [ax(2, 0.0, 50), ax(2, 1.0, 200), ax(2, -1.0, 300)])
+    assert at(mut p, x, 2, -1.0) == 0.0 && at(mut p, x, 2, 1.0) == 1.0 && std.f64.abs(at(mut p, x, 2, 0.0) - 0.5) < 0.05
+    let m = Binds.empty()
+    assert !m.assign(FORWARD, x ?? NEVER, .None, false).paired
+    assert !m.has[REVERSE]
+}
+test "a trigger that says 0 until touched, and one that runs backwards" {
+    let p = odd([0.0, 0.0, 0.0], 4)
+    let x = play(mut p, [ax(2, -0.9, 16), ax(2, 0.0, 50), ax(2, 1.0, 900), ax(2, -1.0, 300)])
+    assert at(mut p, x, 2, -1.0) == 0.0 && at(mut p, x, 2, 1.0) == 1.0
+    let q = odd([0.0, 0.0, 1.0], 4)
+    let y = play(mut q, [ax(2, -1.0, 200), ax(2, 1.0, 300)])
+    assert at(mut q, y, 2, 1.0) == 0.0 && at(mut q, y, 2, -1.0) == 1.0
+}
+test "a D-pad on one axis, wherever it rests" {
+    for rest in [3.2857f64, 0.0] {
+        let p = odd([0.0, 0.0, rest], 4)
+        let x = play(mut p, [ax(2, 1.0 / 7.0, 150), ax(2, 3.2857, 300)])
+        assert x == .Some(Push.Hat { a: 2, way: 4 })
+        assert at(mut p, x, 2, 3.2857) == 0.0 && at(mut p, x, 2, 3.0 / 7.0) == 1.0 && at(mut p, x, 2, -1.0) == 0.0
+        let m = Binds.empty()
+        let _ = m.assign(CAM_DOWN, x ?? NEVER, .None, false)
+        assert at(mut p, .Some(m.lists[CAM_UP][0]), 2, -1.0) == 1.0 && at(mut p, .Some(m.lists[CAM_UP][0]), 2, 1.0) == 1.0
+    }
+}
+test "a button that is stuck down is not taken" {
+    let p = odd([0.0, 0.0], 4)
+    p.buttons[1] = Press { pressed: true, value: 1.0 }
+    assert play(mut p, [Move { ms: 100 }, bt(3, 1.0, 100), bt(3, 0.0, 50)]) == .Some(Push.Button { n: 3 })
+}
+test "a trigger that is an axis and a button at once counts as the axis" {
+    let p = odd([0.0, 0.0, -1.0], 4)
+    let x = play(mut p, [Move { axis: .Some(2), button: .Some(2), v: 1.0, ms: 200 }, bt(2, 0.0, 0), ax(2, -1.0, 300)])
+    assert x is .Some(.Axis { a: 2, .. })
+}
+test "a trigger that is a button with a value, a lever without a spring, a stick that drifts" {
+    let p = odd([0.0, 0.0], 4)
+    let x = play(mut p, [bt(0, 0.4, 50), bt(0, 1.0, 100), bt(0, 0.0, 50)])
+    assert x == .Some(Push.Button { n: 0 })
+    p.buttons[0] = Press { pressed: true, value: 0.5 }
+    assert p.value_of(Push.Button { n: 0 }) == 0.5
+    let q = odd([-1.0, 0.0], 4)
+    let y = play(mut q, [ax(0, 0.9, 6000)])
+    assert y is .Some(.Axis { a: 0, .. }) && at(mut q, y, 0, 0.9) == 1.0
+    let r = odd([0.0, 0.0], 4)
+    assert play(mut r, [ax(0, 0.2, 500), ax(0, -0.2, 500)]) is .None
+}
+test "an input does one thing" {
+    let m = Binds.ready("sticks")
+    let r = m.assign(GEAR, Push.Button { n: 2 }, .Some(0), false)
+    assert r.from == .Some(LIGHTS)
+    assert m.lists[GEAR] == [Push.Button { n: 2 }] && m.lists[LIGHTS].len() == 0
+    let _ = m.assign(LIFT, Push.Button { n: 5 }, .Some(0), false)
+    assert m.lists[LIFT] == [Push.Button { n: 5 }]
+    let _ = m.assign(LIFT, Push.Button { n: 5 }, .Some(0), false)
+    assert m.lists[LIFT] == [Push.Button { n: 5 }]
+    assert (Push.Button { n: 5 }).name(true) == "RB" && (Push.Button { n: 5 }).name(false) == "Button 6"
+}
+test "turning a stick around" {
+    let m = Binds.ready("sticks")
+    let _ = m.assign(FORWARD, Push.Axis { a: 1, from: 0.0, to: 1.0 }, .Some(0), false)
+    assert m.lists[REVERSE].len() == 2
+    let p = odd([0.0, 1.0], 4)
+    assert p.amount(m.lists[FORWARD]) == 1.0 && p.amount(m.lists[REVERSE]) == 0.0
+    p.axes[1] = -1.0
+    assert p.amount(m.lists[REVERSE]) == 1.0 && p.amount(m.lists[FORWARD]) == 0.0
+}
+test "what is kept is written the way the browser writes it" {
+    let s = r##"{"map":"rocks","grip":"1.05","builds":{"van":{"paint":"#a8322a","rack":"yes","odd":true}},"speed":100,"x":-0.5,"y":1.5e-7,"z":0.000015,"n":null,"t":"a\"b\\c\nd\u0001é/","l":[1,2.25,{}]}"##
+    let j = Json.kept(s)
+    assert j.text() == s
+    let b = Binds.ready("sticks")
+    assert Binds.from_json(Json.kept(b.json().text())).json().text() == b.json().text()
+    assert b.json().text().starts_with(r#"{"left":[{"a":0,"from":0,"to":-1}],"right":[{"a":0,"from":0,"to":1}],"camLeft""#)
+}

@@ -1,0 +1,206 @@
+/// A drive: the truck in the physics, the settings that matter to it, where it is put down, its lights and what the player is
+/// told while driving (web/drive.js). Draws nothing.
+namespace crawler
+
+/// What the garage says about a truck, apart from how it looks.
+@derive(Copy)
+pub struct Spec {
+    fit: Fit = Fit {}
+    cells: f64 = 2.0
+    /// Height of the balance point over level ground, and where the middle of the model sits against it, both in metres.
+    cg: f64 = 0.042
+    sunk: f64 = 0.0
+    /// The camera on board, from the middle of the model.
+    mount: heli.Vec3 = heli.Vec3.ZERO
+}
+@derive(Copy, Eq)
+pub enum Lights { Auto, On, Off }
+@derive(Copy)
+pub struct Rules {
+    steer: f64 = 35.0
+    /// How gentle the middle of the stick is, in percent.
+    expo: f64 = 40.0
+    grip: f64 = 1.05
+    high: bool = false
+    speed: f64 = 100.0
+    endless: bool = false
+    lights: Lights = .Auto
+}
+/// Wheel speed against the single gear it was first tuned with.
+pub const LOW_GEAR: f64 = 0.6
+pub const HIGH_GEAR: f64 = 1.5
+
+/// Throttle and steering, from -1 to 1: forward and right are positive.
+@derive(Copy)
+pub struct Sticks { drive: f64 = 0.0, steer: f64 = 0.0 }
+
+pub struct Drive {
+    pub sim: heli.Sim
+    pub car: Car
+    pub spec: Spec
+    /// What the truck weighs and how it is sprung and driven, in the simulation's own words.
+    pub weights: Option<craft.Sim>
+    pub cam: Cam
+    /// The headlights fade in and out: how far they are on, and whether they are meant to be.
+    pub lamps: f64
+    pub lit: bool
+    turret: f64
+    /// Seconds it has stood too deep in water, and that the wheels have spun without getting anywhere.
+    under: f64
+    spinning: f64
+    /// Something to tell the player.
+    note: str
+    /// The water got into the electronics in this step.
+    pub drowned: bool
+}
+pub fn Drive.new() -> Drive {
+    let d = Drive { sim: heli.Sim {}, car: Car {}, spec: Spec {}, weights: .None, cam: Cam {}, lamps: 0.0, lit: false, turret: 0.0, under: 0.0, spinning: 0.0, note: "", drowned: false }
+    d.sim.cfg_plane = 2.0
+    d
+}
+pub fn Drive.tell(mut d: Drive, what: str) { d.note = what.clone() }
+
+pub fn Drive.obey(mut d: Drive, r: Rules) {
+    d.sim.cfg_plane = 2.0
+    d.sim.cfg_expo = r.expo / 100.0
+    d.sim.cfg_steer = r.steer * PI / 180.0
+    d.sim.cfg_grip = r.grip
+    d.sim.cfg_gear = if r.high { HIGH_GEAR } else { LOW_GEAR }
+    d.sim.cfg_speed = r.speed / 100.0
+    d.sim.cfg_wind = 0.0
+    d.sim.cfg_ceiling = 40.0
+    d.sim.cfg_limit = 1000.0
+    d.sim.cfg_endless = if r.endless { 1.0 } else { 0.0 }
+}
+/// Moves the physics on in their own small steps, never more than a tenth of a second.
+fn go_on(mut s: heli.Sim, dt: f64) { s.acc = std.num.min(s.acc + dt, 0.1); while s.acc >= heli.H { s.tick(); s.acc -= heli.H } }
+fn Drive.settle(mut d: Drive, l: Land, steps: u64) { for _i in 0..steps { let _ = l.footing(mut d.sim, d.spec.fit, d.car.marks); go_on(mut d.sim, 0.05) } }
+/// Sets the truck down on its wheels at a spot, facing `h`. `y`: from how high.
+pub fn Drive.stand(mut d: Drive, l: Land, x: f64, z: f64, h: f64, y: f64) {
+    d.sim.start(0, false)
+    d.weigh()
+    d.sim.pos = v3(x, l.height(x, z, y) + 0.1, z)
+    d.sim.quat = heli.Rot.about_y(h)
+    d.sim.drop = 1.0
+    d.sim.in_hold = 0.0
+    d.settle(l, 6)
+    d.sim.time = 0.0
+    d.under = 0.0
+    d.cam.cut()
+}
+/// Tells the simulation about the truck.
+fn Drive.weigh(mut d: Drive) {
+    let .Some(w) = d.weights.clone() else { return }
+    d.sim.v_mass = w.v_mass
+    d.sim.v_i_pitch = w.v_i_pitch
+    d.sim.v_i_yaw = w.v_i_yaw
+    d.sim.v_i_roll = w.v_i_roll
+    d.sim.v_cg = w.v_cg
+    d.sim.v_tyre = w.v_tyre
+    d.sim.v_row = w.v_row
+    d.sim.v_base = w.v_base
+    d.sim.v_track = w.v_track
+    d.sim.v_axle_y = w.v_axle_y
+    d.sim.v_axle_m = w.v_axle_m
+    d.sim.v_axle_i = w.v_axle_i
+    d.sim.v_spring = w.v_spring
+    d.sim.v_spring_c = w.v_spring_c
+    d.sim.v_tilt_k = w.v_tilt_k
+    d.sim.v_tilt_c = w.v_tilt_c
+    d.sim.v_travel = w.v_travel
+    d.sim.v_tilt_max = w.v_tilt_max
+    d.sim.v_drive_i = w.v_drive_i
+    d.sim.v_stall = w.v_stall
+    d.sim.v_free = w.v_free
+    d.sim.v_punch = w.v_punch
+    d.sim.v_cells = w.v_cells
+    d.sim.v_capacity = w.v_capacity
+    d.sim.v_rear_steer = w.v_rear_steer
+    d.sim.v_kind = w.v_kind
+    d.sim.v_belt = w.v_belt
+    d.sim.v_box = w.v_box
+    let n = std.num.min(w.v_scrape.len(), 48)
+    d.sim.v_scrape_n = n.to_f64()
+    for i in 0..n { for k in 0..4u64 { d.sim.v_scrape[i * 4 + k] = w.v_scrape[i][k] } }
+}
+/// Another truck, or other parts: `s` is what the garage says about it, `mount` where its camera sits. Call `stand` or `refit` next.
+pub fn Drive.take(mut d: Drive, s: craft.Spec, mount: heli.Vec3) {
+    let g = s.grips
+    d.spec = Spec {
+        fit: Fit { tyre: s.tyre, half: s.sim.v_row, base: s.base, track: s.track, depth: s.depth, tracked: s.tracked, belt: s.sim.v_belt, grips: [g.rock, g.sand, g.mud, g.gravel, g.water, g.road, g.snow, g.ice, g.dirt, g.grass] }
+        cells: s.cells, cg: s.cg / 1000.0, sunk: (s.rise - s.cg) / 1000.0, mount,
+    }
+    d.car.fit = d.spec.fit
+    d.weights = .Some(craft.Sim { v_scrape: s.sim.v_scrape.clone(), ..s.sim })
+    d.weigh()
+}
+/// How the model has to stand: axles, steering, wheels and turret.
+pub fn Drive.pose(d: Drive) -> craft.Pose { let s: view heli.Sim = d.sim; craft.Pose { front_y: s.front_y, rear_y: s.rear_y, front_tilt: s.front_tilt, rear_tilt: s.rear_tilt, steer: s.steer, rear_steer: s.v_rear_steer, wheel: s.wheel_angle, left: s.angle_l, right: s.angle_r, turret: d.turret } }
+/// Which way it faces.
+pub fn Drive.heading(d: Drive) -> f64 { let q = d.sim.quat; std.f64.atan2(2.0 * (q.x * q.z + q.w * q.y), 1.0 - 2.0 * (q.x * q.x + q.y * q.y)) }
+/// Beside a spot, on ground as level as there, where nobody is in the way. `others`: where they are.
+pub fn Drive.stand_near(mut d: Drive, l: Land, box: [f64; 4], others: [heli.Vec3], x: f64, z: f64, h: f64, y: f64) {
+    let h0 = l.height(x, z, y)
+    if !room(others, x, z) {
+        for r in [0.34f64, 0.5, 0.7, 0.95] { for a in [PI / 2.0, -PI / 2.0, PI, 0.0, 2.4, -2.4, 0.8, -0.8] {
+            let (u, v) = (x + std.f64.sin(h + a) * r, z + std.f64.cos(h + a) * r)
+            if u < box[0] + 0.2 || u > box[1] - 0.2 || v < box[2] + 0.2 || v > box[3] - 0.2 || !room(others, u, v) || l.depth(u, v) > 0.01 { continue }
+            let flat = true
+            for c in [(0.0f64, 0.0f64), (0.09, 0.06), (-0.09, 0.06), (0.09, -0.06), (-0.09, -0.06)] { if std.f64.abs(l.height(u + c.0, v + c.1, y) - h0) > 0.05 { flat = false } }
+            if flat { d.stand(l, u, v, h, y); return }
+        } }
+    }
+    d.stand(l, x, z, h, y)
+}
+fn room(others: [heli.Vec3], x: f64, z: f64) -> bool { for o in others { if std.f64.hypot(o.x - x, o.z - z) < 0.3 { return false } }; true }
+
+/// The same truck with other parts, or another one, where it stands now. False when it does not fit there and fell over.
+pub fn Drive.refit(mut d: Drive, l: Land) -> bool {
+    let (p, h) = (d.sim.pos, d.heading())
+    d.stand(l, p.x, p.z, h, p.y)
+    d.settle(l, 20)
+    d.sim.quat.turn(v3(0.0, 1.0, 0.0)).y >= 0.6
+}
+
+/// Drives on for `dt` seconds.
+pub fn Drive.pass(mut d: Drive, l: Land, s: Sticks, dt: f64) {
+    d.sim.in_coll = s.drive
+    d.sim.in_pitch = s.drive
+    d.sim.in_roll = s.steer
+    d.sim.in_yaw = s.steer
+    d.under = if l.footing(mut d.sim, d.spec.fit, d.car.marks) { d.under + dt } else { 0.0 }
+    go_on(mut d.sim, dt)
+    d.drowned = false
+    if d.under > 0.3 { d.under = 0.0; d.drowned = true; d.sim.in_right = 1.0; d.tell("Too deep: the electronics got wet. Set back.") }
+    if d.sim.pos.y < -0.6 && d.sim.in_right == 0.0 { d.sim.in_right = 1.0; d.tell("Off the edge: set back") }
+    let v = d.sim.vel.length()
+    let turning = std.f64.abs(d.sim.wheel) * d.spec.fit.roll()
+    d.spinning = if turning > (if d.spec.fit.tracked { 0.05 } else { 0.18 }) && v < 0.04 { d.spinning + dt } else { 0.0 }
+}
+/// Where the middle of the model is.
+pub fn Drive.root(d: Drive) -> heli.Vec3 { d.sim.pos.add(d.sim.quat.turn(v3(0.0, d.spec.sunk, 0.0))) }
+
+/// The headlights come on by themselves in the dark, until you switch them yourself.
+pub fn Drive.shine(mut d: Drive, l: Land, want: Lights, dt: f64) {
+    let p = d.sim.pos
+    let under = l.ceiling(p.x, p.z, p.y) < 9.0
+    d.lit = match want { .On => true, .Off => false, .Auto => l.bright(p.x, p.z) < (if under { 0.5 } else { 0.22 }) * (if d.lamps > 0.5 { 1.35 } else { 1.0 }) }
+    d.lamps += ((if d.lit { 1.0 } else { 0.0 }) - d.lamps) * eased(dt, 14.0)
+    if d.lamps < 0.004 { d.lamps = 0.0 }
+}
+/// The turret of the tank looks where you look, as fast as its servo turns, and no further than it can.
+pub fn Drive.aim(mut d: Drive, w: Wish, dt: f64) -> f64 {
+    let want = bounded(if w.show || w.view == .Beside { 0.0 } else { d.cam.turned }, -PI / 2.0, PI / 2.0)
+    d.turret += bounded(want - d.turret, -4.5 * dt, 4.5 * dt)
+    d.turret
+}
+/// Is it about to fall over?
+pub fn Drive.tips(d: Drive) -> bool {
+    let q = d.sim.quat
+    let (upright, side) = (1.0 - 2.0 * (q.x * q.x + q.z * q.z), 2.0 * (q.x * q.y + q.w * q.z))
+    std.f64.abs(side) > 0.85 * std.f64.sin(std.f64.atan(d.spec.fit.track / d.spec.cg)) && upright > 0.2
+}
+/// Do the wheels turn without getting it anywhere?
+pub fn Drive.slips(d: Drive) -> bool { d.spinning > 1.0 }
+/// What there is to tell the player, once.
+pub fn Drive.news(mut d: Drive) -> str { let t = d.note.clone(); d.note = ""; t }

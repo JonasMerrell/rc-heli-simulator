@@ -1,0 +1,326 @@
+/// Turns what happens in the game into sounds: who is where, how fast, on what. Follows web/crawler-audio.js.
+namespace sound
+
+fn clamp(v: f64, a: f64, b: f64) -> f64 { std.f64.max(a, std.f64.min(b, v)) }
+fn smooth(a: f64, b: f64, v: f64) -> f64 { let t = clamp((v - a) / (b - a), 0.0, 1.0); t * t * (3.0 - 2.0 * t) }
+fn least(a: f64, b: f64) -> f64 { std.f64.min(a, b) }
+fn most(a: f64, b: f64) -> f64 { std.f64.max(a, b) }
+fn power(a: f64, b: f64) -> f64 { std.f64.pow(a, b) }
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn long(a: [f64; 3]) -> f64 { std.f64.sqrt(dot(a, a)) }
+fn less(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+
+/// A kind of ground: its loop, its short sounds, how many per metre rolled and per metre slipped, and their loudness.
+@derive(Copy)
+struct Ground { bed: u64, bits: u64, roll: f64 = 0.0, slip: f64 = 0.0, loud: f64 = 0.0, bed_gain: f64 }
+const NONE: u64 = 99
+const WOOD: u64 = 10
+const GROUNDS: [Ground; 11] = [
+    Ground { bed: ROCK, bits: PAT, roll: 5.0, slip: 7.0, loud: 0.12, bed_gain: 0.3 },
+    Ground { bed: SAND, bits: GRAIN, roll: 14.0, slip: 40.0, loud: 0.13, bed_gain: 0.42 },
+    Ground { bed: MUD, bits: SQUELCH, roll: 11.0, slip: 16.0, loud: 0.26, bed_gain: 0.5 },
+    Ground { bed: GRAVEL, bits: CRUNCH, roll: 22.0, slip: 28.0, loud: 0.15, bed_gain: 0.36 },
+    Ground { bed: WATER, bits: SLOSH, roll: 8.0, slip: 14.0, loud: 0.24, bed_gain: 0.6 },
+    Ground { bed: ROAD, bits: NONE, bed_gain: 0.13 },
+    Ground { bed: SNOW, bits: SCRUNCH, roll: 15.0, slip: 18.0, loud: 0.17, bed_gain: 0.5 },
+    Ground { bed: ICE, bits: NONE, bed_gain: 0.26 },
+    Ground { bed: GRAVEL, bits: GRAIN, roll: 10.0, slip: 34.0, loud: 0.11, bed_gain: 0.2 },
+    Ground { bed: SAND, bits: GRAIN, roll: 6.0, slip: 18.0, loud: 0.07, bed_gain: 0.3 },
+    Ground { bed: DECK, bits: PLANK, roll: 13.0, slip: 6.0, loud: 0.2, bed_gain: 0.55 },
+]
+fn ground(k: u64) -> Ground { GROUNDS[if k > WOOD { ROCK } else { k }] }
+fn is_soft(k: u64) -> bool { k == 1 || k == 2 || k == 6 }
+
+/// Plays one of the short sounds, never the same one twice in a row. `soft`: takes the sound above that pitch away.
+fn Sound.play(mut s: Sound, kind: u64, gain: f64, rate: f64, pan: f64, goes: Goes, soft: f64) {
+    if !s.ready || gain < 0.002 { return }
+    let n = TAKES[kind]
+    let i = std.f64.floor(s.dice.one() * n.to_f64()).to_u64()
+    if n > 1 && i == s.last[kind] { i = (i + 1) % n }
+    s.last[kind] = i
+    let speed = rate * (if n > 1 { 0.92 + s.dice.one() * 0.16 } else { 1.0 })
+    if s.desk.shots.len() >= MOST { return }
+    let side = pan_of(clamp(pan, -1.0, 1.0), false)
+    s.desk.shots.push(Shot { clip: LOOPS + first_take(kind) + i, each: each_of(speed), gain: least(gain, 1.2), wide: pan != 0.0, left: side[0], right: side[3], goes, soft: soft != 0.0, f: if soft != 0.0 { Filter.new(Coefs.low(soft, 1.0)) } else { Filter {} } })
+}
+fn Sound.tone(mut s: Sound, hz: f64, after: f64, last: f64, gain: f64, goes: Goes, triangle: bool) {
+    if !s.ready || s.desk.beeps.len() >= MOST { return }
+    let step = TAU * hz / RATE
+    let at = s.desk.clock + std.f64.ceil(after * RATE).to_u64()
+    s.desk.beeps.push(Beep { at, end: at + std.f64.ceil(last * 2.0 * RATE).to_u64(), gain, fade: std.f64.exp(-4.0 / last / RATE), tone: Turn.new(0.0, step), third: Turn.new(0.0, 3.0 * step), fifth: Turn.new(0.0, 5.0 * step), seventh: Turn.new(0.0, 7.0 * step), parts: if triangle { if hz * 9.0 < RATE / 2.0 { 9 } else { 7 } } else { 1 }, goes })
+}
+fn Sound.time(s: Sound) -> f64 { s.desk.clock.to_f64() / RATE }
+
+/// Everything of one kind that lies around you: how loud, from which side, how near.
+@derive(Copy)
+struct Heard { gain: f64, pan: f64, near: f64 }
+fn field(list: Vec<Source>, at: [f64; 3], right: [f64; 3], size: f64) -> Heard {
+    let (e, side, near) = (0.0f64, 0.0f64, 99.0f64)
+    for s in list {
+        let v = less([s.x, s.y, s.z], at)
+        let d = long(v)
+        let (a, b) = (s.w * size / (d + size), d / 5.0)
+        let g = a * a / (1.0 + b * b * b * b)
+        e += g
+        side += g * dot(v, right) / (d + size * 0.5)
+        near = least(near, d)
+    }
+    Heard { gain: std.f64.sqrt(e), pan: if e > 0.0 { side / e } else { 0.0 }, near }
+}
+fn inside(list: Vec<Zone>, p: [f64; 3]) -> f64 {
+    let s: f64 = 0.0
+    for q in list { s += q.w * (1.0 - smooth(0.0, 1.2, std.f64.hypot(most(most(q.a - p[0], 0.0), p[0] - q.b), most(most(q.c - p[2], 0.0), p[2] - q.d)))) }
+    least(1.0, s)
+}
+
+/// Once a picture, `dt` seconds after the last time. `wheels`: four, or none without a map.
+pub fn Sound.update(mut s: Sound, ear: Ear, c: Truck, wheels: [Wheel], dt: f64) {
+    if !s.ready { return }
+    let off = less(c.pos, ear.at)
+    let (dist, run) = (long(off), !ear.paused)
+    s.quiet += ((if run { 1.0 } else { 0.35 }) - s.quiet) * (1.0 - std.f64.exp(-dt * 5.0))
+    s.desk.master.aim(s.volume * 1.5, 0.05)
+    s.desk.works.aim(s.engine, 0.05)
+    s.desk.world.aim(s.around * 1.3 * s.quiet, 0.05)
+    s.desk.truck.aim(if !run { 0.0 } else if ear.on_board { 1.5 } else { least(1.1 / most(dist, 0.45), 1.7) }, 0.05)
+    s.desk.pan.aim(if ear.on_board { 0.0 } else { clamp(dot(off, ear.right) / most(dist, 0.3) * 0.8, -0.8, 0.8) }, 0.06)
+    s.desk.dull.aim(if ear.on_board { 9000.0 } else { 15000.0 / (1.0 + dist * 0.25) }, 0.1)
+
+    if s.land.is_some() {
+        s.look -= dt
+        if s.look <= 0.0 { s.look = 0.1; s.park(ear, c) }
+    }
+    if s.was.lamps is .Some(on) { if on != c.lamps && run { s.play(RELAY, 0.16, 1.0, 0.0, .Truck, 0.0) } }
+    s.was.lamps = .Some(c.lamps)
+    if !run {
+        for i in 0..FAR { s.desk.loops[i].gain.aim(0.0, 0.03) }
+        s.was.steer = c.steer
+        s.was.on = [0; 4]
+        return
+    }
+    let turns = if !c.tracks { c.wheel } else if std.f64.abs(c.wheel_l) > std.f64.abs(c.wheel_r) { c.wheel_l } else { c.wheel_r }
+    let pull = clamp((c.amps - 0.15) / 7.0, 0.0, 1.0)
+    s.works(c, turns, pull, dt)
+    s.tyres(c, turns, wheels, dt)
+    s.knocks(c)
+}
+
+fn Sound.park(mut s: Sound, ear: Ear, c: Truck) {
+    let .Some(land) = std.mem.take(mut s.land) else { return }
+    let at = if ear.on_board { c.pos } else { ear.at }
+    let share = c.roofs.to_f64() / 9.0
+    let caved = share * share
+    s.caved = caved
+    let out = 1.0 - 0.7 * caved
+    let water = field(land.falls, at, ear.right, 0.5)
+    let brook = field(land.streams, at, ear.right, 0.3)
+    let lake = field(land.pools, at, ear.right, 0.4)
+    let fire = field(land.fires, at, ear.right, 0.22)
+    let (green, open) = (inside(land.green, at), inside(land.open, at))
+    let wet: [(u64, Heard, f64); 5] = [(ROAR, water, 1.5 * power(out, 0.4)), (SPLASH, water, 1.15 * out), (BROOK, brook, 0.42), (LAP, lake, 0.13 * out), (FIRE, fire, 0.75)]
+    for (k, v, g) in wet {
+        s.desk.far[k].o.gain.aim(least(v.gain, 1.3) * g, 0.15)
+        s.desk.far[k].pan.aim(clamp(v.pan, -1.0, 1.0) * 0.85, 0.15)
+        s.desk.far[k].dull.aim(clamp(16000.0 / (1.0 + v.near * 0.9), 1200.0, 14000.0) * (1.0 - 0.6 * caved), 0.15)
+    }
+    let o = land.outdoor
+    s.desk.far[LEAVES].o.gain.aim(0.075 * green * out, 0.5)
+    s.desk.far[CRICKETS].o.gain.aim((if o { 0.004 } else { 0.02 }) * green * out, 0.5)
+    s.desk.far[WIND].o.gain.aim(0.12 * open * out + 0.1 * caved, 0.5)
+    s.desk.far[SEA].o.gain.aim(0.42 * land.sea * out, 0.5)
+    s.desk.far[ROOM].o.gain.aim((if o { 0.0 } else { 0.1 }) + 0.08 * caved, 0.5)
+    s.desk.cave.aim(0.6 * caved, 0.2)
+    s.desk.hall.aim((if o { 0.015 } else { 0.12 }) * out, 0.2)
+    s.bird -= 0.1
+    if s.bird < 0.0 {
+        s.bird = 2.5 + s.dice.one() * 8.0
+        let g = 0.05 + 0.13 * s.dice.one()
+        let (pan, _) = s.away()
+        s.play(BIRD, g * green * out, 1.0, pan, .World, 0.0)
+    }
+    let bog = if land.bog is .Some(b) { std.f64.hypot(at[0] - b[0], at[2] - b[1]) } else { 99.0 }
+    s.frog -= 0.1
+    if s.frog < 0.0 {
+        s.frog = 1.2 + s.dice.one() * 4.0
+        let g = 0.32 * s.dice.one() + 0.08
+        let (pan, soft) = s.away()
+        s.play(FROG, g * (1.0 - smooth(0.8, 3.0, bog)), 1.0, pan, .World, soft)
+    }
+    s.drip -= 0.1
+    if s.drip < 0.0 {
+        s.drip = 0.4 + s.dice.one() * 2.2
+        let g = 0.06 + 0.2 * s.dice.one()
+        let (pan, _) = s.away()
+        s.play(DRIP, g * caved, 1.0, pan, .World, 0.0)
+    }
+    s.land = .Some(move land)
+}
+/// Somewhere around you: a side, and how dull it is.
+fn Sound.away(mut s: Sound) -> (f64, f64) { let pan = s.dice.one() * 1.8 - 0.9; (pan, 2500.0 + s.dice.one() * 6000.0) }
+
+/// Motor, gears and steering. A tank has a motor for each side, which run against each other when it turns on the spot.
+fn Sound.works(mut s: Sound, c: Truck, turns: f64, pull: f64, dt: f64) {
+    let t = s.time()
+    let speed = std.f64.abs(turns)
+    let gear = if c.gear == 0.0 { 1.0 } else { c.gear }
+    let rpm = speed / (c.free * gear)
+    let push = least(std.f64.abs(c.throttle), 1.0)
+    let high = smooth(0.14, 0.42, rpm)
+    let drive = (0.16 + 0.5 * power(pull, 0.7) + 0.22 * rpm) * smooth(0.0, 0.03, rpm) * (if c.shift_t > 0.0 { 0.4 } else { 1.0 })
+    // Brushes and cheap gears never run quite evenly.
+    s.uneven += (s.dice.one() * 2.0 - 1.0 - s.uneven) * least(1.0, dt * 14.0)
+    let spin = rpm * (1.0 + 0.035 * s.uneven)
+    s.desk.loops[LOW].rate.aim(clamp(spin * 400.0 / 60.0, 0.02, 4.0), 0.02)
+    s.desk.loops[HIGH].rate.aim(clamp(spin, 0.05, 2.4), 0.02)
+    s.desk.loops[LOW].gain.aim(drive * (1.0 - high) * 1.1, 0.03)
+    s.desk.loops[HIGH].gain.aim(drive * high * 0.62, 0.03)
+    s.desk.motor.aim(clamp(1500.0 + 3800.0 * rpm + 5200.0 * pull, 800.0, 13000.0), 0.04)
+    s.desk.loops[GEARS].rate.aim(clamp(speed / 50.0, 0.03, 3.0), 0.02)
+    s.desk.loops[GEARS].gain.aim(smooth(0.3, 6.0, speed) * (0.1 + 0.16 * pull + 0.0012 * speed), 0.03)
+    // A motor that is held still sings with its controller.
+    s.desk.loops[HUM].gain.aim(if push > 0.02 { 0.012 * pull + 0.05 * pull * (1.0 - smooth(0.01, 0.12, rpm)) } else { 0.0 }, 0.03)
+    let turned = if c.tracks { 0.0 } else { std.f64.abs(c.steer - s.was.steer) / most(dt, 0.004) }
+    s.was.steer = c.steer
+    s.desk.loops[SERVO].rate.aim(0.7 + 0.12 * least(turned, 6.0), 0.02)
+    s.desk.loops[SERVO].gain.aim(smooth(0.05, 1.2, turned) * 0.1, 0.02)
+    let way: f64 = if speed <= 0.4 { 0.0 } else if turns > 0.0 { 1.0 } else { -1.0 }
+    if way != 0.0 && way != s.was.turn {
+        if s.was.turn != 0.0 && t - s.was.lash > 0.6 { s.play(LASH, (0.12 + 0.1 * pull) * s.engine, 1.0, 0.0, .Truck, 0.0); s.was.lash = t }
+        s.was.turn = way
+    }
+    if push < 0.02 && s.was.throttle >= 0.02 && speed > 3.0 && t - s.was.lash > 0.6 { s.play(LASH, least(0.05 + speed * 0.004, 0.2) * s.engine, 1.0, 0.0, .Truck, 0.0); s.was.lash = t }
+    s.was.throttle = push
+    if gear != s.was.gear {
+        if s.was.gear != 0.0 { s.play(SHIFT, 0.36, if gear > s.was.gear { 1.12 } else { 0.92 }, 0.0, .Truck, 0.0) }
+        s.was.gear = gear
+    }
+}
+
+fn Sound.tyres(mut s: Sound, c: Truck, turns: f64, wheels: [Wheel], dt: f64) {
+    let (qx, qy, qz, qw) = (c.quat[0], c.quat[1], c.quat[2], c.quat[3])
+    let along = dot(c.vel, [-2.0 * (qx * qz + qw * qy), -2.0 * (qy * qz - qw * qx), -(1.0 - 2.0 * (qx * qx + qy * qy))])
+    let slip = if c.tracks { (std.f64.abs(c.wheel_l * c.tyre - along + c.omega[1] * 0.05) + std.f64.abs(c.wheel_r * c.tyre - along - c.omega[1] * 0.05)) / 2.0 } else { std.f64.abs(turns * c.tyre - along) }
+    let (speed, rolled) = (long(c.vel), std.f64.abs(along))
+    let beds: [f64; 9] = [0.0; 9]
+    let (hard, puffs) = (0.0f64, 7u64)
+    let fresh = c.rescues != s.was.rescues
+    if fresh {
+        if c.rescues > s.was.rescues { s.play(LIFTED, 0.28, 1.0, 0.0, .Truck, 0.0) }
+        s.was.rescues = c.rescues
+        s.was.on = [0; 4]
+    }
+    for i in 0..std.num.min(wheels.len(), 4) {
+        let w = wheels[i]
+        let falling = if !s.was.seen[i] || fresh { 0.0 } else { (s.was.y[i] - w.at[1]) / most(dt, 0.004) }
+        s.was.y[i] = w.at[1]
+        s.was.seen[i] = true
+        let k = if w.under == 0 && w.thin { WOOD } else { w.under }
+        let g = ground(k)
+        let side: f64 = if i % 2 == 1 { -0.15 } else { 0.15 }
+        if !w.on { s.was.fall[i] = most(s.was.fall[i] * std.f64.exp(-dt * 8.0), falling); s.was.on[i] = UP; continue }
+        // Comes down after it hung in the air.
+        if s.was.on[i] == UP {
+            let v = most(s.was.fall[i], falling)
+            s.was.fall[i] = 0.0
+            if v > 0.1 {
+                let q = clamp((v - 0.05) * 0.75, 0.0, 0.9)
+                s.play(THUD, q * (if is_soft(k) { 0.7 } else { 1.0 }), 1.0, side, .Truck, if is_soft(k) { 500.0 } else { 0.0 })
+                if g.bits != NONE { s.play(g.bits, q * (if k == 4 { 1.0 } else { 0.6 }), 1.0, side, .Truck, 0.0) }
+                if v > 0.5 { s.play(SHOCK, q * 0.5, 1.0, 0.0, .Truck, 0.0) }
+            }
+        }
+        s.was.on[i] = DOWN
+        beds[g.bed] += g.bed_gain / 4.0
+        if k == 0 || k == 5 || k == WOOD { hard += 1.0 }
+        if g.bits == NONE { continue }
+        s.was.spill[i] += (rolled * g.roll + slip * g.slip) * dt
+        while s.was.spill[i] > 1.0 {
+            s.was.spill[i] -= 0.6 + s.dice.one() * 0.8
+            if puffs == 0 { s.was.spill[i] = 0.0; break }
+            puffs -= 1
+            let r = s.dice.one()
+            s.play(g.bits, g.loud * (0.15 + 0.85 * r * r) * clamp(0.3 + rolled * 0.8 + slip * 0.5, 0.0, 1.3), 0.9 + 0.25 * least(speed, 1.0), side, .Truck, 0.0)
+        }
+    }
+    let pace = rolled + slip * 0.55
+    for k in 0..BEDS {
+        s.desk.loops[BED + k].gain.aim(beds[k] * least(power(pace, 0.8), 1.5), 0.04)
+        s.desk.loops[BED + k].rate.aim(if k == ROAD { clamp(rolled, 0.12, 2.5) } else { 0.6 + 0.35 * least(pace, 2.0) }, 0.05)
+    }
+    s.desk.loops[SCRUB].gain.aim(hard / 4.0 * smooth(0.12, 0.9, slip) * 0.34, 0.03)
+    s.desk.loops[SCRUB].rate.aim(0.75 + 0.3 * least(slip, 1.6), 0.05)
+}
+
+/// Knocks, scrapes, and the battery.
+fn Sound.knocks(mut s: Sound, c: Truck) {
+    let t = s.time()
+    let (qx, qz) = (c.quat[0], c.quat[2])
+    let dull: f64 = if c.ground_kind == 1.0 || c.ground_kind == 2.0 || c.ground_kind == 6.0 { 700.0 } else { 2600.0 }
+    let hit = c.scrape
+    if hit > 0.1 && hit > s.was.scrape * 1.4 + 0.02 && t - s.was.hit > 0.14 {
+        s.was.hit = t
+        let g = clamp(hit * 0.7, 0.04, 0.95)
+        let tipped = 1.0 - 2.0 * (qx * qx + qz * qz) < 0.55
+        let kind = if tipped || s.dice.one() < 0.8 { SHELL } else { METAL }
+        s.play(kind, g * (if tipped { 1.0 } else { 0.6 }), 1.0, 0.0, .Truck, dull)
+        if hit > 0.5 { s.play(THUD, g * 0.6, 1.0, 0.0, .Truck, 0.0) }
+    }
+    s.was.scrape = hit
+    s.desk.loops[DRAG].gain.aim(smooth(0.03, 0.5, hit) * (if dull < 1000.0 { 0.06 } else { 0.17 }), 0.02)
+    s.desk.loops[DRAG].rate.aim(0.7 + 0.4 * least(hit, 1.4), 0.04)
+    let axles: [[f64; 2]; 2] = [[c.front_y, c.front_vy], [c.rear_y, c.rear_vy]]
+    for k in 0..2u64 {
+        let (y, v) = (std.f64.abs(axles[k][0]), std.f64.abs(axles[k][1]))
+        if y > c.travel * 0.98 && s.was.axle[k] <= c.travel * 0.98 && v > 0.05 && t - s.was.bump > 0.08 { s.play(SHOCK, clamp(v * 0.7, 0.05, 0.5), 1.0, 0.0, .Truck, 0.0); s.was.bump = t }
+        s.was.axle[k] = y
+    }
+    if c.bump > 0.06 && t - s.was.met > 0.12 {
+        s.was.met = t
+        let g = clamp(c.bump * 0.6, 0.05, 0.9)
+        s.play(SHELL, g, 1.0, 0.0, .Truck, 3200.0)
+        if c.bump > 0.6 { s.play(THUD, g * 0.5, 1.0, 0.0, .Truck, 0.0) }
+    }
+    // The controller complains when the battery runs low.
+    if c.volts < 3.45 * c.cells && c.volts > 1.0 && t > s.beep {
+        s.beep = t + 9.0
+        for i in 0..3u64 { s.tone(2350.0, i.to_f64() * 0.17, 0.12, 0.05, .Truck, true) }
+    }
+}
+
+/// The trucks of the others: a motor, its gears and the ground under it, each from where it is. Give everyone who is
+/// there; who is missing falls silent.
+pub fn Sound.others(mut s: Sound, list: [Other], ear: Ear, paused: bool) {
+    if !s.ready { return }
+    for i in 0..s.desk.cars.len() { s.desk.cars[i].gone = true }
+    for o in list {
+        let off = less(o.pos, ear.at)
+        let d = long(off)
+        if d > 9.0 { continue }
+        let g = ground(o.kind)
+        let i: u64 = 0
+        while i < s.desk.cars.len() && s.desk.cars[i].id != o.id { i += 1 }
+        if i == s.desk.cars.len() {
+            let (a, b, c) = (s.desk.anywhere(HIGH, mut s.dice), s.desk.anywhere(GEARS, mut s.dice), s.desk.anywhere(BED + g.bed, mut s.dice))
+            s.desk.cars.push(Car { id: o.id, motor: Loop { clip: HIGH, at: a }, gears: Loop { clip: GEARS, at: b }, bed: Loop { clip: BED + g.bed, at: c }, kind: g.bed, f: Filter.new(Coefs.low(350.0, 1.0)) })
+        }
+        let c = s.desk.cars[i]
+        c.gone = false
+        if c.kind != g.bed {
+            // Two changes within one step: the first one has not been heard yet.
+            if !c.turned { c.was = c.bed; c.turned = true }
+            c.bed = Loop { clip: BED + g.bed, at: s.desk.anywhere(BED + g.bed, mut s.dice) }
+            c.kind = g.bed
+        }
+        let far = d / 5.0
+        c.air.aim((if paused { 0.35 } else { 0.9 }) * least(1.0 / most(d, 0.4), 1.6) / (1.0 + far * far * far), 0.05)
+        c.low.aim(13000.0 / (1.0 + d * 0.5), 0.05)
+        c.pan.aim(clamp(dot(off, ear.right) / most(d, 0.3) * 0.85, -0.85, 0.85), 0.05)
+        c.motor.rate.aim(clamp(o.motor, 0.05, 2.4), 0.05)
+        c.motor.gain.aim(s.engine * 0.13 * smooth(0.0, 0.08, o.motor) * (0.5 + 0.5 * o.motor), 0.05)
+        c.gears.rate.aim(clamp(o.wheel / 50.0, 0.03, 3.0), 0.05)
+        c.gears.gain.aim(s.engine * smooth(0.3, 6.0, o.wheel) * 0.05, 0.05)
+        c.bed.gain.aim((if o.kind > WOOD { 0.2 } else { g.bed_gain }) * least(power(o.speed, 0.8), 1.5), 0.05)
+        c.bed.rate.aim(0.6 + 0.35 * least(o.speed, 2.0), 0.05)
+        s.desk.cars[i] = c
+    }
+}

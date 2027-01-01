@@ -1,0 +1,17 @@
+/// The wire for `net` on a computer: a WebSocket on a thread of its own. The workspace has to grant what `http` passes on:
+///   grants: [
+///       Grant { via: ["http", "schedule"], caps: [.Clock] }
+///       Grant { via: ["http", "tls"], caps: [.Fs] }
+///       Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+///   ]
+Package {
+    name: "wire"
+    src: "src"
+    entry: "wire.meet.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    deps: [
+        Dep { name: "net", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi { symbols: ["getaddrinfo", "freeaddrinfo", "getnameinfo", "memcpy", "strlen", "opendir", "readdir", "closedir"] }
+}

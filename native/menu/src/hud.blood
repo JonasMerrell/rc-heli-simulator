@@ -1,0 +1,260 @@
+/// What stands on the screen while you drive: a few words at the top, how the truck does, the sticks, the motor's speed and
+/// the buttons, with the key or button that does the same next to each.
+namespace menu
+
+fn Menu.touched(m: Menu) -> bool { m.sticks.source == .Touch }
+fn shaded(size: f64, bold: bool) -> Type { Type { size, bold, even: true, shade: true } }
+
+/// What there is to say about the truck; a note comes first.
+fn Menu.watch_ride(mut m: Menu) -> str {
+    let r = m.ride
+    if m.clock < m.hint_until { return m.hint.clone() }
+    if r.volts / r.cells < 3.45 { return "Battery low" }
+    if r.rolled > 0.6 { return if m.coarse { "It is on its side. Tap Pick up." } else { "It is on its side. Press Space to pick it up." } }
+    if r.tipping { return "About to tip: steer downhill" }
+    if m.spin > 1.0 { return "${if r.tracked { "The tracks are" } else { "The wheels are" }} just spinning. Back up and try another line." }
+    ""
+}
+fn one_place(v: f64) -> str { std.text.fmt_f64_fixed(v, 1) }
+fn degrees(s: f64) -> str { "${std.f64.floor(std.f64.abs(std.f64.asin(within(s, -1.0, 1.0))) * 180.0 / std.f64.PI + 0.5).to_i64()}°" }
+
+fn Menu.draw_hud(mut m: Menu) {
+    let touch = m.touched()
+    let narrow = m.w <= 700.0
+    let low = m.h <= 500.0 && touch
+    let size: f64 = if touch { 16.0 } else { 20.0 }
+    let line = unit(size * 1.4)
+    // The longest words there are take about this much.
+    let longest = size * 27.5
+    let speed_y: f64 = 146.0 + m.safe.top
+    m.bar_low = 0.0
+    m.bar_left = 1.0e9
+    if touch || !m.cfg.is("buttons", "no") { m.draw_buttons(touch, narrow) }
+    // The words at the top: under the buttons of a touch screen, or beside them where it is low.
+    let w = if touch { m.w - 32.0 } else { std.f64.min(600.0, m.w - 32.0) }
+    let y = if touch { std.f64.max(62.0 + m.safe.top, m.bar_low + 8.0) } else { 18.0 }
+    let x = (m.w - w) / 2.0
+    if low {
+        x = std.f64.max(16.0, m.safe.left)
+        y = 10.0
+        w = std.f64.min(m.w - 370.0, m.bar_left - x - 10.0)
+        // No room there: between the sticks.
+        if w < 170.0 { let side = std.f64.max(14.0, m.safe.left) + 200.0; x = side; w = std.f64.max(m.w - side - std.f64.max(14.0, m.safe.right) - 200.0, 100.0); y = m.bar_low + 8.0 }
+    }
+    let most = if w > longest { line } else { (std.f64.floor(longest / w) + if w < 250.0 { 2.0 } else { 1.0 }) * line }
+    if touch && !low { speed_y = std.f64.max(speed_y, y + most + 4.0) }
+    m.taken.push(box_of(x, y, w, most))
+    let words = m.watch_ride()
+    if m.saying != words { m.saying = words.clone() }
+    if words.len() > 0 {
+        let t = Type { size, bold: true, shade: true }
+        let parts = m.paint.wrap(words, t, w)
+        let base = m.base(size, unit(size * 1.4))
+        for i in 0..parts.len() { let _ = m.paint.text(words[parts[i].from..parts[i].to], if low { x } else { x + (w - parts[i].wide) / 2.0 }, y + i.to_f64() * unit(size * 1.4) + base, t, ink(INK)) }
+    }
+    if m.cfg.is("data", "yes") && !(touch && m.h <= 500.0) { m.draw_data(touch, narrow, speed_y + 4.0) }
+    if !touch && !m.coarse && m.w > 500.0 { m.draw_sticks(narrow) }
+    if touch || !m.cfg.is("buttons", "no") { m.draw_speed(touch, narrow, speed_y) }
+    if touch { m.draw_gimbals() }
+}
+fn Menu.draw_data(mut m: Menu, touch: bool, narrow: bool, low: f64) {
+    let size: f64 = if touch || narrow { 15.0 } else { 17.0 }
+    let r = m.ride
+    let cell = r.volts / r.cells
+    let ground = m.ground.clone()
+    if ground.len() > 0 && ground.byte(0) >= 97 && ground.byte(0) <= 122 { let up = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"; let k = (ground.byte(0) - 97).to_u64(); ground = "${up[k..k + 1]}${ground[1..ground.len()]}" }
+    let names: [str; 5] = ["Speed", "Battery", if r.nose < 0.0 { "Nose down" } else { "Nose up" }, "Side lean", "Ground"]
+    let values: [str; 5] = ["${one_place(r.speed)} km/h", "${one_place(r.volts)} V", degrees(r.nose), degrees(r.side), move ground]
+    let lh = unit(size * 1.4)
+    let x = if touch { 14.0 } else { 22.0f64 }
+    let y = if touch { low } else { m.h - (if narrow { 130.0 } else { 20.0 }) - lh * 5.0 - 4.0 }
+    let first: f64 = 0.0
+    for n in names { first = std.f64.max(first, m.paint.wide(n, shaded(size, false))) }
+    // Where the buttons need the whole width it stands above them.
+    if !touch && !narrow && m.bar_left < x + first + 12.0 + size * 4.0 { y = m.bar_top - (lh + 1.0) * 5.0 - 6.0 }
+    let base = m.base(size, lh)
+    m.taken.push(box_of(x, y, first + 12.0 + size * 5.0, (lh + 1.0) * 5.0))
+    for i in 0..5u64 {
+        let top = y + i.to_f64() * (lh + 1.0)
+        let _ = m.paint.text(names[i], x, top + base, shaded(size, false), ink_a(INK, 0.85))
+        let c = if i == 1 && cell < 3.45 { 0xff5a47 } else if i == 1 && cell < 3.6 { 0xffb020 } else { INK }
+        let _ = m.paint.text(values[i], x + first + 12.0, top + base, shaded(size, true), ink(c))
+    }
+}
+/// Throttle on the left, steering on the right.
+fn Menu.draw_sticks(mut m: Menu, narrow: bool) {
+    let k: f64 = if narrow { 160.0 / 440.0 } else { 0.5 }
+    let w = 440.0 * k
+    let x = if narrow { 12.0 } else if m.w <= 1350.0 { m.w * 0.36 - w / 2.0 } else { m.w * 0.4 - w / 2.0 }
+    let y = m.h - (if narrow { 90.0 } else if m.w <= 1350.0 { 76.0 + 105.0 } else { 119.0 })
+    m.taken.push(box_of(x, y, w, m.h - y))
+    let ky = if narrow { 76.0 / 210.0 } else { 0.5 }
+    let t = Turn { d: ky, ..m.paint.on_dots(x, y, k) }
+    for i in 0..2u64 {
+        let x0 = 10.0 + i.to_f64() * 220.0
+        m.paint.tile(box_of(x0, 10.0, 190.0, 190.0), 22.0, t, 0.0, ink_a(0x121714, 0.55))
+        m.paint.svg("M${x0 + 15.0} 105H${x0 + 175.0}M${x0 + 95.0} 185V25", t, 2.0, false, white(0.22))
+        let (a, b) = if i == 0 { (0.0f64, m.last.drive) } else { (m.last.steer, 0.0f64) }
+        m.paint.disc(x0 + 95.0 + a * 80.0, 105.0 - b * 80.0, 13.0, t, 0.0, ink(INK))
+    }
+}
+
+/// What does this action on what you drive with: pictures of buttons or the name of a key.
+fn Menu.bound(m: Menu) -> Option<Binds> {
+    if m.sticks.source != .Radio { return .None }
+    let .Some(i) = m.active else { return .None }
+    let known = m.sticks.known(m.pads[i])
+    let own = m.cfg.is("pad", "own")
+    let map = m.mapper.map(m.pads[i], own, known)
+    if map.is_some() { return map }
+    if m.pads[i].standard && !known { let l = m.cfg.str_or("pad", "sticks"); return .Some(Binds.ready(l)) }
+    .None
+}
+fn key_for(n: u64) -> str { if n == GEAR { "G" } else if n == LIGHTS { "L" } else if n == VIEW { "C" } else if n == LIFT { "Space" } else if n == RESTART { "R" } else { "Esc" } }
+
+fn Menu.draw_speed(mut m: Menu, touch: bool, narrow: bool, low: f64) {
+    let w: f64 = if touch { if m.w <= 340.0 { 146.0 } else if m.w <= 500.0 { 180.0 } else { 210.0 } } else if narrow { 210.0 } else { 300.0 }
+    let right = if touch { std.f64.max(14.0, m.safe.right) } else if narrow { 12.0 } else { 20.0f64 }
+    // On a low screen it stands beside the second line of buttons, if there is one.
+    if touch && m.h <= 500.0 && m.bar_low > m.safe.top + 64.0 { right = m.w - m.bar_end + 10.0 }
+    let y = if touch { if m.h <= 500.0 { m.safe.top + 64.0 } else { low } } else { m.h - 28.0 - if narrow { 162.0 } else { 70.0f64 } }
+    let x = m.w - right - w
+    m.taken.push(box_of(x, y, w, 28.0))
+    let base = m.base(17.0, 23.796875)
+    let t = Type { size: 17.0, bold: true, shade: true }
+    let end = x + w
+    x += m.paint.text("Speed", x, y + 2.1 + base, t, ink(INK)) + 10.0
+    // Slower and faster: both ways of one D-pad become one picture.
+    if !m.cfg.is("buttons", "plain") {
+        let iy = y + 3.5
+        if m.sticks.source == .Keyboard { m.paint.key("[", 3.5, x, iy); m.paint.key("]", 3.5, x + 24.0, iy); x += 55.0 }
+        else if m.bound() is .Some(b) && m.active is .Some(i) {
+            let one: Option<Push> = if b.lists[SLOWER].len() > 0 { .Some(b.lists[SLOWER][0]) } else { .None }
+            let two: Option<Push> = if b.lists[FASTER].len() > 0 { .Some(b.lists[FASTER][0]) } else { .None }
+            let standard = m.pads[i].standard
+            let id = m.pads[i].id.clone()
+            if arm_of(one, standard) is .Some(a) && arm_of(two, standard) is .Some(c) && a != c { let lit: [bool; 4] = [false; 4]; lit[a] = true; lit[c] = true; m.paint.cross(lit, x, iy); x += 31.0 }
+            else {
+                let any = false
+                if one is .Some(p) { m.paint.icon(p, standard, id, x, iy); x += icon_width(p, standard, id) + 3.0; any = true }
+                if two is .Some(p) { m.paint.icon(p, standard, id, x, iy); x += icon_width(p, standard, id) + 3.0; any = true }
+                if any { x += 7.0 }
+            }
+        }
+    }
+    let b = box_of(x, y, end - 54.0 - x, 28.0)
+    m.slider(.Speed, b, b, .Drive)
+    let v = "${m.cfg.str_or("speed", "")}%"
+    let e = Type { even: true, ..t }
+    let vw = m.paint.wide(v, e)
+    let _ = m.paint.text(v, end - vw, y + 2.1 + base, e, ink(INK))
+}
+fn Menu.draw_buttons(mut m: Menu, touch: bool, narrow: bool) {
+    let (gap, pad) = if touch { (8.0f64, 14.0f64) } else { (6.0f64, 11.0f64) }
+    let icons = !m.cfg.is("buttons", "plain")
+    let bound = m.bound()
+    let keys = m.sticks.source == .Keyboard
+    let (standard, id) = if m.active is .Some(i) { (m.pads[i].standard, m.pads[i].id.clone()) } else { (false, "") }
+    let high = m.cfg.is("gear", "high")
+    let all: [(What, str, u64); 6] = [(What.Gear, if high { "High gear" } else { "Low gear" }, GEAR), (What.Lamps, "Lights", LIGHTS), (What.View, "View", VIEW), (What.Lift, "Pick up", LIFT), (What.Reset, "Restart", RESTART), (What.Menu, "Menu", MENU)]
+    // How wide each one is: the first is the one that fills the screen.
+    let wide: Vec<f64> = []
+    let pics: Vec<f64> = []
+    if m.can_fill { wide.push(50.0); pics.push(0.0) }
+    for a in all {
+        let bold = (a.0 == .Gear && high) || (a.0 == .Lamps && m.ride.lamps)
+        let pic = if !icons { 0.0 } else if keys { key_width(key_for(a.2)) } else if bound is .Some(b) && b.lists[a.2].len() > 0 { icon_width(b.lists[a.2][0], standard, id) } else { 0.0 }
+        let w = m.paint.wide(a.1, Type { size: 17.0, bold }) + pad * 2.0 + 2.0 + if pic > 0.0 { pic + 7.0 } else { 0.0 }
+        if a.0 == .Gear { w = std.f64.max(w, 92.0) }
+        wide.push(w)
+        pics.push(pic)
+    }
+    let most = if touch { m.w - 28.0 } else if m.w <= 500.0 { m.w - 24.0 } else if narrow { m.w - 196.0 } else { m.w }
+    let right = m.w - if touch { std.f64.max(14.0, m.safe.right) } else if narrow { 12.0 } else { 20.0f64 }
+    let lines: Vec<(u64, f64)> = []
+    let w = -gap
+    for i in 0..wide.len() { if w > 0.0 && w + gap + wide[i] > most + 0.02 { lines.push((i, w)); w = -gap }; w += gap + wide[i] }
+    lines.push((wide.len(), w))
+    let tall = lines.len().to_f64() * (41.8 + gap) - gap
+    let y = if touch { std.f64.max(14.0, m.safe.top) } else { m.h - tall - if narrow { 14.0 } else { 20.0f64 } }
+    let i: u64 = 0
+    let base = m.base(17.0, 23.796875)
+    let widest: f64 = 0.0
+    for l in lines { widest = std.f64.max(widest, l.1) }
+    m.bar_low = y + tall
+    m.bar_top = y
+    m.bar_left = right - widest
+    m.bar_end = right - lines[lines.len() - 1].1
+    for k in 0..lines.len() { m.taken.push(box_of(right - lines[k].1, y + k.to_f64() * (41.8 + gap), lines[k].1, 41.8)) }
+    for l in lines {
+        let x = right - l.1
+        while i < l.0 {
+            let b = box_of(x, y, wide[i], 41.8)
+            let k = if m.can_fill { i.to_i64() - 1 } else { i.to_i64() }
+            x += wide[i] + gap
+            if k < 0 {
+                let what = What.Full { small: true }
+                m.dark_plate(b, ink_a(0x121714, 0.65), hairline())
+                m.item(what, .Button, b, b, .Drive, false)
+                m.paint.full_icon(m.fills, b.x + 15.0, b.y + 10.9, ink(INK))
+                i += 1
+                continue
+            }
+            let a = all[k.to_u64()]
+            let what = a.0
+            let (fill, words, bold) = if what == .Gear && high { (ink(GREEN), ink(ON_GREEN), true) } else if what == .Lamps && m.ride.lamps { (ink(0xffd98a), ink(0x1d1503), true) } else { (ink_a(0x121714, 0.65), ink(INK), false) }
+            m.dark_plate(b, fill, if bold { fill } else { hairline() })
+            m.item(what, .Button, b, b, .Drive, false)
+            let t = Type { size: 17.0, bold }
+            let tw = m.paint.wide(a.1, t)
+            let at = b.x + (b.w - tw - if pics[i] > 0.0 { pics[i] + 7.0 } else { 0.0 }) / 2.0
+            if pics[i] > 0.0 {
+                if keys { m.paint.key(key_for(a.2), 3.5, at, b.y + 10.4) } else if bound is .Some(q) { m.paint.icon(q.lists[a.2][0], standard, id, at, b.y + 10.4) }
+                at += pics[i] + 7.0
+            }
+            let _ = m.paint.text(a.1, at, b.y + 9.0 + base, t, words)
+            i += 1
+        }
+        y += 41.8 + gap
+    }
+}
+fn Menu.dark_plate(mut m: Menu, b: Box, fill: Ink, edge: Ink) { m.paint.round(b, 6.0, 0.0, fill, 0); m.paint.round(b, 6.0, 1.0, edge, 0) }
+fn Menu.draw_gimbals(mut m: Menu) {
+    let s = if m.h <= 500.0 { 190.0 } else { std.f64.min(m.w * 0.42, 210.0) }
+    let y = m.h - 14.0 - s
+    let left = box_of(std.f64.max(14.0, m.safe.left), y, s, s)
+    let right = box_of(m.w - std.f64.max(14.0, m.safe.right) - s, y, s, s)
+    for q in [(What.StickLeft, left), (What.StickRight, right)] {
+        let b = q.1
+        m.item(q.0, .Button, b, b, .Drive, false)
+        m.taken.push(b)
+        m.paint.round(b, 14.0, 0.0, ink_a(0x121714, 0.35), 0)
+        m.paint.round(b, 14.0, 1.0, white(0.35), 0)
+        let (x, y) = if q.0 == .StickLeft { (0.5f64, 0.5 - m.last.drive * 0.4) } else { (0.5 + m.last.steer * 0.4, 0.5f64) }
+        m.paint.disc(b.x + 1.0 + (b.w - 2.0) * x, b.y + 1.0 + (b.h - 2.0) * y, 27.0, Turn {}, 0.0, ink_a(INK, 0.8))
+    }
+}
+fn Menu.draw_tag(mut m: Menu, i: u64) {
+    let (x, y, id, off, fade) = (m.tags[i].x, m.tags[i].y, m.tags[i].id, m.tags[i].off, m.tags[i].fade)
+    let (name, more) = (m.tags[i].name.clone(), m.tags[i].more.clone())
+    let a = m.paint.wide(name, heavy(16.0))
+    let b = if more.len() > 0 { m.paint.wide(more, plain(14.0)) + 6.0 } else { 0.0 }
+    // The name is set in lines 1.3 times its size, over a line in the player's own colour.
+    let (w, h) = (a + b + 16.0, 25.8f64)
+    let q = box_of(x - w / 2.0, y - h, w, h)
+    // The FPS stay readable: a name goes under them.
+    let p = m.pace_at
+    if p.w > 0.0 && q.x < p.right() && q.right() > p.x && q.y < p.bottom() && q.bottom() > p.y { q.y = p.bottom() + 4.0 }
+    m.paint.fade = fade
+    let c = colour_of(id)
+    m.paint.clip(box_of(q.x, q.y, w, h - 2.0))
+    m.paint.round(q, 6.0, 0.0, ink_a(0x101411, if off { 0.4 } else { 0.62 }), 0)
+    m.paint.unclip()
+    m.paint.clip(box_of(q.x, q.bottom() - 2.0, w, 2.0))
+    m.paint.round(q, 6.0, 0.0, c, 0)
+    m.paint.unclip()
+    let base = m.base(16.0, 20.8)
+    let _ = m.paint.text(name, q.x + 8.0, q.y + 1.0 + base, heavy(16.0), ink(INK))
+    if b > 0.0 { let _ = m.paint.text(more, q.x + 14.0 + a, q.y + 1.0 + base, plain(14.0), ink(0xd5dbcf)) }
+    m.paint.fade = 1.0
+}

@@ -1,0 +1,231 @@
+/// The settings, kept in the browser's own words, and the data others give the menu to show.
+namespace menu
+
+/// Where the browser version keeps things; the desktop version uses the same names for its files.
+pub const KEPT_SETTINGS: str = "crawler.settings"
+pub const KEPT_BUTTONS: str = "crawler.buttons"
+pub const KEPT_RADIO: str = "crawler.radio"
+/// Read for the radio when there is nothing under KEPT_RADIO yet: the flight simulator keeps its own there.
+pub const KEPT_RADIO_BEFORE: str = "s1sim.radio"
+
+/// Everything the player can set, as the game wants it.
+pub struct Settings {
+    map: str, truck: str, steer_max: f64, expo: f64, grip: f64, high_gear: bool, speed: f64, endless: bool,
+    name: str, room: str, server: str, online: bool,
+    /// pilot, chase or fpv
+    cam: str,
+    fpv_tilt: f64, fpv_wide: f64,
+    /// auto, wide or close
+    zoom: str,
+    /// auto, on or off
+    lamps: str,
+    /// high, medium, low or own; `pic` says what that means
+    detail: str, pic: Graphics,
+    /// the most pictures a second, 0 for as many as the screen shows
+    limit: f64,
+    data: bool, volume: f64, engine: f64, around: f64
+}
+
+/// How the picture is made: what one of the ready-made qualities stands for, or the player's own choice.
+@derive(Copy, Eq) pub struct Graphics {
+    /// how many triangles things are made of: 2 all, 1 fewer, 0 fewest
+    shapes: u64,
+    /// plants and small stones: 2 all, 1 fewer, 0 few
+    plants: u64,
+    /// share of the screen's own dots that is drawn, 0.5 to 1, and how many dots a unit of the page has at most
+    scale: f64, most: f64,
+    /// is it drawn less sharp while the computer is too slow?
+    auto: bool,
+    /// smooth edges: 4, 2 or 0
+    smooth: i32,
+    /// 3 high, 2 medium, 1 low, 0 off
+    shadows: u64,
+    /// 2 high, 1 medium, 0 low
+    water: u64,
+    /// splashes and dust: 2 all, 1 fewer, 0 few
+    splash: u64,
+    corners: bool, glow: bool, mirror: bool, haze: bool, film: bool
+}
+/// How fast it runs, for the display that Graphics turns on.
+@derive(Copy) pub struct Speed {
+    fps: f64 = 0.0,
+    /// pictures a second of the slowest one in a hundred
+    low: f64 = 0.0,
+    /// the processor's time for a picture
+    ms: f64 = 0.0,
+    triangles: u64 = 0, draws: u64 = 0,
+    /// the dots that are really drawn
+    w: i32 = 0, h: i32 = 0
+}
+
+/// The settings that a ready-made quality stands for, as they are kept.
+const OWN: [str; 13] = ["gShapes", "gPlants", "gScale", "gAuto", "gSmooth", "gShadows", "gWater", "gSplash", "gCorners", "gGlow", "gMirror", "gHaze", "gFilm"]
+fn is_own(key: str) -> bool { for k in OWN { if k == key { return true } }; false }
+/// The ready-made qualities; `detail` high for anything unknown.
+fn ready_made(detail: str) -> Graphics {
+    let high = Graphics { shapes: 2, plants: 2, scale: 1.0, most: 2.0, auto: true, smooth: 4, shadows: 3, water: 2, splash: 2, corners: true, glow: true, mirror: true, haze: true, film: true }
+    if detail == "medium" { Graphics { shapes: 1, plants: 1, most: 1.5, water: 1, splash: 1, mirror: false, haze: false, ..high } }
+    else if detail == "low" { Graphics { shapes: 0, plants: 0, scale: 1.0, most: 1.0, auto: false, smooth: 4, shadows: 2, water: 0, splash: 0, corners: false, glow: false, mirror: false, haze: false, film: false } }
+    else { high }
+}
+fn which(c: Json, key: str, words: [str], or: u64) -> u64 { for i in 0..words.len() { if c.is(key, words[i]) { return i } }; or }
+fn yes_or(c: Json, key: str, or: bool) -> bool { if c.is(key, "yes") { true } else if c.is(key, "no") { false } else { or } }
+/// What is in force. What the player's own choice does not say is as in high.
+fn graphics_of(c: Json) -> Graphics {
+    if !c.is("detail", "own") { return ready_made(c.str_or("detail", "high")) }
+    let h = ready_made("high")
+    let smooth = c.num_or("gSmooth", 4.0)
+    Graphics {
+        shapes: which(c, "gShapes", ["fewest", "reduced", "full"], h.shapes), plants: which(c, "gPlants", ["few", "fewer", "all"], h.plants),
+        scale: within(c.num_or("gScale", 100.0), 50.0, 100.0) / 100.0, most: h.most, auto: yes_or(c, "gAuto", h.auto), smooth: if smooth == 0.0 { 0 } else if smooth == 2.0 { 2 } else { 4 },
+        shadows: which(c, "gShadows", ["off", "low", "medium", "high"], h.shadows), water: which(c, "gWater", ["low", "medium", "high"], h.water), splash: which(c, "gSplash", ["few", "fewer", "all"], h.splash),
+        corners: yes_or(c, "gCorners", h.corners), glow: yes_or(c, "gGlow", h.glow), mirror: yes_or(c, "gMirror", h.mirror), haze: yes_or(c, "gHaze", h.haze), film: yes_or(c, "gFilm", h.film)
+    }
+}
+
+fn yes(on: bool) -> str { if on { "yes" } else { "no" } }
+/// What one of the rows says for these, in the words it is kept in.
+fn word_of(g: Graphics, key: str) -> str {
+    match key {
+        "gShapes" => ["fewest", "reduced", "full"][g.shapes].clone(), "gPlants" => ["few", "fewer", "all"][g.plants].clone(), "gSmooth" => "${g.smooth}",
+        "gShadows" => ["off", "low", "medium", "high"][g.shadows].clone(), "gWater" => ["low", "medium", "high"][g.water].clone(), "gSplash" => ["few", "fewer", "all"][g.splash].clone(),
+        "gScale" => num_text(std.f64.floor(g.scale * 100.0 + 0.5)), "gAuto" => yes(g.auto), "gCorners" => yes(g.corners), "gGlow" => yes(g.glow), "gMirror" => yes(g.mirror), "gHaze" => yes(g.haze), _ => yes(g.film)
+    }
+}
+
+fn starting_settings() -> str {
+    r#"{"map":"rocks","truck":"pickup","builds":{},"steerMax":35,"cexpo":40,"grip":"1.05","gear":"low","speed":100,"drive":"right","endless":"no","name":"","room":"","server":"","online":"no","cam":"pilot","pad":"sticks","flipX":"no","flipY":"no","fpvCrawler":-5,"fpvWide":80,"zoom":"auto","lamps":"auto","data":"yes","buttons":"icons","detail":"high","volume":60,"engine":30,"around":60}"#
+}
+/// What was kept, on top of how a new player starts; anything unknown stays in it.
+fn load_settings(kept: str) -> Json {
+    let c = Json.kept(starting_settings())
+    let k = Json.kept(kept)
+    for i in 0..k.keys.len() { c.set(k.keys[i], k.vals[i].clone()) }
+    c
+}
+fn Json.is(j: Json, key: str, v: str) -> bool { if j.at(key) is .Some(i) { j.vals[i].kind == .Text && j.vals[i].s == v } else { false } }
+fn Json.put(mut j: Json, key: str, v: str) { j.set(key, Json.of(v)) }
+
+fn settings_of(c: Json) -> Settings {
+    Settings {
+        map: c.str_or("map", ""), truck: c.str_or("truck", "pickup"), steer_max: c.num_or("steerMax", 35.0), expo: c.num_or("cexpo", 40.0), grip: c.num_or("grip", 1.05), high_gear: c.is("gear", "high"),
+        speed: c.num_or("speed", 100.0), endless: c.is("endless", "yes"), name: c.str_or("name", ""), room: c.str_or("room", ""), server: c.str_or("server", ""), online: c.is("online", "yes"),
+        cam: c.str_or("cam", "pilot"), fpv_tilt: c.num_or("fpvCrawler", -5.0), fpv_wide: c.num_or("fpvWide", 80.0), zoom: c.str_or("zoom", "auto"), lamps: c.str_or("lamps", "auto"), detail: c.str_or("detail", "high"), pic: graphics_of(c), limit: std.f64.max(c.num_or("gLimit", 0.0), 0.0),
+        data: c.is("data", "yes"), volume: c.num_or("volume", 60.0), engine: c.num_or("engine", 30.0), around: c.num_or("around", 60.0)
+    }
+}
+
+// ---- What others give the menu to show -------------------------------------------------------------------------------
+
+/// A map: `picture` names the texture of its card, `wide` is that picture's width against its height.
+pub struct MapCard { key: str, title: str, about: str, picture: str = "", wide: f64 = 3.0541666 }
+pub struct TruckCard { key: str, name: str, about: str }
+/// One option of a part. `colour`, as #rrggbb, for swatches; `colour2` too if it runs from one colour to another.
+pub struct Choice { id: str, label: str, colour: str = "", colour2: str = "" }
+@derive(Copy, Eq) pub enum PartKind { Swatches, List, Check }
+/// A row of the garage. A Check has the choices "no" and "yes" and shows `about` whether it is on or not.
+pub struct Part { id: str, label: str, about: str = "", kind: PartKind, choices: Vec<Choice>, chosen: str }
+pub struct Group { title: str, parts: Vec<Part> }
+pub struct Fact { label: str, value: str }
+/// The garage for the truck that is chosen. `standard` is its name in small letters, for "Back to the standard pickup".
+pub struct Garage { trucks: Vec<TruckCard> = [], facts: Vec<Fact> = [], groups: Vec<Group> = [], standard: str = "" }
+
+@derive(Copy, Eq) pub enum Status { Off, Connecting, On, Lost }
+/// Somebody else who is there: `map` is the key of their map, `truck` the name of their truck.
+pub struct Player { id: u64, name: str, truck: str, map: str }
+/// `room` is "everyone" for the room without a name.
+pub struct Net { status: Status = Status.Off, problem: str = "", name: str = "", room: str = "", players: Vec<Player> = [] }
+/// A name above a truck: `x` and `y` in the page's units, where the middle of its lower edge stands.
+pub struct Tag { x: f64, y: f64, name: str, more: str = "", id: u64, off: bool = false, fade: f64 = 1.0 }
+
+/// How the truck is doing, for what stands on the screen while you drive.
+@derive(Copy) pub struct Ride {
+    /// km/h over the ground
+    speed: f64 = 0.0,
+    volts: f64 = 7.4, cells: f64 = 2.0,
+    /// how far the nose points up and the truck leans to its side: sines, -1 to 1
+    nose: f64 = 0.0, side: f64 = 0.0,
+    /// seconds it has lain on its side or roof
+    rolled: f64 = 0.0,
+    /// is it about to fall over, and do its wheels turn without moving it?
+    tipping: bool = false, slipping: bool = false,
+    tracked: bool = false,
+    /// are the lights on?
+    lamps: bool = false
+}
+
+pub fn colour_of(id: u64) -> Ink {
+    let all: [u32; 8] = [0xffd23f, 0x5ec8ff, 0xff7a59, 0xb4f000, 0xe59bff, 0x4de3b0, 0xff9ec4, 0xd9c9a3]
+    ink(all[id % 8])
+}
+
+// ---- The rows of Setup ------------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq) enum SetKind { Pick, Slide, Tick }
+struct Setting { key: str, label: str, small: str, kind: SetKind, values: Vec<str>, words: Vec<str>, lo: f64, hi: f64, step: f64, unit: str, head: str }
+
+fn pick(head: str, key: str, label: str, small: str, values: [str], words: [str]) -> Setting {
+    let s = Setting { key: key.clone(), label: label.clone(), small: small.clone(), kind: .Pick, values: [], words: [], lo: 0.0, hi: 0.0, step: 1.0, unit: "", head: head.clone() }
+    for v in values { s.values.push(v.clone()) }
+    for v in words { s.words.push(v.clone()) }
+    s
+}
+fn slide(head: str, key: str, label: str, lo: f64, hi: f64, step: f64, unit: str, small: str) -> Setting {
+    Setting { key: key.clone(), label: label.clone(), small: small.clone(), kind: .Slide, values: [], words: [], lo, hi, step, unit: unit.clone(), head: head.clone() }
+}
+fn tick(head: str, key: str, label: str) -> Setting { Setting { kind: .Tick, ..slide(head, key, label, 0.0, 1.0, 1.0, "", "") } }
+
+fn setup_rows() -> Vec<Setting> {
+    [
+        pick("Driving", "gear", "Gear", "", ["low", "high"], ["Low: slow and strong", "High: fast"]),
+        slide("", "speed", "Speed", 20.0, 200.0, 5.0, "%", "How fast the motor turns; it pulls as hard either way."),
+        slide("", "steerMax", "Steering angle", 20.0, 45.0, 1.0, "°", ""),
+        slide("", "cexpo", "Throttle expo", 0.0, 80.0, 5.0, "%", "More makes the middle of the stick gentler."),
+        pick("", "grip", "Ground", "Dusty and wet ground need gentler throttle and better lines.", ["1.05", "0.8", "0.6"], ["Dry", "Dusty", "Wet"]),
+        pick("", "endless", "Battery", "", ["no", "yes"], ["Runs down", "Never empty"]),
+        pick("", "drive", "Throttle on your radio", "For a radio you set up under Radio. A gamepad has its own layouts, below.", ["right", "left", "look"], ["Right stick, up and down", "Left stick, up and down", "Left stick drives, right looks"]),
+        pick("Controller", "pad", "Layout", "Controls shows what every button does, and lets you map them yourself.", ["sticks", "triggers", "radio", "own"], ["Stick or triggers", "Triggers only", "Like a radio", "Your own"]),
+        tick("", "flipX", "Invert camera left and right"),
+        tick("", "flipY", "Invert camera up and down"),
+        pick("View", "cam", "Camera", "", ["pilot", "chase", "fpv"], ["Walking beside it", "Low behind it", "On the bonnet"]),
+        pick("", "lamps", "Lights", "", ["auto", "on", "off"], ["On by themselves in the dark", "On", "Off"]),
+        slide("", "fpvCrawler", "Bonnet camera tilt", -20.0, 40.0, 1.0, "°", ""),
+        slide("", "fpvWide", "Bonnet field of view", 50.0, 110.0, 5.0, "°", ""),
+        pick("", "zoom", "Zoom beside it", "", ["auto", "wide", "close"], ["Automatic", "Wide", "Close"]),
+        pick("", "data", "Truck data", "", ["yes", "no"], ["Shown", "Hidden"]),
+        pick("", "buttons", "Buttons on screen", "The icons show which button or key does the same. Hidden also hides the speed slider; on a touch screen the buttons always stay.", ["icons", "plain", "no"], ["With icons", "Without icons", "Hidden"]),
+        slide("Sound", "volume", "Volume", 0.0, 100.0, 5.0, "%", ""),
+        slide("", "engine", "Motor and steering", 0.0, 100.0, 5.0, "%", ""),
+        slide("", "around", "Surroundings", 0.0, 100.0, 5.0, "%", ""),
+        // From here on they stand under Graphics.
+        pick("Picture", "detail", "Quality", "Changes the rows below all at once. Lower it if the picture stutters.", ["high", "medium", "low", "own"], ["High", "Medium", "Low", "Your own"]),
+        pick("", "gShapes", "Shapes", "Fewer triangles run faster on slow graphics chips.", ["full", "reduced", "fewest"], ["Full", "Reduced", "Fewest"]),
+        pick("", "gPlants", "Plants and small stones", "", ["all", "fewer", "few"], ["All", "Fewer", "Few"]),
+        slide("", "gScale", "Sharpness", 50.0, 100.0, 5.0, "%", "How many of the screen’s own dots are drawn. Less runs a lot faster."),
+        tick("", "gAuto", "Less sharp when it runs slowly"),
+        pick("", "gSmooth", "Smooth edges", "", ["4", "2", "0"], ["4x", "2x", "Off"]),
+        pick("", "gShadows", "Shadows", "", ["high", "medium", "low", "off"], ["High", "Medium", "Low", "Off"]),
+        pick("", "gWater", "Water", "", ["high", "medium", "low"], ["High", "Medium", "Low"]),
+        pick("", "gSplash", "Splashes and dust", "", ["all", "fewer", "few"], ["All", "Fewer", "Few"]),
+        tick("", "gCorners", "Shading in corners"),
+        tick("", "gGlow", "Glow around bright things"),
+        tick("", "gMirror", "Reflections on wet ground"),
+        tick("", "gHaze", "Dust in the light"),
+        tick("", "gFilm", "Film look (grain, darker edges)"),
+        pick("Speed", "gLimit", "Most pictures a second", "Fewer keep the computer cool and quiet.", ["0", "30", "60", "120"], ["No limit", "30", "60", "120"]),
+        pick("", "gFps", "Show FPS", "How many pictures a second you get. F3 changes this at any time.", ["no", "yes", "more"], ["Off", "FPS", "FPS and details"])
+    ]
+}
+/// The first row that stands under Graphics.
+const PICTURE_ROW: u64 = 20
+const SPEED_ROW: u64 = 1
+const PAD_ROW: u64 = 7
+fn credits() -> [str; 2] {
+    ["Rocks, plants, surfaces, skies and props are scans and photos from Poly Haven (CC0).", "The cage and panels of the rock buggy are “SCX24 Buggy” by 1_24Buddy on Printables (printables.com/model/1156782), CC BY 4.0, simplified and scaled."]
+}
+/// The ready-made layouts: what they are called, and how they drive.
+fn layout_about(key: str) -> str {
+    if key == "triggers" { "The left stick only steers, so you cannot touch the throttle by accident." }
+    else if key == "radio" { "Throttle on the left stick, steering on the right one. The camera is on the D-pad." }
+    else { "The left stick drives and steers. The triggers drive too." }
+}

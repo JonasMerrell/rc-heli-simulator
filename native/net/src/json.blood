@@ -1,0 +1,73 @@
+/// The few pieces of JSON that are sent, written exactly as a browser writes them.
+namespace net
+
+/// What the others have to know to draw a vehicle: which one, its parts and colours, and the map it is on.
+@derive(Eq, Show)
+pub struct Info { pub truck: str = "", pub build: Vec<Choice> = [], pub map: str = "" }
+@derive(Eq, Show)
+pub struct Choice { pub part: str, pub option: str }
+
+fn push_quoted(mut s: str, x: str) {
+    s.push("\"")
+    let from: u64 = 0
+    for i in 0..x.len() {
+        let c = x.byte(i)
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        s.push(x[from..i])
+        from = i + 1
+        match c {
+            '"' => s.push("\\\""),
+            '\\' => s.push("\\\\"),
+            8 => s.push("\\b"),
+            9 => s.push("\\t"),
+            10 => s.push("\\n"),
+            12 => s.push("\\f"),
+            13 => s.push("\\r"),
+            _ => { s.push("\\u00"); s.push(std.text.fmt_hex_u64(c.to_u64(), 2)) },
+        }
+    }
+    s.push(x[from..])
+    s.push("\"")
+}
+/// A number as a browser writes it, for the times in ms that are sent here.
+fn push_number(mut s: str, x: f64) {
+    if x == 0.0 { s.push("0"); return }
+    let t = ""
+    t.push_f64_shortest(x)
+    if t.ends_with(".0") { s.push(t[0..t.len() - 2]) } else { s.push(t) }
+}
+pub fn Info.to_json(o: Info) -> str {
+    let s = "{\"truck\":"
+    push_quoted(mut s, o.truck)
+    s.push(",\"build\":{")
+    for i in 0..o.build.len() {
+        if i > 0 { s.push(",") }
+        push_quoted(mut s, o.build[i].part)
+        s.push(":")
+        push_quoted(mut s, o.build[i].option)
+    }
+    s.push("},\"map\":")
+    push_quoted(mut s, o.map)
+    s.push("}")
+    s
+}
+/// What someone else says about their vehicle. They may send anything: only texts are kept.
+fn info_of(n: Option<std.json.DocNode>) -> Info {
+    let o = Info {}
+    let .Some(n) = n else { return o }
+    o.truck = text_of(n, "truck")
+    o.map = text_of(n, "map")
+    if n.get("build") is .Some(b) {
+        let f = b.fields()
+        while f.next(b) is .Some(x) { if x.value.as_str() is .Some(v) { o.build.push(Choice { part: x.key_str(), option: v }) } }
+    }
+    o
+}
+fn text_of(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+fn raw_of(n: Option<std.json.DocNode>, other: str) -> str { if n is .Some(x) { std.text.from_utf8_lossy(x.raw_bytes()) } else { other.clone() } }
+/// How long a text is for a browser, which counts in pieces of 16 bits.
+fn browser_length(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { let b = s.byte(i); if b & 0xC0 != 0x80 { n += if b >= 0xF0 { 2 } else { 1 } } }
+    n
+}

@@ -1,0 +1,97 @@
+/// The rock buggy. Its cage, plates and panels are a real design for 1/24 trucks, see goods.blood; the driver, the seats and
+/// everything that makes it go are added here.
+namespace craft
+
+fn buggy(mut p: Part, k: Kit, goods: Goods) -> Places {
+    p.add(goods.side_part("cage"), k.trim)
+    p.add(goods.side_part("hood"), k.paint)
+    p.add(goods.side_part("roof-panel"), k.roof)
+    p.add(goods.side_part("esc-mount"), k.print)
+    p.add(goods.side_part("battery-mount"), k.print)
+    for s in SIDES {
+        p.add(goods.side_part("door-panel", s), k.paint)
+        p.add(goods.side_part("frame", s), k.print)
+        p.add(goods.side_part("saddle-mount", s), k.print)
+    }
+    for s in SIDES {
+        // Small round lamps on the nose, bolts in the panels.
+        p.rod([s * 15.0, 74.0, -93.0], [s * 15.0, 78.0, -95.0], 1.0, k.black)
+        p.disc(4.6, 4.4, k.black, s * 15.0, 81.0, -94.4, .Z, 20, 3.2)
+        p.add(torus(4.6, 0.7, 8, 24), k.black, s * 15.0, 81.0, -96.8)
+        p.disc(4.2, 0.6, k.silver, s * 15.0, 81.0, -96.6, .Z, 22)
+        p.ball(4.0, k.lens, s * 15.0, 81.0, -96.8, 1.0, 1.0, 0.4, 18)
+        for (x, z) in [(31.0f64, -42.0f64), (22.0f64, -88.0f64), (24.0f64, -64.0f64)] {
+            p.disc(1.0, 0.7, k.steel, s * x, 76.0, z, .Y, 8)
+        }
+        for z in [-17.0f64, 25.0] {
+            p.disc(1.0, 0.7, k.steel, s * 23.0, 99.2, z, .Y, 8)
+        }
+        for (y, z) in [(66.0f64, -30.0f64), (66.0f64, 20.0f64), (48.0f64, -6.0f64)] {
+            p.disc(1.0, 0.8, k.steel, s * 40.9, y, z, .X, 8)
+        }
+    }
+    // The driver sits low between the plates, strapped into a shell seat.
+    let x: f64 = 0.0
+    let shell = plain(0x1d1e20, 0.7)
+    p.block(18.0, 4.0, 18.0, 1.6, shell, x, 62.6, 6.0)
+    p.block(18.0, 26.0, 4.0, 1.8, shell, x, 75.0, 17.0, -0.18)
+    for s in SIDES {
+        p.block(3.0, 9.0, 18.0, 1.2, shell, x + s * 9.0, 65.6, 6.0)
+        p.block(3.0, 12.0, 6.0, 1.2, shell, x + s * 9.0, 80.0, 14.0, -0.18)
+    }
+    p.block(10.0, 7.0, 4.0, 1.4, shell, x, 89.0, 19.0, -0.18)
+    driver(mut p, k, x, 63.5, 11.0, k.red)
+    p.put(torus(4.6, 0.65, 8, 22), k.black, turn_x(-0.5).with_place(x, 73.0, -4.0))
+    p.rod([x, 68.0, -16.0], [x, 73.0, -4.0], 0.8, k.black)
+    p.box(8.6, 1.0, 0.8, k.black, x, 73.0, -4.0, -0.5)
+    p.block(30.0, 6.0, 3.0, 1.0, k.plastic, x, 69.6, -19.0)
+    p.disc(1.8, 0.5, k.white, x - 6.0, 70.4, -17.3, .Z, 14)
+    p.disc(1.8, 0.5, k.white, x + 6.0, 70.4, -17.3, .Z, 14)
+    // Battery across the back, speed controller with its fan, a finned motor, and the wires between them.
+    battery(mut p, k, 0.0, 72.6, 56.0, 0.0)
+    for z in [40.0f64, 70.0] {
+        p.box(21.0, 0.8, 4.0, k.black, 0.0, 81.6, z)
+        for s in SIDES {
+            p.box(0.8, 18.0, 4.0, k.black, s * 10.5, 72.8, z)
+        }
+    }
+    p.block(20.0, 8.0, 16.0, 1.0, plain(0x20242c, 0.4), 0.0, 68.0, -33.0)
+    p.disc(5.4, 1.4, k.black, 0.0, 72.6, -33.0, .Y, 22)
+    for i in steps(5) {
+        p.box(1.2, 0.5, 4.6, k.silver, sin(i * 1.257) * 2.8, 73.5, -33.0 - cos(i * 1.257) * 2.8, 0.0, -i * 1.257)
+    }
+    p.rod([10.0, 52.0, 22.0], [10.0, 52.0, 46.0], 8.0, k.purple, 8.0, 26)
+    p.disc(4.0, 5.0, k.black, 10.0, 52.0, 47.0, .Z, 16)
+    for i in steps(6) {
+        p.disc(8.7, 0.8, k.silver, 10.0, 52.0, 26.0 + i * 3.2, .Z, 26)
+    }
+    p.wire([[6.0, 79.0, 85.0], [16.0, 80.0, 78.0], [16.0, 74.0, 40.0], [15.0, 62.0, 8.0], [12.0, 68.0, -24.0]], 1.05, k.red)
+    p.wire([[-6.0, 79.0, 85.0], [-16.0, 80.0, 78.0], [-16.0, 74.0, 40.0], [-15.0, 62.0, 8.0], [-12.0, 68.0, -24.0]], 1.05, k.wire_black)
+    p.wire([[8.0, 54.0, 47.0], [2.0, 62.0, 44.0], [-10.0, 62.0, 20.0], [-13.0, 60.0, -6.0], [-8.0, 66.0, -26.0]], 0.9, k.yellow)
+    p.wire([[12.0, 54.0, 47.0], [4.0, 64.0, 45.0], [-9.0, 64.0, 20.0], [-12.0, 62.0, -8.0], [-6.0, 66.0, -26.0]], 0.9, k.orange)
+    p.block(10.0, 5.0, 7.0, 0.8, k.yellow, 0.0, 77.0, 88.0)
+    // A fire bottle and an aerial.
+    p.rod([-23.0, 63.0, -4.0], [-23.0, 63.0, 13.0], 3.0, k.red, 3.0, 16)
+    p.ball(3.0, k.red, -23.0, 63.0, 13.0)
+    p.disc(1.4, 3.0, k.silver, -23.0, 63.0, -5.0, .Z, 10)
+    p.box(6.8, 0.7, 2.0, k.black, -23.0, 66.0, 1.0)
+    p.box(6.8, 0.7, 2.0, k.black, -23.0, 66.0, 9.0)
+    p.rod([24.0, 78.0, 88.0], [26.0, 126.0, 99.0], 0.35, k.white, 0.25, 6)
+    p.ball(0.8, k.red, 26.0, 126.0, 99.0)
+    if k.b.lightbar {
+        p.add(goods.side_part("light-bar"), k.black)
+        for i in steps(10) {
+            p.ball(1.9, k.lens, -24.7 + i * 5.5, 94.6, -31.6, 1.0, 1.0, 0.5, 12)
+        }
+    }
+    p.raise(5.0) // Room for the big tyres.
+    Places {
+        lamp: [0.0, 85.0, -99.0]
+        mount: [0.0, 97.0, -62.0]
+        rack: RackSpot { y: 102.8, z: 4.0, x: 24.0, l: 20.0 }
+        bar: .None
+        spare: SpareSpot { at: [0.0, 98.0, 67.0], lean: 0.57, legs: [[27.0, 80.0, 61.0], [27.0, 90.0, 45.0]] }
+        snorkel: SnorkelSpot { from: [30.0, 80.0, -48.0], foot: [34.6, 82.0, -33.0], top: [30.0, 106.0, -21.0] }
+        bumper: .Some(BumperSpot { y: 66.0, z: -104.0 })
+    }
+}

@@ -1,0 +1,13 @@
+/// The game as a program for a computer: a window, keys, mouse, controllers and sound through SDL2, its files from a folder.
+///   rock-crawler [--data <folder>] [--size WxH] [--scale 1.5] [--windowed]
+Package {
+    name: "desktop"
+    src: "src"
+    entry: "desktop.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    deps: [
+        Dep { name: "crawler", allow_ffi: true }, Dep { name: "heli", allow_ffi: true }, Dep { name: "play", allow_ffi: true }, Dep { name: "menu" }, Dep { name: "net" }
+        Dep { name: "wire", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env] }
+    ]
+    ffi: Ffi { symbols: ["SDL_*", "gl*"], common: Link { libs: ["SDL2", "GLESv2"], lib_dirs: ["lib"] } }
+}

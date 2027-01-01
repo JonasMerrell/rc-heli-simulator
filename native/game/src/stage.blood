@@ -1,0 +1,305 @@
+/// The whole picture: a map, a truck, the light and the camera's film, frame by frame.
+namespace crawler
+
+/// The headlights: how bright (0 is off), where they are and where they shine to.
+@derive(Copy)
+pub struct Lamps { power: f64 = 0.0, at: heli.Vec3, to: heli.Vec3 }
+
+/// How fine everything is drawn, as the player wants it.
+@derive(Copy, Eq)
+pub struct Finery {
+    /// 2: all triangles, 1: fewer, 0: the fewest. 2: all plants and small stones, 0: few.
+    shapes: u64 = 2, plants: u64 = 2
+    /// How many times each dot is looked at for smooth edges: 4, 2 or 0.
+    smooth: i32 = 4
+    /// 3: fine, 0: none.
+    shadows: u64 = 3
+    water: u64 = 2, splash: u64 = 2
+    /// Dark corners, glow around bright things, reflections, dust in the light, and what film does.
+    corners: bool = true, glow: bool = true, mirror: bool = true, haze: bool = true, film: bool = true
+}
+/// The ready-made ones: 2 is everything, 0 the least.
+pub fn Finery.of(level: u64) -> Finery {
+    match level {
+        2 => Finery {}, 1 => Finery { shapes: 1, plants: 1, shadows: 3, water: 1, splash: 1, mirror: false, haze: false },
+        _ => Finery { shapes: 0, plants: 0, shadows: 2, water: 0, splash: 0, corners: false, glow: false, mirror: false, haze: false, film: false },
+    }
+}
+
+pub struct Stage {
+    shaders: Shaders
+    shelf: Shelf
+    env: Env
+    pub park: Park
+    /// Your truck, and those of the others.
+    pub truck: Truck
+    pub others: Vec<Truck>
+    /// The headlights of the nearest of them.
+    pub pal: Lamps
+    fx: Fx
+    common: u32
+    sun_target: u32, sun_map: u32, truck_target: u32, truck_map: u32, lamp_target: u32, lamp_map: u32
+    sun_matrix: Mat
+    sunned: bool
+    pub time: f64
+    pub water: Water
+    pub life: Life
+    pub splash: Splash
+    pub look: Finery
+    /// Triangles and goes of the last picture, shadows included.
+    pub drawn: (u64, u64)
+}
+
+fn shadow_map(size: i32) -> (u32, u32) needs { Gl } {
+    let (t, f) = (new_texture(), new_target())
+    bind(15, FLAT, t)
+    Gl.storage(FLAT, 1, DEPTH24, size, size)
+    options(FLAT, LINEAR, LINEAR, CLAMP)
+    Gl.texture_option(FLAT, 0x884C, 0x884E)
+    Gl.texture_option(FLAT, 0x884D, 0x0203)
+    Gl.bind_target(TARGET, f)
+    Gl.target_texture(TARGET, DEPTH_AT, FLAT, t, 0)
+    Gl.draw_buffers(1, [0u32])
+    (f, t)
+}
+/// `model`: the truck you drive.
+pub fn Stage.build(files: Files, key: str, move model: craft.Model) -> Stage needs { Gl } fails { Broken } {
+    // Every shader reads this block, those that make the pictures below too.
+    let common = new_buffer()
+    Gl.bind_buffer(BLOCK, common)
+    Gl.fill_f32(BLOCK, size(784), Vec.filled<f32>(196, 0.0), STREAM)
+    Gl.bind_base(BLOCK, 0, common)
+    let shaders = Shaders.new()
+    let shelf = Shelf.new()
+    let env = Env.build(files.read("$key.hdr")?)?
+    let park = Park.build(files, key, mut shelf, mut shaders)?
+    let truck = Truck.of(move model, mut shaders)?
+    let fx = Fx.build()?
+    let look = Finery {}
+    let (sun_target, sun_map) = shadow_map(4096)
+    let (truck_target, truck_map) = shadow_map(2048)
+    let (lamp_target, lamp_map) = shadow_map(1024)
+    let water = Water.build(park.land, move park.falls.clone(), park.world.sea)?
+    water.set_fine(mut shaders, 2)?
+    let life = Life.build(4096, !park.world.outdoor)?
+    let splash = Splash.build(park.world.outdoor)?
+    Stage { shaders, shelf, env, park, truck, others: [], pal: Lamps { at: heli.Vec3.ZERO, to: heli.Vec3.ZERO }, fx, common, sun_target, sun_map, truck_target, truck_map, lamp_target, lamp_map, sun_matrix: Mat.unit(), sunned: false, time: 0.0, water, life, splash, look, drawn: (0, 0) }
+}
+
+struct Block { data: Vec<f32> }
+fn Block.mat(mut b: Block, m: Mat) { for x in m.m { b.data.push(x.to_f32()) } }
+fn Block.four(mut b: Block, x: f64, y: f64, z: f64, w: f64) { b.data.push(x.to_f32()); b.data.push(y.to_f32()); b.data.push(z.to_f32()); b.data.push(w.to_f32()) }
+
+/// What your truck does to the ground, the water and the air, and they to it. `running`: it drives, and doesn't just stand
+/// there behind a menu.
+pub fn Stage.live(mut s: Stage, mut car: Car, m: Motion, dt: f64, running: bool) {
+    s.time += dt
+    car.light += (s.park.land.light_on(m.at.x, m.at.z) - car.light) * eased(dt, 6.0)
+    let speed = std.f64.hypot(m.vel.x, m.vel.z)
+    s.water.plan(Wading { at: m.at, speed, slip: std.f64.abs((m.rolls[0] + m.rolls[1]) / 2.0) - speed, tyre: car.fit.tyre, wheels: m.hubs, here: running }, dt)
+    if running { s.life.tread(mut car, m, s.park.land, dt) }
+    s.life.pass(s.park.land, m.at, dt, running)
+    if !running { return }
+    s.splash.pass(mut car, m, s.park.land, mut s.water, mut s.life, dt)
+    // Water that falls on it washes it.
+    if s.splash.rained { let k = std.f64.exp(-dt / 0.7); car.wet = 1.0; car.mud *= k; car.dust *= k }
+}
+
+/// The truck with other parts, or another one.
+pub fn Stage.fit(mut s: Stage, move model: craft.Model) needs { Gl } fails { Broken } {
+    let (dirt, lit) = (s.truck.dirt, s.truck.lit)
+    let t = Truck.of(move model, mut s.shaders)?
+    s.truck.drop()
+    s.truck = move t
+    s.truck.dirt = dirt
+    s.truck.lit = lit
+}
+/// The same for somebody else, by their number.
+pub fn Stage.fit_other(mut s: Stage, id: u64, move model: craft.Model) needs { Gl } fails { Broken } {
+    let t = Truck.of(move model, mut s.shaders)?
+    t.id = id
+    t.shown = false
+    for i in 0..s.others.len() { if s.others[i].id == id { s.others[i].drop(); s.others[i] = move t; return } }
+    s.others.push(move t)
+}
+/// They left.
+pub fn Stage.drop_other(mut s: Stage, id: u64) needs { Gl } {
+    for i in 0..s.others.len() { if s.others[i].id == id {
+        s.others[i].drop()
+        let last = s.others.len() - 1
+        if i < last { s.others.swap(i, last) }
+        s.others.truncate(last)
+        return
+    } }
+}
+
+/// The same as `live` for somebody else's truck that is near enough to see what it leaves behind.
+pub fn Stage.live_other(mut s: Stage, mut car: Car, m: Motion, dt: f64) {
+    car.light = s.park.land.light_on(m.at.x, m.at.z)
+    s.life.tread(mut car, m, s.park.land, dt)
+    let _ = s.splash.wade(mut car, m, s.park.land, mut s.water, dt, false)
+}
+/// How much detail: 2 is all of it, 0 the least.
+pub fn Stage.set_level(mut s: Stage, level: u64) needs { Gl } fails { Broken } {
+    s.set_look(Finery.of(level))?
+}
+pub fn Stage.set_look(mut s: Stage, f: Finery) needs { Gl } fails { Broken } {
+    s.water.set_fine(mut s.shaders, f.water)?
+    s.splash.few = match f.splash { 2 => 1.0, 1 => 0.5, _ => 0.2 }
+    s.park.detail = match f.plants { 2 => 1.0, 1 => 1.6, _ => 3.0 }
+    s.park.shapes = f.shapes
+    s.park.last = Mat.unit()
+    if f.shadows != s.look.shadows {
+        let k = shadow_dots(f.shadows)
+        Gl.drop_targets(3, [s.sun_target, s.truck_target, s.lamp_target])
+        Gl.drop_textures(3, [s.sun_map, s.truck_map, s.lamp_map])
+        let (a, b) = shadow_map(4 * k)
+        s.sun_target = a
+        s.sun_map = b
+        let (a, b) = shadow_map(2 * k)
+        s.truck_target = a
+        s.truck_map = b
+        let (a, b) = shadow_map(k)
+        s.lamp_target = a
+        s.lamp_map = b
+        s.sunned = false
+    }
+    s.fx.take(f)
+    s.look = f
+}
+/// The headlights' map of shadows is this wide; that of the truck twice, that of the place four times.
+fn shadow_dots(shadows: u64) -> i32 { match shadows { 3 => 1024, 2 => 512, 1 => 256, _ => 4 } }
+
+/// Draws a frame as `eye` sees it, `w` by `h` dots, and shows it on the target `to`.
+pub fn Stage.frame(mut s: Stage, eye: Eye, lamps: Lamps, dt: f64, w: i32, h: i32, to: u32, tw: i32, th: i32) needs { Gl } {
+    let truck = s.truck.place()
+    let dir = s.park.dir
+    let up = v3(0.0, 1.0, 0.0)
+    let b = s.park.world.box_
+    let around = std.f64.sqrt((b[1] - b[0]) * (b[1] - b[0]) + (b[3] - b[2]) * (b[3] - b[2])) / 2.0 + 0.1
+    let mid = v3((b[0] + b[1]) / 2.0, 0.0, (b[2] + b[3]) / 2.0)
+    let sun = Mat.flat(around, 20.0, 300.0).mul(Mat.view(mid.add(dir.scale(160.0)), dir.scale(-1.0), up))
+    let near = Mat.flat(0.17, 0.1, 60.0).mul(Mat.view(truck.add(dir.scale(12.0)), dir.scale(-1.0), up))
+    let lit = lamps.power > 0.0
+    let beam = if lit { Mat.lens(std.f64.tan(0.72), 1.0, 0.012, 3.2).mul(Mat.view(lamps.at, lamps.to.sub(lamps.at), up)) } else { Mat.unit() }
+    let view = eye.view()
+    let c = Block { data: Vec.with_capacity<f32>(200) }
+    c.mat(view)
+    c.mat(eye.lens())
+    let half = Mat.halved()
+    c.mat(half.mul(sun))
+    c.mat(half.mul(near))
+    c.mat(half.mul(beam))
+    c.mat(s.fx.last_view)
+    c.mat(s.fx.last_lens)
+    c.four(eye.at.x, eye.at.y, eye.at.z, 0.0)
+    let d = view.along(dir)
+    c.four(d.x, d.y, d.z, 0.0)
+    c.four(s.park.sun.x, s.park.sun.y, s.park.sun.z, 0.0)
+    let (lp, ld) = (view.at(lamps.at), view.along(if lit { lamps.at.sub(lamps.to).unit() } else { up }))
+    c.four(lp.x, lp.y, lp.z, 3.2)
+    c.four(ld.x, ld.y, ld.z, 1.6)
+    // #ffe2b8 as light.
+    c.four(lamps.power, lamps.power * 0.760525, lamps.power * 0.479320, 0.0)
+    c.four(std.f64.cos(0.72), std.f64.cos(0.072), if lit { 1.0 } else { 0.0 }, 0.0)
+    let peak = s.park.peak * PI
+    if s.park.world.outdoor { c.four(0.1, 0.115, 0.14, peak) } else { c.four(0.46, 0.425, 0.385, peak) }
+    c.four(if s.fx.mirror { 1.0 } else { 0.0 }, s.time, s.water.base, s.water.sea)
+    c.four(s.life.here[0], s.life.here[1], SPAN / 2.0 - 0.3, 0.0)
+    let l: view Land = s.park.land
+    c.four(l.x - 0.01, l.z - 0.01, 1.0 / (l.w2.to_f64() * 0.02), 1.0 / (l.h2.to_f64() * 0.02))
+    c.four(s.water.pool[0], s.water.pool[1], 1.0 / POOL, if s.water.on { 1.0 } else { 0.0 })
+    c.four(truck.x, truck.z, truck.y - 0.04, 0.0)
+    c.four(l.x, l.z, l.w2.to_f64(), l.h2.to_f64())
+    c.four(l.w.to_f64(), l.h.to_f64(), 0.0, 0.0)
+    c.four(if s.look.shadows < 3 { 1.0 } else { 0.0 }, if s.look.shadows == 0 { 1.0 } else { 0.0 }, if s.look.smooth == 0 { 0.5 } else { 0.0 }, 0.0)
+    c.four(0.0, 0.0, 0.0, 0.0)
+    c.four(1.0 / w.to_f64(), 1.0 / h.to_f64(), w.to_f64(), h.to_f64())
+    let glows = s.pal.power > 0.0
+    let (pp, pd) = (view.at(s.pal.at), view.along(if glows { s.pal.at.sub(s.pal.to).unit() } else { up }))
+    c.four(pp.x, pp.y, pp.z, 2.6)
+    c.four(pd.x, pd.y, pd.z, 1.6)
+    c.four(s.pal.power, s.pal.power * 0.760525, s.pal.power * 0.479320, if glows { 1.0 } else { 0.0 })
+    Gl.bind_buffer(BLOCK, s.common)
+    Gl.fill_f32(BLOCK, size(c.data.len() * 4), c.data, STREAM)
+    Gl.bind_base(BLOCK, 0, s.common)
+
+    Gl.enable(DEPTH_TEST)
+    Gl.depth_func(0x0203)
+    Gl.depth_mask(1)
+    Gl.disable(BLENDING)
+    s.water.run()
+    s.life.press()
+    s.shaders.now = std.u64.MAX
+    s.shaders.triangles = 0
+    s.shaders.goes = 0
+    let k = shadow_dots(s.look.shadows)
+    let shade = s.look.shadows > 0
+    if !s.sunned && shade {
+        // The big map of shadows is drawn once, with everything in it.
+        s.park.choose(eye, true, truck, false)
+        s.shadows(s.sun_target, 4 * k)
+        s.park.draw_deep(mut s.shaders, sun)
+        s.sunned = true
+        s.sun_matrix = half.mul(sun)
+        s.park.last = Mat.unit()
+    }
+    s.park.choose(eye, false, truck, lit && shade)
+    if shade {
+        s.shadows(s.truck_target, 2 * k)
+        s.truck.draw_deep(mut s.shaders, near)
+        for o in s.others { o.draw_deep(mut s.shaders, near) }
+    }
+    if lit && shade {
+        s.shadows(s.lamp_target, k)
+        s.park.draw_deep(mut s.shaders, beam)
+        s.truck.draw_deep(mut s.shaders, beam)
+        for o in s.others { o.draw_deep(mut s.shaders, beam) }
+    }
+
+    s.fx.open(w, h)
+    Gl.clear_color(0.0, 0.0, 0.0, 0.0)
+    Gl.clear(COLOR_BIT | DEPTH_BIT)
+    bind(4, FLAT, s.life.prints.texture)
+    bind(5, CUBE, s.env.cube)
+    bind(6, FLAT, s.env.shine)
+    bind(7, FLAT, s.sun_map)
+    bind(8, FLAT, s.truck_map)
+    bind(9, FLAT, s.lamp_map)
+    s.fx.mirror_picture()
+    s.water.on_ground()
+    s.truck.draw(mut s.shaders, false)
+    for o in s.others { o.draw(mut s.shaders, false) }
+    s.park.draw(mut s.shaders, eye.at)
+    if s.park.world.outdoor {
+        let turned = Eye { at: v3(0.0, 0.0, 0.0), ..eye }
+        s.park.draw_sky(mut s.shaders, eye.lens().mul(turned.view()).inverse(), s.fx.empty)
+    }
+    Gl.enable(BLENDING)
+    Gl.blend_apart(0x0302, 0x0303, 1, 0x0303)
+    Gl.depth_mask(0)
+    s.park.draw_clear(mut s.shaders)
+    Gl.depth_mask(1)
+    s.truck.draw(mut s.shaders, true)
+    for o in s.others { o.draw(mut s.shaders, true) }
+    let sight = Sight.of(eye.lens().mul(view))
+    let wet = s.water.seen(sight)
+    let (color, depth) = if wet && s.water.fine == 2 { s.fx.peek() } else { (0u32, 0u32) }
+    if wet { s.water.draw(mut s.shaders, sight, view.inverse().mul(eye.lens().inverse()), color, depth) }
+    Gl.enable(BLENDING)
+    Gl.blend(1, 0x0303)
+    Gl.depth_mask(0)
+    s.life.draw()
+    s.splash.draw(color, s.water.foam)
+    Gl.depth_mask(1)
+    s.shaders.now = std.u64.MAX
+    Gl.disable(BLENDING)
+    s.drawn = (s.shaders.triangles, s.shaders.goes)
+    s.fx.finish(eye, Air { haze: if s.park.world.outdoor { 0.006 } else { 0.05 }, sun: s.park.sun, sun_matrix: s.sun_matrix }, dt, to, tw, th)
+}
+fn Stage.shadows(s: Stage, target: u32, wide: i32) needs { Gl } {
+    let _ = s.common
+    Gl.bind_target(TARGET, target)
+    Gl.viewport(0, 0, wide, wide)
+    Gl.clear(DEPTH_BIT)
+}

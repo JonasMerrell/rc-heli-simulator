@@ -1,0 +1,99 @@
+/// Pictures: read, turned the right way up and handed to the graphics chip.
+namespace crawler
+
+/// A picture as rows of red, green, blue and alpha.
+pub struct Picture { w: u64, h: u64, data: Vec<u8> }
+
+/// The files the game reads, by name. Whoever runs the game fills this in: from a folder, or from the page itself.
+pub struct Files { all: Map<str, Vec<u8>> }
+pub fn Files.new() -> Files { Files { all: Map.new<str, Vec<u8>>() } }
+pub fn Files.put(mut f: Files, name: str, move data: Vec<u8>) { f.all.insert(name.clone(), move data) }
+/// Lets go of a file.
+pub fn Files.drop(mut f: Files, name: str) { let _ = f.all.remove(name) }
+pub fn Files.has(f: Files, name: str) -> bool { f.all.contains(name) }
+pub fn Files.read(f: Files, name: str) -> [u8] fails { Broken } {
+    let .Some(v) = f.all.get_view(name) else { fail Broken { what: "$name is missing" } }
+    v.view_of()
+}
+
+pub fn Picture.read(b: [u8]) -> Picture fails { Broken } {
+    let data = Vec.new<u8>()
+    try {
+        let h = image.decode_into(b, image.Caps { max_pixels: 67108864 }, mut data)?
+        Picture { w: h.w.to_u64(), h: h.h.to_u64(), data }
+    } catch { _ => fail Broken { what: "a picture can't be read" } }
+}
+/// Upside down: OpenGL's pictures start at the bottom.
+fn Picture.flip(mut p: Picture) {
+    let row = p.w * 4
+    for y in 0..p.h / 2 {
+        let (a, b) = (y * row, (p.h - 1 - y) * row)
+        for i in 0..row { let t = p.data[a + i]; p.data[a + i] = p.data[b + i]; p.data[b + i] = t }
+    }
+}
+fn levels(w: u64, h: u64) -> i32 { let n: i32 = 1; let s = std.num.max(w, h); while s > 1 { s /= 2; n += 1 }; n }
+
+/// Gives a picture to the graphics chip. Colour pictures hold sRGB, the rest plain numbers.
+fn Picture.texture(p: Picture, color: bool, wrap: i32) -> u32 needs { Gl } {
+    let t = new_texture()
+    bind(15, FLAT, t)
+    let (w, h) = (p.w.to_i32(), p.h.to_i32())
+    Gl.storage(FLAT, levels(p.w, p.h), if color { SRGB8 } else { RGBA8 }, w, h)
+    Gl.part(FLAT, 0, 0, 0, w, h, RGBA, U8, p.data)
+    Gl.mipmap(FLAT)
+    options(FLAT, MIPS, LINEAR, wrap)
+    Gl.texture_measure(FLAT, 0x84FE, 8.0)
+    t
+}
+fn options(kind: u32, small: i32, big: i32, wrap: i32) needs { Gl } {
+    Gl.texture_option(kind, 0x2801, small)
+    Gl.texture_option(kind, 0x2800, big)
+    Gl.texture_option(kind, 0x2802, wrap)
+    Gl.texture_option(kind, 0x2803, wrap)
+}
+/// Several pictures of one size in one, as layers; they keep the row order of the file.
+fn layered(files: Files, names: [str], w: u64, h: u64, color: bool) -> u32 needs { Gl } fails { Broken } {
+    let t = new_texture()
+    bind(15, LAYERS, t)
+    Gl.storage_layers(LAYERS, levels(w, h), if color { SRGB8 } else { RGBA8 }, w.to_i32(), h.to_i32(), names.len().to_i32())
+    for i in 0..names.len() {
+        let p = Picture.read(files.read("${names[i]}.webp")?)?
+        if p.w != w || p.h != h { p = p.sized(w, h) }
+        Gl.part_layer(LAYERS, 0, 0, 0, i.to_i32(), w.to_i32(), h.to_i32(), 1, RGBA, U8, p.data)
+    }
+    Gl.mipmap(LAYERS)
+    options(LAYERS, MIPS, LINEAR, if color { REPEAT } else { CLAMP })
+    Gl.texture_measure(LAYERS, 0x84FE, 8.0)
+    t
+}
+fn Picture.dot(p: Picture, a: u64, b: u64, c: u64) -> f64 { p.data[(b * p.w + a) * 4 + c].to_f64() }
+/// Another size, each dot the mix of the four around it.
+fn Picture.sized(p: Picture, w: u64, h: u64) -> Picture {
+    let data = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        let v = bounded((y.to_f64() + 0.5) * p.h.to_f64() / h.to_f64() - 0.5, 0.0, (p.h - 1).to_f64())
+        let (b0, fv) = (v.to_u64(), v - std.f64.floor(v))
+        let b1 = std.num.min(b0 + 1, p.h - 1)
+        for x in 0..w {
+            let u = bounded((x.to_f64() + 0.5) * p.w.to_f64() / w.to_f64() - 0.5, 0.0, (p.w - 1).to_f64())
+            let (a0, fu) = (u.to_u64(), u - std.f64.floor(u))
+            let a1 = std.num.min(a0 + 1, p.w - 1)
+            for c in 0..4u64 {
+                data.push((((p.dot(a0, b0, c) * (1.0 - fu) + p.dot(a1, b0, c) * fu) * (1.0 - fv) + (p.dot(a0, b1, c) * (1.0 - fu) + p.dot(a1, b1, c) * fu) * fv) + 0.5).to_u8())
+            }
+        }
+    }
+    Picture { w, h, data }
+}
+
+/// Textures by name, each made once.
+pub struct Shelf { got: Map<str, u32> }
+fn Shelf.new() -> Shelf { Shelf { got: Map.new<str, u32>() } }
+fn Shelf.get(mut s: Shelf, files: Files, name: str, color: bool, wrap: i32) -> u32 needs { Gl } fails { Broken } {
+    if s.got.lookup(name) is .Some(t) { return t }
+    let p = Picture.read(files.read("$name.webp")?)?
+    p.flip()
+    let t = p.texture(color, wrap)
+    s.got.insert(name.clone(), t)
+    t
+}

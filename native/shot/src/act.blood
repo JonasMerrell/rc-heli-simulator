@@ -1,0 +1,80 @@
+/// Plays the whole game by a script, without a window: keys, mouse, fingers, a controller; keeps pictures and the sound.
+///   shot act <data folder> <script.json> <out folder>
+/// The script: {"size":[1280,720],"ratio":1,"touch":false,"settings":"{..}","server":"","steps":[["ready"],["click",60,40],["shot","a"]]}
+namespace shot
+
+struct Stage { g: play.Game, folder: str, w: i32, h: i32, now: f64, sound: Vec<f32>, spent: f64, most: f64, frames: u64, down: Vec<str> }
+
+fn Stage.turn(mut s: Stage) needs { crawler.Gl, std.sys.Fs, std.sys.Stdio } {
+    for f in s.g.wants() { try { s.g.file(f, std.sys.Fs.read("${s.folder}/$f")?) } catch { _ => s.g.missing(f) } }
+    s.now += 1000.0 / 60.0
+    let t = std.perf.now_ns()
+    s.g.frame(s.now, 0)
+    let took = ms(t)
+    s.spent += took
+    if took > s.most { s.most = took }
+    s.frames += 1
+    for k in s.g.keeps() { std.sys.Stdio.eprintln("keep ${k.0} ${k.1}") }
+    for a in s.g.asks() { std.sys.Stdio.eprintln("ask $a") }
+    let _ = s.g.wires()
+    let bit = Vec.filled<f32>(1600, 0.0)
+    s.g.hear(mut bit)
+    for x in bit { s.sound.push(x) }
+}
+
+fn act(a: [str]) needs { Egl, crawler.Gl, std.sys.Fs, std.sys.Stdio } fails { Trouble, std.json.Bad, std.sys.IoError } {
+    let text = std.sys.Fs.read(a[2])?
+    let c = std.json.Cursor.new(text)
+    let size = c.field("size")?
+    let (w, h) = (number(size, 0)?.to_i32(), number(size, 1)?.to_i32())
+    open_screen(w, h)?
+    let g = play.Game.new(menu.Kept { settings: c.str_or("settings", "")?, buttons: c.str_or("buttons", "")? }, [11, 22, 33, 44], c.bool_or("touch", false)?, 48000.0, "")
+    g.resize(w, h, c.f64_or("ratio", 1.0)?, menu.Insets {})
+    let s = Stage { g: move g, folder: a[1].clone(), w, h, now: 1000.0, sound: [], spent: 0.0, most: 0.0, frames: 0, down: [] }
+    let list = c.field("steps")?
+    while list.next_elem()? is .Some(e) {
+        let what = e.index(0)?.as_str()?
+        if what == "go" { for _i in 0..number(e, 1)?.to_u64() { s.turn() } }
+        else if what == "ready" { let n: u64 = 0; while !s.g.ready() && n < 400 { s.turn(); n += 1 }; std.sys.Stdio.eprintln("ready after $n frames, longest ${s.most} ms"); s.most = 0.0; s.spent = 0.0; s.frames = 0 }
+        else if what == "key" { let k = e.index(1)?.as_str()?; let _ = s.g.menu.key(k, true, false, false, false); s.turn(); let _ = s.g.menu.key(k, false, false, false, false); s.turn() }
+        else if what == "down" { let _ = s.g.menu.key(e.index(1)?.as_str()?, true, false, false, false) }
+        else if what == "up" { let _ = s.g.menu.key(e.index(1)?.as_str()?, false, false, false, false) }
+        else if what == "text" { s.g.menu.text(e.index(1)?.as_str()?) }
+        else if what == "click" { let (x, y) = (number(e, 1)?, number(e, 2)?); s.g.menu.pointer(1, .Move, x, y, .Mouse); s.g.menu.pointer(1, .Down, x, y, .Mouse); s.turn(); s.g.menu.pointer(1, .Up, x, y, .Mouse); s.turn() }
+        else if what == "wheel" { s.g.menu.wheel(number(e, 1)?, number(e, 2)?, number(e, 3)?) }
+        else if what == "finger" {
+            let (id, when) = (number(e, 1)?.to_u64(), e.index(2)?.as_str()?)
+            s.g.menu.pointer(id, if when == "down" { menu.Moment.Down } else if when == "move" { menu.Moment.Move } else { menu.Moment.Up }, number(e, 3)?, number(e, 4)?, .Finger)
+        }
+        else if what == "pad" {
+            let (axes, buttons) = (Vec.new<f64>(), Vec.filled<menu.Press>(17, menu.Press {}))
+            let (q, b) = (e.index(1)?, e.index(2)?)
+            while q.next_elem()? is .Some(x) { axes.push(x.as_f64()?) }
+            while b.next_elem()? is .Some(x) { buttons[x.as_f64()?.to_u64()] = menu.Press { pressed: true, value: 1.0 } }
+            s.g.menu.set_pads([menu.Pad { index: 0, id: "Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e Product: 02fd)", standard: true, axes, buttons }])
+        }
+        else if what == "shot" { crawler.Gl.finish(); keep(w, h, "${a[3]}/${e.index(1)?.as_str()?}.png")? }
+        else if what == "tell" {
+            let p = s.g.drive.sim.pos
+            std.sys.Stdio.eprintln("at ${p.x} ${p.y} ${p.z}, ${s.g.drive.sim.vel.length()} m/s, menu ${s.g.menu.is_open()}, ${s.spent / s.frames.to_f64()} ms a frame, most ${s.most}, error ${crawler.Gl.error()}")
+            s.most = 0.0
+            s.spent = 0.0
+            s.frames = 0
+        }
+        else if what == "time" {
+            crawler.Gl.finish()
+            let (t, n) = (std.perf.now_ns(), number(e, 1)?)
+            s.spent = 0.0
+            for _i in 0..n.to_u64() { s.turn() }
+            crawler.Gl.finish()
+            std.sys.Stdio.eprintln("${ms(t) / n} ms a frame with its picture, ${s.spent / n} ms of it on the processor")
+        }
+        else if what == "sound" {
+            let b = std.bytes.Bytes.new()
+            for x in s.sound { b.push_u32_le(x.to_bits()) }
+            std.sys.Fs.write("${a[3]}/${e.index(1)?.as_str()?}.f32", b.into_vec())?
+            s.sound.clear()
+        }
+        else { fail Trouble { what: "no step called $what" } }
+    }
+}

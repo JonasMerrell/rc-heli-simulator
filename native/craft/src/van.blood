@@ -1,0 +1,168 @@
+namespace craft
+
+/// Camper van
+fn van(mut p: Part, k: Kit, c: Cut) -> Places {
+    let z0: f64 = -95.0
+    let z1: f64 = 96.0
+    let belt: f64 = 84.0
+    let cloth = plain(0xb9553a, 0.95)
+    let wood = plain(0x8d6238, 0.6)
+    let front: Vec<Arch> = [c.arches[0], Arch { z: z0 - 3.0, y: 66.5, rz: 10.0, ry: 0.01, p: 40.0 }, c.arches[1]]
+    let ends: Vec<f64> = [z0, z0 + 1.0, z0 + 2.4, z0 + 4.4, z0 + 7.0]
+    let zs = ordered(joined(joined(ends, cuts(z0 + 9.0, z1 - 7.0, [c.arches[0], c.arches[1]], 5.0)), [z1 - 5.0, z1 - 3.0, z1 - 1.5, z1 - 0.5, z1]))
+    p.all(skin(zs, { z => [[van_width(41.0, z), 41.0, 0.0], [van_width(56.0, z), 56.0, 0.0], [van_width(66.0, z), 66.0, 0.0], [van_width(72.0, z) + 0.6, 73.4, 1.0], [van_width(74.0, z), 75.0, 0.8], [van_width(belt, z), belt, 0.0]] }, front), k.paint)
+    // A light band along the waist.
+    p.all(skin(zs, { z => [[van_width(74.0, z) + 0.45, 76.0, 0.0], [van_width(74.0, z) + 0.45, 78.0, 0.0], [van_width(74.0, z) + 0.45, 80.0, 0.0], [van_width(74.0, z) + 0.45, 82.0, 0.0]] }, [], t: 0.4), k.roof)
+    for s in SIDES {
+        for a in [c.arches[0], c.arches[1]] {
+            p.add(flare(a, { y, z => van_width(y, z) }, [[-0.4, -0.8], [-0.4, 2.0], [1.6, 2.6], [3.2, -0.2]], s, z0: z0 + 2.0, z1: z1 - 2.0, floor: 41.0), k.trim)
+            p.add(liner(a, { y, z => van_width(y, z) }, 26.0, s, floor: 44.0, z0: z0 + 3.0, z1: z1 - 3.0), k.print)
+        }
+    }
+    // Upper walls with their windows, rubber seals, and curtains behind them.
+    let yt: f64 = 116.0
+    let holes: Vec<Vec<[f64; 2]>> = [rounded([[van_slope(88.0) + 9.0, 88.0], [van_slope(110.0) + 7.0, 110.0], [-46.0, 110.0], [-46.0, 88.0]], 3.0), rounded([[-40.0, 88.0], [-40.0, 110.0], [-8.0, 110.0], [-8.0, 88.0]], 3.0), rounded([[-2.0, 88.0], [-2.0, 110.0], [34.0, 110.0], [34.0, 88.0]], 3.0), rounded([[40.0, 88.0], [40.0, 110.0], [74.0, 110.0], [74.0, 88.0]], 3.0)]
+    for s in SIDES {
+        p.add(plate([[van_slope(belt) + 4.0, belt - 0.6], [van_slope(yt) + 4.0, yt], [z1 - 3.0, yt], [z1 - 3.0, belt - 0.6]], holes, { z, y => van_at(z, y, s) }, 1.2), k.paint)
+        for h in holes {
+            pane(mut p, k, h, { z, y => [s * (van_lean(y) + 0.2), y, z] }, w: 1.2)
+        }
+        p.rod([s * van_lean(88.0), 88.0, -73.0], [s * van_lean(110.0), 110.0, -71.0], 0.6, k.black)
+        p.rod([s * (van_lean(99.0) + 0.1), 99.0, 0.0], [s * (van_lean(99.0) + 0.1), 99.0, 32.0], 0.4, k.silver)
+        for (a, b) in [(-41.0f64, -31.0f64), (-17.0f64, -7.0f64), (-3.0f64, 6.0f64), (26.0f64, 35.0f64), (39.0f64, 49.0f64), (65.0f64, 75.0f64)] {
+            curtain(mut p, cloth, { u, v, w => [s * (van_lean(87.0 + v) - 3.6 + w), 87.0 + v, a + u] }, b - a, 24.0)
+        }
+        p.rod([s * 34.6, 111.4, -42.0], [s * 34.6, 111.4, 76.0], 0.6, k.silver)
+        line(mut p, k, [[s * (van_lean(112.0) + 0.15), 113.0, -44.0], [s * (van_width(66.0, 0.0) + 0.2), 66.0, -44.0], [s * (van_width(56.0, 0.0) + 0.2), 56.0, -42.0 + c.trim]])
+        line(mut p, k, [[s * (van_lean(112.0) + 0.15), 113.0, van_slope(112.0) + 5.4], [s * (van_lean(88.0) + 0.15), 87.0, van_slope(88.0) + 7.0]])
+        handle(mut p, k, s, van_width(70.0, 0.0) + 0.5, 71.0, -48.0, k.black)
+        mirror(mut p, k, s, 39.0, 87.0, -83.0, 6.4, 10.0, k.black)
+        p.box(1.0, 2.6, 5.0, k.amber, s * (van_width(68.0, -84.0) + 0.4), 68.0, -84.0, 0.0, s * 0.1)
+        p.rod([s * 37.0, 43.4, -28.0 + c.grow], [s * 37.0, 43.4, 28.0 - c.grow], 1.6, k.trim)
+    }
+    // Sliding door on the right with its rail, a flap and a hook-up on the left.
+    line(mut p, k, [[van_lean(112.0) + 0.15, 113.0, -4.0], [van_width(66.0, 0.0) + 0.2, 66.0, -4.0], [van_width(47.0, 0.0) + 0.2, 46.0, -4.0]])
+    line(mut p, k, [[van_lean(112.0) + 0.15, 113.0, 37.0], [van_width(66.0, 0.0) + 0.2, 66.0, 37.0], [van_width(47.0, 0.0) + 0.2, 46.0, 31.0 - c.grow]])
+    p.block(1.2, 1.8, 44.0, 0.4, k.dark, van_width(82.0, 0.0) + 0.5, 85.4, 60.0)
+    p.block(1.2, 1.5, 5.6, 0.5, k.black, van_width(70.0, 0.0) + 1.2, 71.0, 1.0)
+    p.block(0.8, 9.0, 12.0, 0.35, k.inner, -(van_width(64.0, 0.0) + 0.1), 64.0, 12.0)
+    p.disc(1.2, 1.0, k.black, -(van_width(64.0, 0.0) + 0.6), 64.0, 16.4, .X, 10)
+    p.block(0.8, 5.0, 5.0, 0.35, k.black, -(van_width(56.0, 0.0) + 0.2), 56.0, -10.0)
+    // Front: leaning windscreen, flat face with a slim grille.
+    let wind = rounded([[-34.6, 87.4], [34.6, 87.4], [32.6, 112.4], [-32.6, 112.4]], 4.0)
+    p.add(plate(rounded([[-37.4, belt - 0.8], [37.4, belt - 0.8], [van_fx(yt), yt], [-van_fx(yt), yt]], 0.1), [wind.clone()], { x, y => [x, y, van_slope(y)] }, 1.2), k.paint)
+    pane(mut p, k, wind, { x, y => [x, y, van_slope(y) - 0.3] }, w: 1.4)
+    for s in SIDES {
+        p.add(sheet(6, 8, { i, j =>
+            let y = mix(belt - 0.8, yt, j / 8.0)
+            let a = i / 6.0 * PI / 2.0
+            [s * mix(van_fx(y), van_lean(y), sin(a)), y, van_slope(y) + 4.2 * (1.0 - cos(a))]
+        }, t: 1.0, core: [0.0, 90.0, OPEN]), k.paint)
+        p.rod([s * 13.0 - 10.0, 87.6, van_slope(88.0) - 1.2], [s * 13.0 + 8.0, 97.0, van_slope(97.0) - 1.2], 0.5, k.black)
+    }
+    p.add(plate(rounded([[-35.6, 66.0], [-23.0, 61.6], [-17.0, 51.0], [17.0, 51.0], [23.0, 61.6], [35.6, 66.0], [35.6, belt], [-35.6, belt]], 1.0, 3), [], { x, y => [x, y, z0 - 0.1] }, 1.2), k.paint)
+    p.add(plate([[-35.4, 76.0], [35.4, 76.0], [35.4, 82.0], [-35.4, 82.0]], [], { x, y => [x, y, z0 - 0.7] }, 0.6), k.roof)
+    p.add(plate(rounded([[-32.0, 65.6], [-24.0, 63.6], [24.0, 63.6], [32.0, 65.6], [33.0, 74.6], [-33.0, 74.6]], 2.0, 3), [], { x, y => [x, y, z0 - 1.6] }, 0.9), k.black)
+    for i in steps(5) {
+        p.box(39.0, 0.6, 1.0, if i == 2.0 { k.silver } else { k.dark }, 0.0, 65.2 + i * 1.95, z0 - 2.2)
+    }
+    for s in SIDES {
+        lamp(mut p, k, s * 26.0, 69.1, z0 - 2.4, 4.8, k.silver)
+        p.block(8.0, 2.0, 0.9, 0.4, k.amber, s * 15.0, 60.6, z0 - 0.8)
+    }
+    if !k.b.bumper {
+        p.block(34.0, 5.4, 4.0, 1.2, k.trim, 0.0, 55.0, z0 - 3.0)
+        for s in SIDES {
+            p.box(3.0, 4.0, 14.0, k.black, s * 12.0, 54.0, z0 + 4.0)
+            p.disc(1.8, 1.0, k.lens, s * 13.0, 55.0, z0 - 5.1, .Z, 14)
+        }
+    }
+    // Back: a big gate with its window, lamps, and a ladder.
+    let rw = rounded([[-29.0, 89.0], [29.0, 89.0], [28.0, 110.0], [-28.0, 110.0]], 3.0)
+    p.add(plate(rounded([[-33.4, 47.0], [33.4, 47.0], [33.4, 63.0], [37.0, 66.0], [37.0, belt], [van_lean(yt) - 3.0, yt], [-van_lean(yt) + 3.0, yt], [-37.0, belt], [-37.0, 66.0], [-33.4, 63.0]], 0.6, 2), [rw.clone()], { x, y => [x, y, z1 - 1.0] }, 1.3), k.paint)
+    pane(mut p, k, rw, { x, y => [x, y, z1 + 0.5] }, w: 1.2)
+    line(mut p, k, [[-33.0, 112.0, z1 + 0.5], [-34.0, 86.0, z1 + 0.5], [-30.0, 66.0, z1 + 0.5], [-29.0, 52.0, z1 + 0.5], [29.0, 52.0, z1 + 0.5], [30.0, 66.0, z1 + 0.5], [34.0, 86.0, z1 + 0.5], [33.0, 112.0, z1 + 0.5], [-33.0, 112.0, z1 + 0.5]])
+    for s in SIDES {
+        p.add(sheet(6, 8, { i, j =>
+            let y = mix(belt - 0.8, yt, j / 8.0)
+            let a = i / 6.0 * PI / 2.0
+            [s * mix(van_lean(y) - 3.4, van_lean(y), sin(a)), y, z1 + 0.2 - 3.4 * (1.0 - cos(a))]
+        }, t: 1.0, core: [0.0, 90.0, OPEN]), k.paint)
+        p.block(4.4, 14.0, 1.6, 0.6, k.tail, s * 34.0, 74.0, z1 + 0.6)
+        p.box(3.6, 2.6, 0.5, k.white, s * 34.0, 70.0, z1 + 1.5)
+        p.box(3.6, 2.6, 0.5, k.amber, s * 34.0, 78.4, z1 + 1.5)
+    }
+    curtain(mut p, cloth, { u, v, w => [-28.0 + u, 88.0 + v, z1 - 4.0 + w] }, 14.0, 23.0)
+    curtain(mut p, cloth, { u, v, w => [14.0 + u, 88.0 + v, z1 - 4.0 + w] }, 14.0, 23.0)
+    p.block(18.0, 5.0, 0.8, 0.3, k.white, -4.0, 60.0, z1 + 0.8)
+    p.block(9.0, 2.4, 1.6, 0.6, k.black, -4.0, 66.4, z1 + 1.0)
+    p.block(62.0, 5.0, 5.0, 1.3, k.trim, 0.0, 48.0, z1 + 2.0)
+    for x in [15.0f64, 27.0] {
+        p.tube([[x, 54.0, z1 + 1.0], [x, 56.0, z1 + 4.6], [x, 117.0, z1 + 4.6], [x, 124.0, z1 - 1.0], [x, 124.6, z1 - 9.0]], 0.9, k.silver, 8)
+    }
+    for i in steps(7) {
+        p.rod([15.0, 60.0 + i * 9.0, z1 + 4.6], [27.0, 60.0 + i * 9.0, z1 + 4.6], 0.8, k.silver, 0.8, 8)
+    }
+    // Roof with a raised hatch, a vent and an awning.
+    p.add(dome(van_slope(yt) - 1.6, z1 + 0.6, 37.8, 122.4, drop: 7.4, edge: 0.17, crown: 1.4), k.roof)
+    p.box(74.4, 1.0, 1.4, k.inner, 0.0, 115.4, z1 + 0.2)
+    p.add(dome(6.0, 62.0, 24.0, 128.0, drop: 5.6, edge: 0.16, crown: 0.6), k.roof)
+    p.box(45.0, 1.2, 53.0, k.black, 0.0, 123.4, 34.0)
+    p.block(6.0, 1.6, 2.4, 0.5, k.black, 0.0, 124.6, 5.4)
+    for s in SIDES {
+        p.block(3.0, 1.6, 3.0, 0.5, k.silver, s * 18.0, 124.6, 62.4)
+    }
+    p.disc(6.0, 2.4, k.white, 0.0, 124.8, 78.0, .Y, 24)
+    p.disc(4.4, 1.0, k.black, 0.0, 126.2, 78.0, .Y, 24)
+    p.rod([-41.4, 114.0, -40.0], [-41.4, 114.0, 62.0], 3.0, k.white, 3.0, 16)
+    p.rod([-41.4, 114.0, -41.6], [-41.4, 114.0, -40.0], 3.2, k.black, 3.2, 16)
+    p.rod([-41.4, 114.0, 62.0], [-41.4, 114.0, 63.6], 3.2, k.black, 3.2, 16)
+    for z in [-34.0f64, 10.0, 56.0] {
+        p.box(3.0, 4.0, 2.4, k.black, -39.0, 114.0, z)
+    }
+    // Inside: seats, dash, a kitchen, a bed.
+    p.box(50.0, 1.4, 180.0, k.print, 0.0, 62.0, 1.0)
+    p.box(76.0, 1.4, 54.0, k.print, 0.0, 61.4, 0.0)
+    wheel_and_dash(mut p, k, -17.0, 86.0, -76.0, 35.0)
+    for s in SIDES {
+        seat(mut p, k, s * 17.0, 74.0, -56.0, k.tan)
+    }
+    driver(mut p, k, -17.0, 76.0, -54.0, plain(0x3f5f86, 0.9))
+    p.block(16.0, 24.0, 62.0, 0.8, wood, -27.0, 75.0, -2.0)
+    p.box(17.0, 1.0, 63.0, k.white, -27.0, 87.4, -2.0)
+    p.disc(4.0, 1.0, k.steel, -27.0, 88.0, -16.0, .Y, 18)
+    p.disc(3.0, 1.2, k.dark, -27.0, 88.0, 6.0, .Y, 16)
+    p.rod([-31.0, 88.0, -16.0], [-31.0, 94.0, -16.0], 0.6, k.steel)
+    p.block(66.0, 12.0, 44.0, 2.4, k.tan, 0.0, 76.0, 68.0)
+    p.block(28.0, 5.0, 12.0, 2.0, k.white, -16.0, 85.0, 82.0)
+    p.block(28.0, 5.0, 12.0, 2.0, cloth, 16.0, 85.0, 82.0)
+    p.box(1.0, 40.0, 2.0, wood, -20.0, 88.0, 31.0)
+    Places {
+        lamp: [0.0, 69.0, -99.0]
+        mount: [0.0, 100.0, -104.0]
+        rack: RackSpot { y: 123.0, z: -44.0, x: 32.0, l: 30.0 }
+        bar: .Some(BarSpot { y: 121.6, z: -80.0, x: 29.0 })
+        spare: SpareSpot { at: [-14.0, 80.0, z1 + 14.0], lean: PI / 2.0, carrier: true, legs: [] }
+        snorkel: SnorkelSpot { from: [40.6, 80.0, -66.0], foot: [42.8, 87.0, -72.0], top: [40.4, 124.0, -76.0] }
+        bumper: .Some(BumperSpot { y: 54.0, z: z0 - 4.0 })
+    }
+}
+fn van_round(z: f64) -> f64 {
+    let z0 = -95.0f64
+    let z1 = 96.0f64
+    let a = min(1.0, max(0.0, (z0 + 9.0 - z) / 9.0))
+    let b = min(1.0, max(0.0, (z - z1 + 7.0) / 7.0))
+    5.0 * (1.0 - sqrt(1.0 - a * a)) + 3.5 * (1.0 - sqrt(1.0 - b * b))
+}
+fn van_width(y: f64, z: f64 = 0.0) -> f64 { 40.4 - max(0.0, 62.0 - y) * 0.07 - van_round(z) }
+fn van_slope(y: f64) -> f64 {
+    let belt = 84.0f64
+    let z0 = -95.0f64
+    if y < belt { z0 } else { mix(z0, z0 + 11.0, (y - belt) / 34.0) }
+}
+fn van_lean(y: f64) -> f64 {
+    let belt = 84.0f64
+    40.4 - (y - belt) * 0.1
+}
+fn van_at(z: f64, y: f64, s: f64) -> [f64; 3] { [s * van_lean(y), y, z] }
+fn van_fx(y: f64) -> f64 { van_lean(y) - 3.4 }

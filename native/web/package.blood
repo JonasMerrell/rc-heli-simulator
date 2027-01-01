@@ -1,0 +1,8 @@
+/// The game as WebAssembly: what the page calls. The page only passes on OpenGL calls, keys, sticks and sound.
+Package {
+    name: "page"
+    src: "src"
+    entry: "page.root"
+    deps: [Dep { name: "crawler", allow_ffi: true }, Dep { name: "heli", allow_ffi: true }, Dep { name: "play", allow_ffi: true }, Dep { name: "menu" }, Dep { name: "net" }]
+    ffi: Ffi { symbols: ["c_*", "gl*"], common: Link { ld_flags: ["--allow-undefined"] } }
+}

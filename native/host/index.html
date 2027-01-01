@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Rock Crawler">
+<title>Rock Crawler</title>
+<link rel="icon" href="<!--ICON-->">
+<style>
+html, body { margin: 0; height: 100%; background: #0d0f11; overflow: hidden; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; outline: 0; touch-action: none; }
+#say { position: fixed; inset: 0; display: grid; place-items: center; color: #d8dde2; font: 17px system-ui; pointer-events: none; }
+#edges { position: fixed; visibility: hidden; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+#field { position: fixed; left: 0; top: 0; width: 1px; height: 1px; border: 0; padding: 0; opacity: 0; font-size: 16px; }
+/* The menu again as real elements, for screen readers: nobody sees them, and mouse and fingers go through to the canvas. */
+#read, #live { position: fixed; inset: 0; overflow: clip; opacity: 0; pointer-events: none; }
+#read *:not(option) { position: absolute; margin: 0; padding: 0; border: 0; min-width: 1px; min-height: 1px; box-sizing: border-box; overflow: hidden; pointer-events: none; font-size: 16px; }
+#read :is(h1, h2, p) { left: 0; top: 0; width: 1px; height: 1px; } #read [role$=group], #read [role=tablist] { position: static; overflow: visible; }
+</style>
+</head>
+<body>
+<canvas id="view" role="img" aria-label="The game"></canvas><main id="read"></main><div id="live" role="status" aria-live="polite"></div><div id="edges"></div><input id="field" autocomplete="off" autocapitalize="off" spellcheck="false" tabindex="-1" aria-hidden="true"><div id="say">Loading…</div>
+<!--ASSETS-->
+<script type="module">/*SCRIPT*/</script>
+</body>
+</html>

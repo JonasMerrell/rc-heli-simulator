@@ -1,0 +1,19 @@
+/// The vehicles of Rock Crawler, built from numbers: no files, no graphics chip, no clock.
+///
+///     let goods = craft.Goods.from_bytes(move bytes)        // data/craft.bin, once
+///     let build = craft.build_of("scout", chosen)           // how it comes, with what was chosen on top
+///     let model = craft.build(goods, "scout", craft.shape_of("scout", build))
+///     let spec = craft.spec_of("scout", build)              // for the simulation
+///     model.pose(craft.Pose { steer: 0.4, wheel: 12.0 })    // each frame; then model.world(i), or its nodes
+///
+/// `vehicles`, `vehicle`, `parts`, `part_text`, `looks_for` and `fits` are what the garage shows.
+///
+/// The solids (boxes, lathes, tubes, cut plates and the like) lay out their corners as three.js does, so that both versions of the game
+/// can be compared number by number: three.js, MIT licence, copyright 2010 to 2025 three.js authors. The cutting of plates into
+/// triangles follows earcut: ISC licence, copyright 2016 Mapbox. The letters are Barlow Semi Condensed: SIL Open Font Licence.
+///
+/// tables.blood and specs_tests.blood are written by tools, data/craft.bin too (tools/pack.mjs). compare/ holds the check against the browser version:
+/// with "craft/compare" among the members of the workspace, `blood build show.main --release -o <show>`, then `node native/craft/compare/compare.mjs <show> <folder>`.
+namespace craft
+
+pub fn root() {}

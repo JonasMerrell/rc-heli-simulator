@@ -1,0 +1,328 @@
+/// Graphics, the FPS, a controller's first press, the keyboard for a controller and what a screen reader is told.
+namespace menu
+
+priv const X: str = "Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e Product: 0b12)"
+priv fn ready(kept: str, w: f64, h: f64, ratio: f64, coarse: bool) -> Menu {
+    let m = Menu.new(Kept { settings: kept.clone() }, 0.5, coarse)
+    m.note_words()
+    m.set_maps([MapCard { key: "rocks", title: "Park", about: "Rocks", picture: "park" }, MapCard { key: "coast", title: "Coast", about: "Sea" }])
+    m.set_garage(Garage { trucks: [TruckCard { key: "pickup", name: "Pickup", about: "Steady" }], standard: "pickup", groups: [Group { title: "Colours", parts: [Part { id: "paint", label: "Paint", kind: .Swatches, choices: [Choice { id: "a", label: "Red", colour: "#aa0000" }, Choice { id: "b", label: "Blue", colour: "#0000aa" }], chosen: "a" }] }] })
+    m.resize(w, h, ratio, Insets {})
+    m.set_full(coarse, false)
+    m.load_map()
+    m.set_ready()
+    let _ = m.take_acts()
+    m
+}
+priv fn pad() -> Pad { Pad { id: X.clone(), standard: true, axes: Vec.filled<f64>(4, 0.0), buttons: Vec.filled<Press>(17, Press {}) } }
+priv fn held(p: Pad, b: u64) -> Pad { let q = p.clone(); q.buttons[b] = Press { pressed: true, value: 1.0 }; q }
+priv fn go_on_for(mut m: Menu, p: Pad, ms: u64) -> Controls { let c = Controls {}; for _i in 0..ms / 16 + 1 { m.set_pads([p.clone()]); c = m.step(0.016); let _ = m.draw() }; c }
+priv fn hit(mut m: Menu, b: u64) { let _ = go_on_for(mut m, held(pad(), b), 60); let _ = go_on_for(mut m, pad(), 60) }
+priv fn row_of(m: Menu, key: str) -> What { for n in 0..m.rows.len() { if m.rows[n].key == key { return What.Set { n } } }; What.None }
+priv fn pick_word(mut m: Menu, key: str, v: str) { let w = row_of(m, key); if w is .Set { n } { for i in 0..m.rows[n].values.len() { if m.rows[n].values[i] == v { m.choose_option(w, i) } } } }
+priv fn settings_told(mut m: Menu) -> str { let s = ""; for a in m.take_acts() { if a is .Setting { key } { s.push("$key ") } }; s }
+priv fn has_words(m: Menu, words: str) -> bool { for w in m.words_there() { if w.0.contains(words) { return true } }; false }
+
+test "a ready-made quality stands for a set of values" {
+    let m = ready("", 1280.0, 720.0, 1.0, false)
+    let s = m.settings()
+    assert s.detail == "high" && s.pic == ready_made("high") && s.pic.most == 2.0 && s.pic.shadows == 3 && s.limit == 0.0
+    pick_word(mut m, "detail", "medium")
+    assert settings_told(mut m) == "detail "
+    let p = m.settings().pic
+    assert p.shapes == 1 && p.plants == 1 && p.most == 1.5 && p.water == 1 && p.splash == 1 && p.corners && p.glow && p.film && !p.mirror && !p.haze && p.auto && p.shadows == 3
+    pick_word(mut m, "detail", "low")
+    let q = m.settings().pic
+    assert q == Graphics { shapes: 0, plants: 0, scale: 1.0, most: 1.0, auto: false, smooth: 4, shadows: 2, water: 0, splash: 0, corners: false, glow: false, mirror: false, haze: false, film: false }
+    assert m.in_force("gShadows") == "medium" && m.in_force("gGlow") == "no"
+}
+test "changing one part makes the quality your own, and it comes back" {
+    let m = ready("{\"detail\":\"medium\"}", 1280.0, 720.0, 1.0, false)
+    m.show(GRAPHICS, 0.0)
+    pick_word(mut m, "gShadows", "off")
+    assert settings_told(mut m) == "gShadows "
+    let s = m.settings()
+    assert s.detail == "own" && s.pic == Graphics { shadows: 0, most: 2.0, ..ready_made("medium") }
+    // A tick and the slider do the same.
+    m.click(row_of(m, "gHaze"))
+    m.set_range(row_of(m, "gScale"), 71.0)
+    assert m.settings().pic.haze && m.settings().pic.scale == 0.7
+    pick_word(mut m, "detail", "high")
+    assert m.settings().pic == ready_made("high")
+    pick_word(mut m, "detail", "own")
+    assert m.settings().pic.shadows == 0 && m.settings().pic.haze && m.settings().pic.scale == 0.7 && m.settings().pic.shapes == 1
+    // Choosing what is there already changes nothing.
+    pick_word(mut m, "detail", "low")
+    let _ = m.take_acts()
+    pick_word(mut m, "gWater", "low")
+    assert m.settings().detail == "low" && settings_told(mut m) == ""
+    // Speed is no part of it.
+    pick_word(mut m, "gLimit", "60")
+    assert m.settings().detail == "low" && m.settings().limit == 60.0 && settings_told(mut m) == "gLimit "
+}
+test "your own begins with what was in force, as sharp as it was" {
+    let m = ready("{\"detail\":\"low\"}", 390.0, 844.0, 2.0, true)
+    assert m.sharp() == 50.0
+    pick_word(mut m, "detail", "own")
+    let p = m.settings().pic
+    assert m.settings().detail == "own" && p.scale == 0.5 && p.shapes == 0 && p.shadows == 2 && !p.film
+    // Damaged values count as high.
+    let d = ready("{\"detail\":\"own\",\"gShapes\":\"?\",\"gScale\":7,\"gSmooth\":\"9\"}", 1280.0, 720.0, 1.0, false).settings().pic
+    assert d.shapes == 2 && d.scale == 0.5 && d.smooth == 4
+}
+test "seven tabs fit at every size" {
+    for size in [(1920.0f64, 1080.0f64, 1.0f64), (1280.0, 720.0, 1.0), (844.0, 390.0, 3.0), (780.0, 360.0, 3.0), (568.0, 320.0, 2.0), (360.0, 780.0, 3.0), (320.0, 568.0, 2.0), (430.0, 932.0, 3.0), (768.0, 1024.0, 2.0)] {
+        for side in [0.0f64, 44.0] {
+            let m = ready("", size.0, size.1, size.2, size.0 < 1000.0)
+            let players: Vec<Player> = []
+            for i in 0..11u64 { players.push(Player { id: i, name: "A", truck: "B", map: "rocks" }) }
+            m.set_net(Net { status: .On, players: move players })
+            m.resize(size.0, size.1, size.2, Insets { left: if size.0 > size.1 { side } else { 0.0 } })
+            let _ = m.draw()
+            let n: u64 = 0
+            for i in m.items { if i.what is .Tab { .. } {
+                n += 1
+                assert i.b.right() <= m.cx + m.cw + 0.5 && i.b.w >= 30.0 && i.b.h >= 35.0
+                for j in m.items { if j.what is .Tab { .. } && j.what != i.what { assert i.b.meet(j.b).w <= 0.0 || i.b.meet(j.b).h <= 0.0 } }
+            } }
+            assert n == 7 && m.sec.h > 40.0
+        }
+    }
+}
+test "F3 shows the FPS where nothing else is" {
+    for size in [(1920.0f64, 1080.0f64, 1.0f64), (1280.0, 720.0, 1.0), (640.0, 700.0, 1.0), (844.0, 390.0, 3.0), (780.0, 360.0, 3.0), (568.0, 320.0, 2.0), (360.0, 780.0, 3.0), (320.0, 568.0, 2.0), (768.0, 1024.0, 2.0)] {
+        let m = ready("", size.0, size.1, size.2, size.0 < 1000.0 && size.0 != 640.0)
+        m.set_speed(Speed { fps: 59.7, low: 41.0, ms: 5.24, triangles: 1240000, draws: 320, w: 1280, h: 720 })
+        let _ = m.draw()
+        assert !has_words(m, "FPS")
+        for driving in [false, true] {
+            if driving { m.stand_by() }
+            for how in ["yes", "more", "no"] {
+                assert m.key("F3", true, false, false, false)
+                let _ = m.key("F3", false, false, false, false)
+                m.note("The wheels are just spinning. Back up and try another line.")
+                let _ = m.step(0.016)
+                let _ = m.draw()
+                assert m.cfg.is("gFps", how)
+                if how == "no" { assert !has_words(m, " FPS"); continue }
+                assert has_words(m, "60") && has_words(m, "FPS")
+                let b = m.pace_at
+                if driving {
+                    assert b.w > 0.0 && b.x >= 0.0 && b.right() <= m.w && b.bottom() <= m.h
+                    for i in m.items { let c = i.b.meet(b); assert c.w <= 0.0 || c.h <= 0.0 }
+                    let own: u64 = 0
+                    for w in m.words_there() { let c = w.1.meet(b); if c.w > 0.5 && c.h > 0.5 { own += 1; assert w.1.x >= b.x && w.1.right() <= b.right() + 0.5 } }
+                    assert own == (if how == "yes" || b.h < 30.0 { 2u64 } else { 12 })
+                } else if b.w > 0.0 { assert b.x > m.panel_width() } else { for i in m.items { assert i.b.y > 22.0 } }
+            }
+        }
+    }
+}
+test "the FPS stand still while the figures change" {
+    let m = ready("{\"gFps\":\"more\"}", 1280.0, 720.0, 1.0, false)
+    m.stand_by()
+    let was: Option<Box> = .None
+    for f in [9.0f64, 60.0, 144.0] { m.set_speed(Speed { fps: f, low: f / 2.0, ms: 1000.0 / f, triangles: (f * 9000.0).to_u64(), draws: f.to_u64(), w: 640, h: 360 }); let _ = m.draw(); if was is .Some(b) { assert b == m.pace_at }; was = .Some(m.pace_at) }
+}
+test "the program does not speak of a page or a browser" {
+    let m = ready("{\"pad\":\"own\"}", 1280.0, 720.0, 1.0, false)
+    m.set_program(true)
+    m.set_from_file(true)
+    m.no_full()
+    for status in [Status.Off, Status.On] {
+        m.set_net(Net { status })
+        for page in 0..PAGES { m.show(page, 0.0); for w in m.words_there() { assert !w.0.contains("this page") && !w.0.contains("This page") && !w.0.contains("The browser") && !w.0.contains("This browser") } }
+    }
+}
+test "a controller's buttons work before a stick has moved" {
+    let m = ready("", 1280.0, 720.0, 1.0, false)
+    m.stand_by()
+    let _ = go_on_for(mut m, pad(), 100)
+    assert m.source() == .Keyboard
+    hit(mut m, 3)
+    assert m.settings().high_gear && m.source() == .Radio
+    hit(mut m, 9)
+    assert m.is_open()
+    // Closing it with B or A does not also lift the truck or change the view.
+    let _ = m.take_acts()
+    let _ = go_on_for(mut m, held(pad(), 1), 60)
+    assert !m.is_open()
+    let _ = go_on_for(mut m, pad(), 60)
+    for a in m.take_acts() { assert a != Act.Lift && a != Act.View }
+    // The trigger drives at once, too.
+    let n = ready("", 1280.0, 720.0, 1.0, false)
+    n.stand_by()
+    let _ = go_on_for(mut n, pad(), 50)
+    assert go_on_for(mut n, held(pad(), 7), 50).drive == 1.0
+}
+test "what a controller holds or leans on as it comes does nothing" {
+    for own in ["sticks", "own"] {
+        let m = ready("{\"pad\":\"$own\"}", 1280.0, 720.0, 1.0, false)
+        m.stand_by()
+        let _ = m.take_acts()
+        let odd = held(held(held(held(pad(), 0), 9), 7), 12)
+        odd.axes[1] = -0.4
+        odd.axes[0] = 0.3
+        odd.axes[3] = 0.5
+        let c = go_on_for(mut m, odd, 500)
+        assert c.drive == 0.0 && c.steer == 0.0 && c.look_y == 0.0 && !m.is_open() && m.settings().cam == "pilot" && m.settings().speed == 100.0 && m.take_acts().len() == 0
+        // It drifts on slowly while another button is pressed: still nothing drives.
+        odd.axes[1] = -0.45
+        let d = go_on_for(mut m, held(odd, 3), 100)
+        assert d.drive == 0.0 && d.steer == 0.0 && d.look_y == 0.0 && m.settings().high_gear
+        // Let go and pressed again it counts, and a pushed stick does.
+        let _ = go_on_for(mut m, pad(), 50)
+        let e = pad()
+        e.axes[1] = -1.0
+        assert go_on_for(mut m, e, 100).drive > 0.9
+        assert go_on_for(mut m, held(pad(), 7), 100).drive > 0.9
+        hit(mut m, 9)
+        assert m.is_open()
+    }
+    // In the menu it chooses nothing either.
+    let m = ready("", 1280.0, 720.0, 1.0, false)
+    let _ = go_on_for(mut m, held(held(pad(), 0), 1), 300)
+    assert !m.by_pad && m.is_open()
+}
+test "a name is typed with a controller alone" {
+    for size in [(1280.0f64, 720.0f64), (360.0, 780.0), (568.0, 320.0)] {
+        let m = ready("{\"name\":\"Kim\"}", size.0, size.1, 1.0, size.0 < 1000.0)
+        let _ = go_on_for(mut m, pad(), 100)
+        m.show(PLAYERS, 0.0)
+        hit(mut m, 13)
+        assert m.focus == What.Field { n: 0 } && m.board.is_none() && m.typing().is_none()
+        hit(mut m, 0)
+        assert m.board.is_some() && m.typing().is_none()
+        // Everything is on the screen.
+        for w in m.words_there() { if w.0 == "Shift" || w.0 == "Done" || w.0 == "q" || w.0 == "p" { assert w.1.x > 0.0 && w.1.right() < m.panel_width() && w.1.bottom() < m.h } }
+        for _i in 0..4u64 { hit(mut m, 1) }
+        // B with nothing left goes back; open it again.
+        assert m.board.is_none() && m.settings().name.starts_with("Driver") == false
+        hit(mut m, 0)
+        assert m.board is .Some(k) && k.upper
+        hit(mut m, 0)
+        hit(mut m, 15)
+        hit(mut m, 0)
+        assert m.typed == "Qw"
+        hit(mut m, 5)
+        hit(mut m, 4)
+        hit(mut m, 13)
+        hit(mut m, 0)
+        assert m.typed == "Qw S"
+        // Down to the last row and along it: Done.
+        for _i in 0..2u64 { hit(mut m, 13) }
+        assert m.board is .Some(k) && k.row == LAST
+        for _i in 0..5u64 { if m.board is .Some(k) && k.special() != .Some(Special.Done) { hit(mut m, 15) } }
+        hit(mut m, 0)
+        assert m.board.is_none() && m.settings().name == "Qw S" && m.is_open()
+        // Start keeps the words, too, and does not drive off.
+        hit(mut m, 13)
+        hit(mut m, 0)
+        hit(mut m, 0)
+        hit(mut m, 9)
+        assert m.board.is_none() && m.settings().room == "q" && m.is_open()
+        // A mouse or a finger takes it away.
+        hit(mut m, 0)
+        m.pointer(1, .Down, 5.0, 5.0, .Finger)
+        assert m.board.is_none()
+    }
+}
+test "every key of the controller's keyboard can be reached" {
+    for signs in [false, true] {
+        let seen: Vec<str> = []
+        for row in 0..=LAST { for col in 0..(if row == LAST { 5u64 } else { 10 }) {
+            let k = Keys { row: 0, col: 0, signs }
+            for _i in 0..row { k.move_on(DOWN) }
+            let n: u64 = 0
+            while k.col != col && n < 10 { k.move_on(TO_RIGHT); n += 1 }
+            assert k.row == row && k.col == col
+            if row < LAST { let l = k.letter(row, col); assert l.len() > 0 && !seen.contains(l); seen.push(l) }
+        } }
+        assert seen.len() == 40
+    }
+}
+test "the words on a phone stand clear of the buttons" {
+    for size in [(360.0f64, 780.0f64), (390.0, 844.0), (320.0, 568.0), (780.0, 360.0), (568.0, 320.0)] {
+        let m = ready("", size.0, size.1, 3.0, true)
+        m.stand_by()
+        for words in ["Lights on", "The wheels are just spinning. Back up and try another line."] {
+            m.note(words)
+            let _ = m.draw()
+            let n: u64 = 0
+            for w in m.words_there() { if words.contains(w.0) && w.0 != "Lights" { n += 1; for i in m.items { let c = i.b.meet(w.1); assert c.w <= 0.0 || c.h <= 1.0 }; for v in m.words_there() { if !words.contains(v.0) { let c = v.1.meet(w.1); assert c.w <= 0.0 || c.h <= 1.0 } } } }
+            assert n > 0
+        }
+    }
+}
+
+// ---- Screen readers -------------------------------------------------------------------------------------------------------------
+
+priv fn told(mut m: Menu) -> Json { for _i in 0..12u64 { let _ = m.step(0.016) }; let _ = m.draw(); let t = m.mirror() ?? ""; Json.kept(t) }
+priv fn thing_named(j: Json, name: str) -> Json { if j.at("all") is .Some(a) { for v in j.vals[a].vals { if v.str_or("n", "") == name { return v.clone() } } }; Json.empty() }
+test "a screen reader gets everything that can be used" {
+    let m = ready("", 1280.0, 720.0, 1.0, false)
+    for page in 0..PAGES {
+        m.show(page, 0.0)
+        let j = told(mut m)
+        assert j.str_or("tab", "") == TABS[page]
+        let ids: Vec<str> = []
+        if j.at("all") is .Some(a) { for v in j.vals[a].vals { let i = v.str_or("i", ""); if i != "" { assert v.str_or("n", "") != "" && !ids.contains(i); ids.push(i) } } }
+        for i in m.items { assert ids.contains(i.what.id()) }
+        assert thing_named(j, TABS[page]).num_or("on", -1.0) == 1.0
+    }
+}
+test "a screen reader changes things and hears about it" {
+    let m = ready("", 1280.0, 720.0, 1.0, false)
+    m.show(GRAPHICS, 0.0)
+    let q = thing_named(told(mut m), "Quality")
+    assert q.str_or("k", "") == "select" && q.num_or("v", 9.0) == 0.0
+    // Nothing changed, nothing is said.
+    for _i in 0..20u64 { let _ = m.step(0.016); let _ = m.draw() }
+    assert m.mirror().is_none()
+    m.use_item(q.str_or("i", ""), "2")
+    assert m.settings().detail == "low" && m.focus.id() == q.str_or("i", "")
+    let j = told(mut m)
+    assert thing_named(j, "Quality").num_or("v", 9.0) == 2.0 && thing_named(j, "Film look (grain, darker edges)").num_or("on", 9.0) == 0.0 && j.str_or("focus", "") == q.str_or("i", "")
+    m.use_item(thing_named(j, "Sharpness").str_or("i", ""), "75")
+    m.use_item(thing_named(j, "Film look (grain, darker edges)").str_or("i", ""), "")
+    assert m.settings().pic.scale == 0.75 && m.settings().pic.film && m.settings().detail == "own"
+    m.use_item("tab2", "")
+    let p = told(mut m)
+    let f = thing_named(p, "Your name")
+    assert f.str_or("k", "") == "text"
+    m.use_item(f.str_or("i", ""), "Someone “new”")
+    m.focus_item(thing_named(p, "Room").str_or("i", ""))
+    assert m.settings().name == "Someone “new”" && m.focus == What.Field { n: 1 }
+    m.use_item("field0", "")
+    m.use_item("go", "")
+    assert m.settings().name == "" && !m.is_open()
+    // While driving: the buttons, and notes in the live line; then quiet.
+    let d = told(mut m)
+    assert thing_named(d, "Menu").str_or("i", "") == "menu" && d.num_or("open", 1.0) == 0.0
+    m.use_item("gear", "")
+    assert m.settings().high_gear && told(mut m).str_or("say", "") == "High gear: fast"
+    for _i in 0..200u64 { let _ = m.step(0.016); let _ = m.draw() }
+    let _ = m.mirror()
+    for _i in 0..60u64 { let _ = m.step(0.016); let _ = m.draw(); assert m.mirror().is_none() }
+    m.set_ride(Ride { volts: 6.6 }, "rock")
+    assert told(mut m).str_or("say", "") == "Battery low"
+    m.use_item("menu", "")
+    assert m.is_open()
+}
+test "a trigger gives as much throttle as it is pulled" {
+    for own in ["sticks", "triggers", "radio", "own"] {
+        let m = ready("{\"pad\":\"$own\"}", 1280.0, 720.0, 1.0, false)
+        m.stand_by()
+        let _ = go_on_for(mut m, pad(), 100)
+        for i in 1..51u64 {
+            let v = i.to_f64() / 50.0
+            for way in [7u64, 6] {
+                // A browser says pressed from an eighth of the way on.
+                let p = pad()
+                p.buttons[way] = Press { pressed: v > 0.117, value: v }
+                let want = if v < 0.03 { 0.0 } else if way == 7 { v } else { -v }
+                assert std.f64.abs(go_on_for(mut m, p, 20).drive - want) < 0.001
+            }
+        }
+    }
+}

@@ -1,0 +1,565 @@
+/// Fewer triangles for a finished vehicle. Corners are pulled along edges onto their neighbours, the one that changes the shape
+/// least first, for as long as nothing moves further than allowed and no side of it looks another way than before.
+namespace craft
+
+/// How much may change. `far`: millimetres that the surface may move away from any corner it had, for wheels, running gear and bodies.
+/// `round`: how far a face may look away from the sides of its corners, as a cosine: rods keep at least 6 or 4 sides by it.
+/// Where it stays nearer than `tiny`, as on thin wires, fewer will do.
+/// `bent` and `tone`: how much its shading (a cosine) and its colour may change at any corner it had.
+@derive(Copy)
+struct Slack { far: [f64; 3], round: f64, bent: f64, tone: f64, tiny: f64 }
+
+fn slack_of(level: u64) -> Slack {
+    if level == 1 { Slack { far: [0.5, 0.4, 0.55], round: 0.75, bent: 0.84, tone: 0.06, tiny: 0.2 } } else { Slack { far: [0.7, 0.9, 0.9], round: 0.55, bent: 0.75, tone: 0.12, tiny: 0.5 } }
+}
+/// Makes a vehicle easier to draw. `level` 2 leaves it as it is, 1 can't be told apart from where one drives, 0 is as few as still look right.
+/// The belts, which bend around the tank's wheels by their corners, and shapes with a picture on them stay as they are.
+pub fn Model.thin(mut m: Model, level: u64) {
+    if level >= 2 { return }
+    let slack = slack_of(level)
+    for i in 0..m.shapes.len() {
+        let (kind, stretch, used, shiny) = m.role(i)
+        if !used || m.shapes[i].uv.len() > 0 || m.shapes[i].link.len() > 0 { continue }
+        let s = std.mem.replace(mut m.shapes[i], Shape { p: [], n: [], uv: [], color: [], surf: [], link: [], idx: [] })
+        // The tank's prints have wide flat sides, on which a corner with another side or shade would show as a wedge.
+        let printed = s.color.len() > 0 && s.surf.len() == 0
+        let how = if shiny { Slack { bent: if level == 1 { 0.9985 } else { 0.98 }, tiny: 0.0, ..slack } } else if printed { Slack { bent: 0.95, tone: 0.04, tiny: 0.0, ..slack } } else { slack }
+        m.shapes[i] = thinner(move s, stretch, slack.far[kind], how, kind == 0)
+    }
+}
+/// What a shape belongs to (0 a wheel, 1 the running gear, 2 the rest), how far it is stretched where it is drawn, whether it is drawn
+/// at all, and whether it is painted: there, lights and the sky mirror themselves, and every small change of a side shows.
+fn Model.role(m: Model, shape: u64) -> (u64, [f64; 3], bool, bool) {
+    let (kind, stretch, used, shiny): (u64, [f64; 3], bool, bool) = (2, ONES, false, false)
+    for i in 0..m.nodes.len() {
+        if m.nodes[i].shape != shape.to_i64() { continue }
+        let (up, long): (i64, [f64; 3]) = (i.to_i64(), [1000.0; 3])
+        while up >= 0 {
+            let u = up.to_u64()
+            if m.wheels.contains(u) { kind = 0 }
+            let geared = m.gear.axles.contains(u)
+            for q in m.gear.struts { if q.node == u { geared = true } }
+            for q in m.gear.servos { if q.tie == u || q.drag == u { geared = true } }
+            if kind != 0 && geared { kind = 1 }
+            // What is stretched hangs straight on what stretches it, without being turned.
+            for k in 0..3u64 { long[k] *= abs(m.nodes[u].scale[k]) }
+            up = m.nodes[u].up
+        }
+        for k in 0..3u64 { stretch[k] = max(if used { stretch[k] } else { 1e-3 }, long[k]) }
+        let c = m.coats[m.nodes[i].coat]
+        shiny = !c.painted && !c.belt
+        used = true
+    }
+    (kind, stretch, used, shiny)
+}
+
+/// The sum of squared distances to planes, weighed by area.
+@derive(Copy)
+struct Planes { xx: f64 = 0.0, xy: f64 = 0.0, xz: f64 = 0.0, yy: f64 = 0.0, yz: f64 = 0.0, zz: f64 = 0.0, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, one: f64 = 0.0, area: f64 = 0.0 }
+fn plane_of(n: [f64; 3], p: [f64; 3], w: f64) -> Planes {
+    let d = -dot(n, p)
+    Planes { xx: w * n[0] * n[0], xy: w * n[0] * n[1], xz: w * n[0] * n[2], yy: w * n[1] * n[1], yz: w * n[1] * n[2], zz: w * n[2] * n[2], x: w * n[0] * d, y: w * n[1] * d, z: w * n[2] * d, one: w * d * d, area: w }
+}
+fn Planes.with(a: Planes, b: Planes) -> Planes { Planes { xx: a.xx + b.xx, xy: a.xy + b.xy, xz: a.xz + b.xz, yy: a.yy + b.yy, yz: a.yz + b.yz, zz: a.zz + b.zz, x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, one: a.one + b.one, area: a.area + b.area } }
+/// The mean squared distance of a point from them.
+fn Planes.off(q: Planes, p: [f64; 3]) -> f64 {
+    let (x, y, z) = (p[0], p[1], p[2])
+    let s = x * (q.xx * x + 2.0 * (q.xy * y + q.xz * z + q.x)) + y * (q.yy * y + 2.0 * (q.yz * z + q.y)) + z * (q.zz * z + 2.0 * q.z) + q.one
+    abs(s) / (q.area + 1e-12)
+}
+
+/// A pull of one place onto another, waiting for its turn. `age`: how often `from` had changed when its cost was worked out.
+@derive(Copy)
+struct Pull { cost: f64, from: u32, to: u32, age: u32 }
+fn before(a: Pull, b: Pull) -> bool { a.cost < b.cost || a.cost == b.cost && (a.from < b.from || a.from == b.from && a.to < b.to) }
+fn queue(mut h: Vec<Pull>, e: Pull) {
+    let i = h.len()
+    h.push(e)
+    while i > 0 {
+        let up = (i - 1) / 2
+        if !before(e, h[up]) { break }
+        h[i] = h[up]
+        i = up
+    }
+    h[i] = e
+}
+fn next_of(mut h: Vec<Pull>) -> Pull {
+    let (first, e, n) = (h[0], h[h.len() - 1], h.len() - 1)
+    h.truncate(n)
+    if n == 0 { return first }
+    let i: u64 = 0
+    loop {
+        let k = i * 2 + 1
+        if k >= n { break }
+        if k + 1 < n && before(h[k + 1], h[k]) { k += 1 }
+        if !before(h[k], e) { break }
+        h[i] = h[k]
+        i = k
+    }
+    h[i] = e
+    first
+}
+
+const NOWHERE: u32 = 0xffffffff
+/// A shape being thinned: triangles between places. A corner of a triangle is a number 3 * triangle + 0, 1 or 2.
+struct Weave {
+    s: Shape
+    /// Places, stretched as they are drawn; how far the surface has moved from what was there already; what planes meet there.
+    /// `own`: a corner of the old shape that was there.
+    p: Vec<[f64; 3]>, own: Vec<u32>, stray: Vec<f64>, planes: Vec<Planes>, age: Vec<u32>
+    /// For each corner: its place, the corner of the old shape whose side and colour it has, and the next corner at the same place.
+    at: Vec<u32>, look: Vec<u32>, next: Vec<u32>
+    /// The first and last corner at each place.
+    first: Vec<u32>, last: Vec<u32>
+    n: Vec<[f64; 3]>, live: Vec<bool>
+    /// Which places have been seen in round `round`.
+    seen: Vec<u32>, round: u32
+    slack: Slack, far: f64
+    /// Notes while a pull is tried: looks at the place that goes, with those they become; triangles that stay, with their new looks.
+    from: Vec<u32>, into: Vec<u32>, stay: Vec<u32>, worn: Vec<u32>
+    parts: Vec<Sector>
+}
+/// The triangles around a place that share a look there: how near they come to it after a pull, and how it looks there.
+@derive(Copy)
+struct Sector { look: u32, d: f64, n: [f64; 3], c: [f64; 3], corners: [u32; 3] }
+
+fn Weave.tone(w: Weave, a: u32) -> [f64; 3] { if w.s.color.len() > 0 { at3(w.s.color, a.to_u64()) } else { [0.0; 3] } }
+fn far_apart(a: [f64; 3], b: [f64; 3]) -> f64 { max(abs(a[0] - b[0]), max(abs(a[1] - b[1]), abs(a[2] - b[2]))) }
+/// Whether two old corners have the same colour and are of the same stuff.
+fn Weave.alike(w: Weave, a: u32, b: u32, tone: f64) -> bool {
+    if a == b { return true }
+    if w.s.surf.len() > 0 {
+        let (i, j) = (a.to_u64() * 2, b.to_u64() * 2)
+        if w.s.surf[i] != w.s.surf[j] || w.s.surf[i + 1] != w.s.surf[j + 1] { return false }
+    }
+    w.s.color.len() == 0 || far_apart(w.tone(a), w.tone(b)) <= tone
+}
+
+@overflow(wrap)
+fn weave(move s: Shape, stretch: [f64; 3], far: f64, slack: Slack) -> Weave {
+    let shape = s
+    let corners = shape.p.len() / 3
+    let idx = if shape.idx.len() > 0 { shape.idx.clone() } else { [i.to_u32() for i in 0..corners] }
+    let total = idx.len() - idx.len() % 3
+    let w = Weave {
+        s: shape, p: Vec.with_capacity<[f64; 3]>(corners / 4), own: Vec.with_capacity<u32>(corners / 4), stray: [], planes: [], age: [], at: Vec.with_capacity<u32>(total), look: Vec.with_capacity<u32>(total), next: Vec.filled<u32>(total, NOWHERE), first: [], last: [], n: Vec.with_capacity<[f64; 3]>(corners)
+        live: Vec.filled<bool>(total / 3, true), seen: [], round: 0, slack, far, from: [], into: [], stay: [], worn: [], parts: []
+    }
+    // Corners at the same place, to about 0.002 mm, are one place. The odd start keeps round numbers off the borders of the steps.
+    let size: u64 = 64
+    while size < corners * 2 { size *= 2 }
+    let slots = Vec.filled<u32>(size, NOWHERE)
+    let (keys, place) = (Vec.with_capacity<u64>(corners / 4), Vec.with_capacity<u32>(corners))
+    let plain = far_apart(stretch, ONES) < 1e-6
+    for i in 0..corners {
+        let (q, n) = (at3(w.s.p, i), at3(w.s.n, i))
+        let (key, z): (u64, [f64; 3]) = (0, [0.0; 3])
+        for k in 0..3u64 {
+            z[k] = q[k] * stretch[k]
+            key = (key << 21) | ((z[k] * 512.0 + 1048576.3719).to_i64().cast_unsigned() & 2097151)
+        }
+        let h = key ^ (key >> 21) ^ (key >> 42)
+        let slot = ((h & 0xffffffff) * 2654435761 >> 12) & (size - 1)
+        while slots[slot] != NOWHERE && keys[slots[slot].to_u64()] != key { slot = (slot + 1) & (size - 1) }
+        if slots[slot] == NOWHERE {
+            slots[slot] = w.p.len().to_u32()
+            w.p.push(z)
+            w.own.push(i.to_u32())
+            keys.push(key)
+        }
+        place.push(slots[slot])
+        w.n.push(if plain { n } else { unit([n[0] / stretch[0], n[1] / stretch[1], n[2] / stretch[2]]) })
+    }
+    let n = w.p.len()
+    w.stray = Vec.filled<f64>(n, 0.0)
+    w.planes = Vec.filled<Planes>(n, Planes {})
+    w.age = Vec.filled<u32>(n, 0)
+    w.seen = Vec.filled<u32>(n, 0)
+    w.first = Vec.filled<u32>(n, NOWHERE)
+    w.last = Vec.filled<u32>(n, NOWHERE)
+    for t in 0..total / 3 {
+        let (a, b, c) = (place[idx[t * 3].to_u64()], place[idx[t * 3 + 1].to_u64()], place[idx[t * 3 + 2].to_u64()])
+        for q in [a, b, c] { w.at.push(q) }
+        for k in 0..3u64 { w.look.push(idx[t * 3 + k]) }
+        // Triangles without any area are dropped here.
+        let side = w.side(a, b, c)
+        let l = long(side)
+        if a == b || b == c || a == c || l < 1e-9 { w.live[t] = false; continue }
+        let q = plane_of(scaled(side, 1.0 / l), w.p[a.to_u64()], l)
+        for k in 0..3u64 {
+            let (i, u) = (t * 3 + k, w.at[t * 3 + k].to_u64())
+            w.planes[u] = w.planes[u].with(q)
+            w.matched(u, idx[i])
+            // The same look as another corner here: they count as one.
+            let e = w.first[u]
+            while e != NOWHERE {
+                let o = w.look[e.to_u64()]
+                if dot(w.n[o.to_u64()], w.n[idx[i].to_u64()]) > 0.9999 && w.alike(o, idx[i], 1e-4) { w.look[i] = o; break }
+                e = w.next[e.to_u64()]
+            }
+            if w.last[u] == NOWHERE { w.first[u] = i.to_u32() } else { w.next[w.last[u].to_u64()] = i.to_u32() }
+            w.last[u] = i.to_u32()
+        }
+    }
+    w
+}
+/// The back of a thin sheet of burnt metal takes on the colours of its front, which it only has in the wrong order.
+fn Weave.matched(mut w: Weave, u: u64, a: u32) {
+    if w.s.color.len() == 0 || w.s.surf.len() == 0 || w.s.surf[a.to_u64() * 2 + 1] < 0.9f32 { return }
+    let e = w.first[u]
+    while e != NOWHERE {
+        let (o, i) = (w.look[e.to_u64()], a.to_u64())
+        if dot(w.n[o.to_u64()], w.n[i]) < -0.999 && w.alike(o, a, 9.0) {
+            for k in 0..3u64 { w.s.color[i * 3 + k] = w.s.color[o.to_u64() * 3 + k] }
+            return
+        }
+        e = w.next[e.to_u64()]
+    }
+}
+/// Which way a triangle between three places looks, twice its area long.
+fn Weave.side(w: Weave, a: u32, b: u32, c: u32) -> [f64; 3] { let p = w.p[a.to_u64()]; cross(less(w.p[b.to_u64()], p), less(w.p[c.to_u64()], p)) }
+
+/// The point of a triangle that is nearest to `p`, as shares of its corners.
+fn nearest(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    let (ab, ac, ap) = (less(b, a), less(c, a), less(p, a))
+    let (d1, d2) = (dot(ab, ap), dot(ac, ap))
+    if d1 <= 0.0 && d2 <= 0.0 { return [1.0, 0.0, 0.0] }
+    let bp = less(p, b)
+    let (d3, d4) = (dot(ab, bp), dot(ac, bp))
+    if d3 >= 0.0 && d4 <= d3 { return [0.0, 1.0, 0.0] }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { let v = d1 / (d1 - d3); return [1.0 - v, v, 0.0] }
+    let cp = less(p, c)
+    let (d5, d6) = (dot(ab, cp), dot(ac, cp))
+    if d6 >= 0.0 && d5 <= d6 { return [0.0, 0.0, 1.0] }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { let v = d2 / (d2 - d6); return [1.0 - v, 0.0, v] }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 { let v = (d4 - d3) / ((d4 - d3) + (d5 - d6)); return [0.0, 1.0 - v, v] }
+    let k = 1.0 / (va + vb + vc)
+    [va * k, vb * k, vc * k]
+}
+fn blend(k: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] { [k[0] * a[0] + k[1] * b[0] + k[2] * c[0], k[0] * a[1] + k[1] * b[1] + k[2] * c[1], k[0] * a[2] + k[1] * b[2] + k[2] * c[2]] }
+
+/// Pulls the place `u` onto `v` if that leaves everything looking right. Says whether it did.
+@overflow(wrap)
+fn Weave.pull(mut w: Weave, u: u32, v: u32) -> bool {
+    let (iu, iv) = (u.to_u64(), v.to_u64())
+    w.from.clear()
+    w.into.clear()
+    w.stay.clear()
+    w.worn.clear()
+    w.parts.clear()
+    w.round += 1
+    let (round, shared) = (w.round, 0u64)
+    // The triangles along the edge from u to v go. They tell what each look at u becomes at v.
+    let e = w.first[iu]
+    while e != NOWHERE {
+        let i = e.to_u64()
+        e = w.next[i]
+        let t = i / 3
+        if !w.live[t] { continue }
+        let (j, k) = (t * 3 + (i + 1) % 3, t * 3 + (i + 2) % 3)
+        if w.at[j] != v && w.at[k] != v { w.stay.push(i.to_u32()); continue }
+        let (there, other) = if w.at[j] == v { (w.look[j], w.at[k]) } else { (w.look[k], w.at[j]) }
+        if w.seen[other.to_u64()] != round { w.seen[other.to_u64()] = round; shared += 1 }
+        let (a, known) = (w.look[i], false)
+        for q in 0..w.from.len() { if w.from[q] == a {
+            known = true
+            // The look splits at v: there is an edge or a change of colour that would be lost.
+            if w.into[q] != there && !(dot(w.n[w.into[q].to_u64()], w.n[there.to_u64()]) > w.slack.bent && w.alike(w.into[q], there, w.slack.tone)) { return false }
+        } }
+        if !known { w.from.push(a); w.into.push(there) }
+    }
+    if shared == 0 || w.stay.len() == 0 { return false }
+    // Neighbours of both that are on no triangle with both: pulling would pinch a tube or close a gap.
+    w.round += 1
+    let mark = w.round
+    for q in 0..w.stay.len() {
+        let i = w.stay[q].to_u64()
+        for k in [i / 3 * 3 + (i + 1) % 3, i / 3 * 3 + (i + 2) % 3] { let o = w.at[k].to_u64(); if w.seen[o] != round { w.seen[o] = mark } }
+    }
+    e = w.first[iv]
+    while e != NOWHERE {
+        let i = e.to_u64()
+        e = w.next[i]
+        if w.live[i / 3] && (w.seen[w.at[i / 3 * 3 + (i + 1) % 3].to_u64()] == mark || w.seen[w.at[i / 3 * 3 + (i + 2) % 3].to_u64()] == mark) { return false }
+    }
+    let (pu, pv, tight) = (w.p[iu], w.p[iv], false)
+    for q in 0..w.stay.len() {
+        let i = w.stay[q].to_u64()
+        let (j, k) = (i / 3 * 3 + (i + 1) % 3, i / 3 * 3 + (i + 2) % 3)
+        let (b, c) = (w.p[w.at[j].to_u64()], w.p[w.at[k].to_u64()])
+        let (was, now) = (cross(less(b, pu), less(c, pu)), cross(less(b, pv), less(c, pv)))
+        let (l0, l1) = (long(was), long(now))
+        let widest = max(dot(less(b, pv), less(b, pv)), max(dot(less(c, pv), less(c, pv)), dot(less(c, b), less(c, b))))
+        // Too thin to be drawn well, unless it was thinner before.
+        if l1 < 1e-4 || l1 < widest * 0.02 && l1 < l0 { return false }
+        let old = w.look[i]
+        let new = NOWHERE
+        for z in 0..w.from.len() { if w.from[z] == old { new = w.into[z] } }
+        if new == NOWHERE {
+            // Another look at v that is nearly the same, or a flat face that keeps its own.
+            let best = w.slack.bent
+            let o = w.first[iv]
+            while o != NOWHERE {
+                let a = w.look[o.to_u64()]
+                if w.live[o.to_u64() / 3] { let near = dot(w.n[a.to_u64()], w.n[old.to_u64()]); if near > best && w.alike(a, old, w.slack.tone) { best = near; new = a } }
+                o = w.next[o.to_u64()]
+            }
+            if new == NOWHERE && dot(w.n[old.to_u64()], w.n[w.look[j].to_u64()]) > 0.999 && dot(w.n[old.to_u64()], w.n[w.look[k].to_u64()]) > 0.999 { new = old }
+            if new == NOWHERE { return false }
+            w.from.push(old)
+            w.into.push(new)
+        }
+        // The face must go on looking the way it did, and the way its corners do.
+        let (nb, nc) = (w.n[w.look[j].to_u64()], w.n[w.look[k].to_u64()])
+        let (na, n0) = (w.n[new.to_u64()], w.n[old.to_u64()])
+        if dot(was, now) < 0.2 * l0 * l1 { return false }
+        let least = min(dot(now, na), min(dot(now, nb), dot(now, nc))) / l1
+        if least < w.slack.round && least < min(dot(was, n0), min(dot(was, nb), dot(was, nc))) / l0 - 0.01 {
+            if least < 0.25 { return false }
+            tight = true
+        }
+        w.worn.push(new)
+        // How near it still comes to u.
+        let r = nearest(pu, pv, b, c)
+        let gap = less(blend(r, pv, b, c), pu)
+        let d = dot(gap, gap)
+        let z: u64 = 0
+        while z < w.parts.len() && w.parts[z].look != old { z += 1 }
+        if z == w.parts.len() { w.parts.push(Sector { look: old, d: 1e300, n: [0.0; 3], c: [0.0; 3], corners: [v, v, v] }) }
+        if d < w.parts[z].d { w.parts[z] = Sector { look: old, d, n: unit(blend(r, na, nb, nc)), c: if w.s.color.len() > 0 { blend(r, w.tone(new), w.tone(w.look[j]), w.tone(w.look[k])) } else { [0.0; 3] }, corners: [v, w.at[j], w.at[k]] } }
+    }
+    for q in w.parts {
+        let (d, near) = (w.stray[iu] + sqrt(q.d), dot(q.n, w.n[q.look.to_u64()]))
+        if d > w.far || d > w.slack.tiny && (tight || near < w.slack.bent) || near < 0.6 { return false }
+        if w.s.color.len() > 0 && far_apart(q.c, w.tone(q.look)) > w.slack.tone { return false }
+    }
+    // A colour that had only the triangles that go would be gone from here.
+    if w.s.color.len() > 0 { for a in w.from {
+        let found = false
+        for q in w.parts { if !found && w.alike(q.look, a, w.slack.tone) { found = true } }
+        if !found { return false }
+    } }
+
+    let far = w.stray[iu]
+    for q in w.parts { for c in q.corners { w.stray[c.to_u64()] = max(w.stray[c.to_u64()], far + sqrt(q.d)) } }
+    e = w.first[iu]
+    while e != NOWHERE {
+        let i = e.to_u64()
+        e = w.next[i]
+        let t = i / 3
+        if w.live[t] && (w.at[t * 3] == v || w.at[t * 3 + 1] == v || w.at[t * 3 + 2] == v) { w.live[t] = false }
+    }
+    for q in 0..w.stay.len() {
+        let i = w.stay[q].to_u64()
+        w.at[i] = v
+        w.look[i] = w.worn[q]
+        w.next[i] = if q + 1 < w.stay.len() { w.stay[q + 1] } else { NOWHERE }
+    }
+    w.next[w.last[iv].to_u64()] = w.stay[0]
+    w.last[iv] = w.stay[w.stay.len() - 1]
+    w.first[iu] = NOWHERE
+    w.planes[iv] = w.planes[iv].with(w.planes[iu])
+    w.age[iu] += 1
+    w.age[iv] += 1
+    true
+}
+/// Puts a pull into the queue if it could be allowed. The length only decides between pulls that change nothing.
+fn Weave.offer(w: Weave, mut list: Vec<Pull>, u: u32, v: u32) {
+    let (a, b) = (w.p[u.to_u64()], w.p[v.to_u64()])
+    let (cost, d) = (w.planes[u.to_u64()].off(b), less(a, b))
+    let left = w.far - w.stray[u.to_u64()]
+    if cost <= left * left * 0.6 { queue(mut list, Pull { cost: cost + 1e-6 * dot(d, d), from: u, to: v, age: w.age[u.to_u64()] }) }
+}
+
+@overflow(wrap)
+fn thinner(move s: Shape, stretch: [f64; 3], far: f64, slack: Slack, wheel: bool) -> Shape {
+    let w = weave(move s, stretch, far, slack)
+    // Pieces that hang together. Boxes, such as the blocks of a tyre, have nothing to spare.
+    let piece = [i for i in 0..w.p.len()]
+    for t in 0..w.live.len() { if w.live[t] {
+        let a = top_of(mut piece, w.at[t * 3].to_u64())
+        for k in 1..3u64 { let b = top_of(mut piece, w.at[t * 3 + k].to_u64()); piece[b] = a }
+    } }
+    let many = Vec.filled<u32>(w.p.len(), 0)
+    for i in 0..piece.len() { piece[i] = top_of(mut piece, i) }
+    for t in 0..w.live.len() { if w.live[t] { many[piece[w.at[t * 3].to_u64()]] += 1 } }
+    // The triangles in the order of their pieces: one piece after the other keeps the queue short.
+    let (start, tri) = (Vec.filled<u64>(w.p.len() + 1, 0), Vec.filled<u64>(w.live.len(), 0))
+    for i in 0..w.p.len() { start[i + 1] = start[i] + many[i].to_u64() }
+    let fill = start.clone()
+    for t in 0..w.live.len() { if w.live[t] { let o = piece[w.at[t * 3].to_u64()]; tri[fill[o]] = t; fill[o] += 1 } }
+    w.sunk(piece, many, start, tri)
+    let list = Vec.new<Pull>()
+    for i in 0..many.len() { if many[i] > 12 {
+        for t in tri[start[i]..start[i + 1]] { if w.live[t] { for k in 0..3u64 { w.offer(mut list, w.at[t * 3 + k], w.at[t * 3 + (k + 1) % 3]) } } }
+        w.work_off(mut list)
+    } }
+    if wheel { w.under_tread(piece, many) }
+    w.shape()
+}
+/// Makes one pull after the other, and offers those that it changes anew.
+@overflow(wrap)
+fn Weave.work_off(mut w: Weave, mut list: Vec<Pull>) {
+    while list.len() > 0 {
+        let q = next_of(mut list)
+        if w.age[q.from.to_u64()] != q.age || w.first[q.to.to_u64()] == NOWHERE { continue }
+        if !w.pull(q.from, q.to) { continue }
+        // Costs have changed for all that lies around the new place, as seen from there. Seen from the others, only where a triangle has changed.
+        w.round += 1
+        let (round, e, new) = (w.round, w.first[q.to.to_u64()], w.stay[0])
+        let changed = false
+        while e != NOWHERE {
+            let i = e.to_u64()
+            if e == new { changed = true; w.round += 1; round = w.round }
+            e = w.next[i]
+            if !w.live[i / 3] { continue }
+            for k in [i / 3 * 3 + (i + 1) % 3, i / 3 * 3 + (i + 2) % 3] {
+                let o = w.at[k]
+                let before = w.seen[o.to_u64()]
+                if before == round { continue }
+                w.seen[o.to_u64()] = round
+                if !changed || before + 1 != round { w.offer(mut list, q.to, o) }
+                if changed { w.offer(mut list, o, q.to) }
+            }
+        }
+    }
+}
+
+/// A ball around a piece, and for a box its six sides: which way they look and how far out they are.
+@derive(Copy)
+struct Lump { id: u64, mid: [f64; 3], r: f64, box: bool, sides: [[f64; 3]; 6], out: [f64; 6] }
+/// Drops what is inside a box, such as the walls of the dark cuts in a tyre's blocks and one box's end in another: nobody can see it.
+fn Weave.sunk(mut w: Weave, piece: [u64], many: [u32], start: [u64], tri: [u64]) {
+    let n = w.p.len()
+    let (low, high, corners) = (Vec.filled<[f64; 3]>(n, [1e300; 3]), Vec.filled<[f64; 3]>(n, [-1e300; 3]), Vec.filled<u32>(n, 0))
+    for i in 0..n {
+        let o = piece[i]
+        corners[o] += 1
+        for k in 0..3u64 { low[o][k] = min(low[o][k], w.p[i][k]); high[o][k] = max(high[o][k], w.p[i][k]) }
+    }
+    let lumps = Vec.new<Lump>()
+    for i in 0..n { if piece[i] == i && many[i] > 0 {
+        lumps.push(Lump { id: i, mid: scaled(plus(low[i], high[i]), 0.5), r: long(less(high[i], low[i])) / 2.0, box: many[i] == 12 && corners[i] == 8, sides: [[0.0; 3]; 6], out: [0.0; 6] })
+    } }
+    for i in 0..lumps.len() { if lumps[i].box {
+        let (b, found) = (lumps[i], 0u64)
+        for q in start[lumps[i].id]..start[lumps[i].id + 1] {
+            let t = tri[q]
+            let (side, p) = (unit(w.side(w.at[t * 3], w.at[t * 3 + 1], w.at[t * 3 + 2])), w.p[w.at[t * 3].to_u64()])
+            let known = false
+            for k in 0..found { if dot(b.sides[k], side) > 0.9999 { known = true } }
+            if known { continue }
+            if found == 6 { b.box = false; break }
+            b.sides[found] = side
+            b.out[found] = dot(side, p)
+            found += 1
+        }
+        if found < 6 { b.box = false }
+        for q in start[lumps[i].id]..start[lumps[i].id + 1] { for k in 0..3u64 { if b.box && !b.holds(w.p[w.at[tri[q] * 3 + k].to_u64()], 0.01) { b.box = false } } }
+        lumps[i] = b
+    } }
+    let balls = [[b.mid[0], b.mid[1], b.mid[2], b.r] for b in lumps]
+    for i in 0..lumps.len() { if lumps[i].box { let b = lumps[i]; for j in 0..lumps.len() {
+        let q = balls[j]
+        let (d, reach): ([f64; 3], f64) = ([q[0] - b.mid[0], q[1] - b.mid[1], q[2] - b.mid[2]], q[3] + b.r)
+        if i == j || dot(d, d) > reach * reach || many[lumps[j].id] > 80 { continue }
+        for q in start[lumps[j].id]..start[lumps[j].id + 1] {
+            let t = tri[q]
+            if !w.live[t] { continue }
+            let (x, y, z) = (w.p[w.at[t * 3].to_u64()], w.p[w.at[t * 3 + 1].to_u64()], w.p[w.at[t * 3 + 2].to_u64()])
+            if !b.holds(x, 0.05) || !b.holds(y, 0.05) || !b.holds(z, 0.05) { continue }
+            // Lying on the box, and not in it, it is still there to be seen.
+            let out = scaled(unit(w.side(w.at[t * 3], w.at[t * 3 + 1], w.at[t * 3 + 2])), 0.12)
+            if b.holds(plus(scaled(plus(x, plus(y, z)), 1.0 / 3.0), out), 0.0) { w.live[t] = false }
+        }
+    } } }
+}
+/// Whether a point is in the box, or at most `over` outside.
+fn Lump.holds(b: Lump, p: [f64; 3], over: f64) -> bool {
+    for k in 0..6u64 { if dot(b.sides[k], p) > b.out[k] + over { return false } }
+    true
+}
+
+const SLICES: u64 = 64
+fn slice_of(y: f64, z: f64) -> f64 { (std.f64.atan2(z, y) / FULL + 1.0) * SLICES.to_f64() }
+/// Drops the undersides of a tyre's blocks, where they are in the rubber.
+fn Weave.under_tread(mut w: Weave, piece: [u64], many: [u32]) {
+    // The tyre is the piece that reaches out furthest, apart from the blocks.
+    let (tyre, far, near) = (std.u64.MAX, 0.0f64, 1e300f64)
+    for i in 0..w.p.len() { if many[piece[i]] > 300 && hypot(w.p[i][1], w.p[i][2]) > far { far = hypot(w.p[i][1], w.p[i][2]); tyre = piece[i] } }
+    if tyre == std.u64.MAX { return }
+    let slices = Vec.filled<Vec<u64>>(SLICES, Vec.new<u64>())
+    for t in 0..w.live.len() { if w.live[t] && piece[w.at[t * 3].to_u64()] == tyre {
+        let p = [w.p[w.at[t * 3 + k].to_u64()] for k in 0..3u64]
+        let a = slice_of(p[0][1], p[0][2])
+        let (from, to) = (a, a)
+        for q in p {
+            near = min(near, hypot(q[1], q[2]))
+            let d = slice_of(q[1], q[2]) - a
+            if d > SLICES.to_f64() / 2.0 { d -= SLICES.to_f64() } else if d < -SLICES.to_f64() / 2.0 { d += SLICES.to_f64() }
+            from = min(from, a + d)
+            to = max(to, a + d)
+        }
+        for k in floor(from - 0.01).to_u64()..=floor(to + 0.01).to_u64() { slices[k % SLICES].push(t) }
+    } }
+    // The corners of a block's underside are asked for more than once.
+    let known = Vec.filled<u8>(w.p.len(), 0)
+    for t in 0..w.live.len() {
+        if !w.live[t] || many[piece[w.at[t * 3].to_u64()]] > 60 { continue }
+        let (a, side) = (w.p[w.at[t * 3].to_u64()], w.side(w.at[t * 3], w.at[t * 3 + 1], w.at[t * 3 + 2]))
+        if side[1] * a[1] + side[2] * a[2] > -0.5 * long(side) * hypot(a[1], a[2]) { continue }
+        let all = true
+        for k in 0..3u64 { if all {
+            let u = w.at[t * 3 + k].to_u64()
+            if known[u] == 0 { known[u] = if w.in_rubber(w.p[u], near, slices[floor(slice_of(w.p[u][1], w.p[u][2])).to_u64() % SLICES]) { 2 } else { 1 } }
+            all = known[u] == 2
+        } }
+        if all { w.live[t] = false }
+    }
+}
+/// Whether the way out from the axle through `p` first meets the tyre from its inside.
+fn Weave.in_rubber(w: Weave, p: [f64; 3], near: f64, tyre: [u64]) -> bool {
+    let r = hypot(p[1], p[2])
+    if r < near + 0.5 { return false }
+    let (d, first, from_inside): ([f64; 3], f64, bool) = ([0.0, p[1] / r, p[2] / r], 1e300, false)
+    for t in tyre {
+        let a = w.p[w.at[t * 3].to_u64()]
+        let (u, v) = (less(w.p[w.at[t * 3 + 1].to_u64()], a), less(w.p[w.at[t * 3 + 2].to_u64()], a))
+        let (h, o) = (cross(d, v), less(p, a))
+        let k = dot(u, h)
+        if abs(k) < 1e-12 { continue }
+        let q = cross(o, u)
+        let (x, y, away) = (dot(o, h) / k, dot(d, q) / k, dot(v, q) / k)
+        if x < -1e-6 || y < -1e-6 || x + y > 1.0 + 1e-6 || away < 0.0 || away >= first { continue }
+        first = away
+        from_inside = dot(cross(u, v), d) > 0.0
+    }
+    from_inside && first > 0.02
+}
+/// What is left, each corner once.
+fn Weave.shape(w: Weave) -> Shape {
+    let o = Shape { p: [], n: [], uv: [], color: [], surf: [], link: [], idx: [] }
+    // The corners made so far at each place, one after the other.
+    let (made, looks, chain) = (Vec.filled<u32>(w.p.len(), NOWHERE), Vec.new<u32>(), Vec.new<u32>())
+    for t in 0..w.live.len() { if w.live[t] { for k in 0..3u64 {
+        let (u, a) = (w.at[t * 3 + k].to_u64(), w.look[t * 3 + k])
+        let e = made[u]
+        while e != NOWHERE && looks[e.to_u64()] != a { e = chain[e.to_u64()] }
+        if e == NOWHERE {
+            e = looks.len().to_u32()
+            looks.push(a)
+            chain.push(made[u])
+            made[u] = e
+            for q in 0..3u64 { o.p.push(w.s.p[w.own[u].to_u64() * 3 + q]) }
+            let i = a.to_u64()
+            for q in 0..3u64 { o.n.push(w.s.n[i * 3 + q]) }
+            if w.s.color.len() > 0 { for q in 0..3u64 { o.color.push(w.s.color[i * 3 + q]) } }
+            if w.s.surf.len() > 0 { for q in 0..2u64 { o.surf.push(w.s.surf[i * 2 + q]) } }
+        }
+        o.idx.push(e)
+    } } }
+    o
+}

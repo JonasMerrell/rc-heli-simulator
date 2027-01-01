@@ -1,0 +1,4 @@
+/// The game as a whole; see `Game`.
+namespace play
+
+pub fn root() {}

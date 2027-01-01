@@ -1,0 +1,83 @@
+/// The packed files of the maps: numbers behind a short description, squeezed with gzip.
+namespace crawler
+
+fn u32_at(b: [u8], i: u64) -> u32 { b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16) | (b[i + 3].to_u32() << 24) }
+fn i32_at(b: [u8], i: u64) -> i32 { u32_at(b, i).cast_signed() }
+fn u16_at(b: [u8], i: u64) -> u32 { b[i].to_u32() | (b[i + 1].to_u32() << 8) }
+fn i16_at(b: [u8], i: u64) -> i32 { let v = u16_at(b, i).to_i32(); if v > 32767 { v - 65536 } else { v } }
+fn i8_at(b: [u8], i: u64) -> i32 { let v = b[i].to_i32(); if v > 127 { v - 256 } else { v } }
+fn f32_at(b: [u8], i: u64) -> f64 { std.f32.from_bits(u32_at(b, i)).to_f64() }
+
+/// Undoes gzip.
+pub fn unzip(b: [u8]) -> Vec<u8> fails { Broken } {
+    if b.len() < 18 || b[0] != 0x1F || b[1] != 0x8B { fail Broken { what: "this is not a packed file" } }
+    let at: u64 = 10
+    let flags = b[3]
+    if flags & 4 != 0 { at += 2 + u16_at(b, at).to_u64() }
+    if flags & 8 != 0 { while b[at] != 0 { at += 1 }; at += 1 }
+    if flags & 16 != 0 { while b[at] != 0 { at += 1 }; at += 1 }
+    if flags & 2 != 0 { at += 2 }
+    let most = u32_at(b, b.len() - 4).to_u64()
+    let out = Vec.new<u8>()
+    try { let _ = std.compress.deflate.inflate_into(b[at..], std.compress.deflate.Options { max_out: most, max_blocks: std.u64.MAX, size_hint: most }, mut out)? } catch { _ => fail Broken { what: "a packed file is damaged" } }
+    out
+}
+
+pub struct Pack { data: Vec<u8>, head: u64, base: u64 }
+pub fn Pack.open(b: [u8]) -> Pack fails { Broken } {
+    let data = unzip(b)?
+    let head = 4 + u32_at(data, 0).to_u64()
+    Pack { data, head, base: head }
+}
+pub fn Pack.about(p: Pack) -> std.json.Cursor { std.json.Cursor.new(p.data[4..p.head]) }
+/// The bytes of `n` numbers of `wide` bytes each.
+fn Pack.bytes(p: Pack, s: (u64, u64), wide: u64) -> [u8] { p.data[p.base + s.0..p.base + s.0 + s.1 * wide] }
+
+/// Where numbers start and how many there are.
+fn span(c: std.json.Cursor, key: str) -> (u64, u64) fails { std.json.Bad } { let a = c.field(key)?; (a.index(0)?.as_u64()?, a.index(1)?.as_u64()?) }
+fn numbers(c: std.json.Cursor) -> Vec<f64> fails { std.json.Bad } {
+    let out = Vec.new<f64>()
+    let i = c
+    while i.next_elem()? is .Some(e) { out.push(e.as_f64()?) }
+    out
+}
+fn three(c: std.json.Cursor, key: str) -> heli.Vec3 fails { std.json.Bad } { let a = c.field(key)?; v3(a.index(0)?.as_f64()?, a.index(1)?.as_f64()?, a.index(2)?.as_f64()?) }
+
+/// Undoes the steps of pack.py: `k` columns of numbers, each written as steps from the one before, become rows of `pad`.
+fn columns16(b: [u8], k: u64, pad: u64) -> Vec<i16> {
+    let n = b.len() / 2 / k
+    let o = Vec.filled<i16>(n * pad, 0)
+    for c in 0..k {
+        let v: i32 = 0
+        let q = c * n * 2
+        let to = c
+        for _i in 0..n { v = (v + i16_at(b, q)); o[to] = v.to_i16(); v = o[to].to_i32(); q += 2; to += pad }
+    }
+    o
+}
+fn columns8(b: [u8], k: u64, pad: u64) -> Vec<u8> {
+    let n = b.len() / k
+    let o = Vec.filled<u8>(n * pad, 0)
+    for c in 0..k {
+        let v: u8 = 0
+        let q = c * n
+        let to = c
+        for _i in 0..n { v = v.wrapping_add(b[q]); o[to] = v; q += 1; to += pad }
+    }
+    o
+}
+/// Rows of heights, each written as steps from the row before.
+fn rows16(b: [u8], w: u64) -> Vec<i16> {
+    let n = b.len() / 2
+    let o = Vec.with_capacity<i16>(n)
+    for i in 0..n { let v = i16_at(b, 2 * i); o.push(if i < w { v.to_i16() } else { (v + o[i - w].to_i32()).to_i16() }) }
+    o
+}
+/// Triangles, written as steps.
+fn steps(b: [u8], wide: bool) -> Vec<u32> {
+    let n = if wide { b.len() / 4 } else { b.len() / 2 }
+    let o = Vec.with_capacity<u32>(n)
+    let v: i32 = 0
+    for i in 0..n { v += if wide { i32_at(b, 4 * i) } else { i16_at(b, 2 * i) }; o.push(v.to_u32()) }
+    o
+}

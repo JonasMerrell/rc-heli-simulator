@@ -1,0 +1,340 @@
+/// Uses the whole menu the way a player does: with a controller alone, with a mouse, with the keyboard and with fingers.
+namespace menu
+
+priv const XBOX: str = "Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e Product: 0b12)"
+priv fn part(id: str, kind: PartKind, choices: [str], chosen: str) -> Part {
+    let p = Part { id: id.clone(), label: id.clone(), kind, choices: [], chosen: chosen.clone() }
+    for c in choices { p.choices.push(Choice { id: c.clone(), label: c.clone(), colour: "#7f9b79" }) }
+    p
+}
+priv fn begun(kept: str, w: f64, h: f64, ratio: f64, coarse: bool) -> Menu {
+    let m = Menu.new(Kept { settings: kept.clone() }, 0.5, coarse)
+    m.note_words()
+    m.set_maps([MapCard { key: "rocks", title: "Park", about: "Rocks", picture: "park" }, MapCard { key: "coast", title: "Coast", about: "Sea" }, MapCard { key: "winter", title: "Winter", about: "Snow" }])
+    m.set_garage(Garage {
+        trucks: [TruckCard { key: "pickup", name: "Pickup", about: "Steady" }, TruckCard { key: "tank", name: "Tank", about: "Slow" }], facts: [Fact { label: "Weight", value: "420 g" }], standard: "pickup",
+        groups: [Group { title: "Colours", parts: [part("paint", .Swatches, ["a", "b", "c", "d", "e", "f", "g"], "a")] }, Group { title: "Parts", parts: [part("tyres", .List, ["soft", "hard"], "soft"), part("rack", .Check, ["no", "yes"], "no")] }]
+    })
+    m.resize(w, h, ratio, Insets {})
+    m.load_map()
+    m.set_ready()
+    let _ = m.take_acts()
+    m
+}
+priv fn xbox() -> Pad { Pad { id: XBOX.clone(), standard: true, axes: Vec.filled<f64>(4, 0.0), buttons: Vec.filled<Press>(17, Press {}) } }
+priv fn wait(mut m: Menu, p: Pad, ms: u64) { for _i in 0..ms / 16 + 1 { m.set_pads([p.clone()]); let _ = m.step(0.016); let _ = m.draw() } }
+/// Presses a button of the controller and lets it go.
+priv fn tap(mut m: Menu, button: u64) { let p = xbox(); p.buttons[button] = Press { pressed: true, value: 1.0 }; wait(mut m, p, 60); wait(mut m, xbox(), 60) }
+priv fn on(m: Menu, w: What) -> bool { m.focus == w }
+priv fn did(mut m: Menu, a: Act) -> bool { let all = m.take_acts(); for q in all { if q == a { return true } }; false }
+priv const A: u64 = 0
+priv const B: u64 = 1
+priv const LB: u64 = 4
+priv const RB: u64 = 5
+priv const START: u64 = 9
+priv const PAD_UP: u64 = 12
+priv const PAD_DOWN: u64 = 13
+priv const PAD_LEFT: u64 = 14
+priv const PAD_RIGHT: u64 = 15
+/// The middle of a thing on screen.
+priv fn spot(mut m: Menu, w: What) -> Pt { let _ = m.draw(); m.show_item(w); let _ = m.draw(); if m.find(w) is .Some(i) { let b = m.items[i].b; Pt { x: b.x + b.w / 2.0, y: b.y + b.h / 2.0 } } else { Pt { x: -99.0, y: -99.0 } } }
+priv fn click(mut m: Menu, w: What) { let p = spot(mut m, w); m.pointer(1, .Down, p.x, p.y, .Mouse); m.pointer(1, .Up, p.x, p.y, .Mouse); let _ = m.draw() }
+priv fn type_key(mut m: Menu, code: str) -> bool { let used = m.key(code, true, false, false, false); let _ = m.key(code, false, false, false, false); let _ = m.step(0.016); used }
+
+test "a controller alone chooses a map and drives" {
+    let m = begun("", 1280.0, 720.0, 1.0, false)
+    wait(mut m, xbox(), 200)
+    assert !m.by_pad
+    tap(mut m, PAD_DOWN)
+    assert m.by_pad && on(m, What.Map { n: 0 })
+    tap(mut m, PAD_DOWN)
+    assert on(m, What.Map { n: 1 })
+    let _ = m.take_acts()
+    tap(mut m, A)
+    assert did(mut m, Act.LoadMap { key: "coast" })
+    assert !m.ready
+    m.set_ready()
+    tap(mut m, B)
+    assert on(m, What.Go)
+    tap(mut m, A)
+    assert !m.is_open() && did(mut m, Act.Drive { fresh: true })
+    // While driving the same buttons do other things once a stick has moved, and Start comes back here and leaves again.
+    let p = xbox()
+    p.axes[1] = -0.5
+    wait(mut m, p, 100)
+    wait(mut m, xbox(), 100)
+    tap(mut m, A)
+    assert m.settings().cam == "chase" && !m.is_open()
+    tap(mut m, START)
+    assert m.is_open()
+    tap(mut m, START)
+    assert !m.is_open() && did(mut m, Act.Drive { fresh: false })
+}
+test "a controller alone reaches every control on every page" {
+    for size in [(1280.0f64, 720.0f64), (844.0, 390.0), (390.0, 844.0)] {
+        let m = begun("{\"pad\":\"own\"}", size.0, size.1, 1.0, size.0 < 1000.0)
+        m.set_net(Net { status: .Off })
+        wait(mut m, xbox(), 200)
+        tap(mut m, PAD_DOWN)
+        for page in 0..PAGES {
+            assert m.tab == page
+            // To the top, then down line by line, and along each line.
+            m.scroll_to(0.0)
+            let _ = m.draw()
+            m.set_focus(What.Tab { n: page }, true)
+            let seen: Vec<What> = []
+            let turns: u64 = 0
+            tap(mut m, PAD_DOWN)
+            while m.focus != .Go && turns < 160 {
+                turns += 1
+                let row = m.focus
+                let fresh = !seen.contains(row)
+                seen.push(row)
+                let sort = if m.here() is .Some(e) { e.sort } else { Sort.Button }
+                if sort == .Button && fresh {
+                    for way in [PAD_LEFT, PAD_RIGHT] { let was = What.None; while m.focus != was { was = m.focus; tap(mut m, way); seen.push(m.focus) } }
+                }
+                // What has the focus is in sight, where there is room for it at all.
+                if fresh && m.here() is .Some(e) { assert e.area != .Page || m.sec.h < 160.0 || (e.b.y >= m.sec.y - 1.0 && e.b.bottom() <= m.sec.bottom() + 1.0) }
+                tap(mut m, PAD_DOWN)
+            }
+            assert m.focus == .Go
+            for i in m.page_items() { assert seen.contains(i.what) }
+            tap(mut m, RB)
+        }
+        assert m.tab == 0
+        tap(mut m, LB)
+        assert m.tab == HELP
+    }
+}
+test "a controller changes lists, sliders and ticks" {
+    let m = begun("", 1280.0, 720.0, 1.0, false)
+    wait(mut m, xbox(), 200)
+    m.show(SETUP, 0.0)
+    tap(mut m, PAD_DOWN)
+    assert on(m, What.Set { n: 0 })
+    tap(mut m, PAD_RIGHT)
+    assert m.settings().high_gear
+    tap(mut m, A)
+    assert !m.settings().high_gear
+    tap(mut m, PAD_DOWN)
+    let p = xbox()
+    p.buttons[PAD_RIGHT] = Press { pressed: true, value: 1.0 }
+    wait(mut m, p, 900)
+    assert m.settings().speed > 120.0
+    m.go(What.Set { n: 8 })
+    tap(mut m, A)
+    assert m.cfg.is("flipX", "yes")
+}
+test "a controller maps itself from beginning to end" {
+    let m = begun("{\"pad\":\"own\"}", 1280.0, 720.0, 1.0, false)
+    wait(mut m, xbox(), 200)
+    m.show(HELP, 0.0)
+    tap(mut m, PAD_DOWN)
+    m.go(What.SetAll)
+    tap(mut m, A)
+    assert m.mapper.listen.is_some()
+    // Everything gets one of the plain buttons in turn; two at most do the same.
+    let n: u64 = 0
+    while m.mapper.listen.is_some() && n < 40 { wait(mut m, xbox(), 400); tap(mut m, n % 4); wait(mut m, xbox(), 500); n += 1 }
+    assert m.mapper.listen.is_none()
+    let map = m.mapper.map(m.pads[0], true, false) ?? Binds.empty()
+    assert map.lists[FORWARD].len() == 1
+    let kept = false
+    for a in m.take_acts() { if a is .Keep { key, .. } && key == KEPT_BUTTONS { kept = true } }
+    assert kept
+}
+test "listening gives up by itself when only a controller is there" {
+    let m = begun("{\"pad\":\"own\"}", 1280.0, 720.0, 1.0, false)
+    wait(mut m, xbox(), 200)
+    m.show(HELP, 0.0)
+    tap(mut m, PAD_DOWN)
+    m.go(What.Add { a: 0 })
+    tap(mut m, A)
+    assert m.mapper.listen.is_some()
+    wait(mut m, xbox(), 20000)
+    assert m.mapper.listen.is_none()
+}
+test "a transmitter is set up by moving its sticks" {
+    let m = begun("", 1280.0, 720.0, 1.0, false)
+    let p = Pad { id: "Odd Stick (Vendor: 0001 Product: 0002)", axes: Vec.filled<f64>(5, 0.0), buttons: Vec.filled<Press>(8, Press {}) }
+    p.axes[4] = -1.0
+    wait(mut m, p, 200)
+    m.show(RADIO, 0.0)
+    click(mut m, What.Learn)
+    wait(mut m, p, 100)
+    for v in [1.0f64, -1.0, 0.0] { for i in 0..4u64 { p.axes[i] = v; wait(mut m, p, 200) } }
+    click(mut m, What.Next)
+    wait(mut m, p, 200)
+    click(mut m, What.Next)
+    wait(mut m, p, 200)
+    // Left stick up, left stick right, right stick up, right stick right.
+    for i in [2u64, 3, 1, 0] {
+        for v in [0.5f64, 1.0] { p.axes[i] = v; wait(mut m, p, 600) }
+        p.axes[i] = 0.0
+        wait(mut m, p, 900)
+    }
+    assert m.wizard.is_some()
+    // A switch for the gear, none for the lights.
+    wait(mut m, p, 600)
+    p.axes[4] = 1.0
+    wait(mut m, p, 900)
+    let turns: u64 = 0
+    while m.wizard.is_some() && turns < 5 { click(mut m, What.Next); wait(mut m, p, 700); turns += 1 }
+    assert m.wizard.is_none()
+    assert m.sticks.known(m.pads[0])
+    m.stand_by()
+    p.axes[1] = 1.0
+    wait(mut m, p, 200)
+    let c = m.step(0.016)
+    assert c.drive > 0.9 && m.source() == .Radio
+}
+test "a mouse clicks, drags, scrolls and picks from a list" {
+    let m = begun("", 1280.0, 720.0, 1.0, false)
+    click(mut m, What.Tab { n: SETUP })
+    assert m.tab == SETUP
+    click(mut m, What.Set { n: 0 })
+    assert m.list.is_some()
+    let l = m.list_box(m.list ?? Opened { what: .None, at: 0, top: 0.0 })
+    m.pointer(1, .Down, l.0.x + 20.0, l.0.y + 4.0 + l.1 * 1.5, .Mouse)
+    m.pointer(1, .Up, l.0.x + 20.0, l.0.y + 4.0 + l.1 * 1.5, .Mouse)
+    assert m.settings().high_gear && m.list.is_none()
+    let p = spot(mut m, What.Set { n: 1 })
+    let b = m.items[m.find(What.Set { n: 1 }) ?? 0].b
+    m.pointer(1, .Down, p.x, p.y, .Mouse)
+    m.pointer(1, .Move, b.right() + 50.0, p.y, .Mouse)
+    m.pointer(1, .Up, b.right() + 50.0, p.y, .Mouse)
+    assert m.settings().speed == 200.0
+    m.wheel(200.0, 400.0, 300.0)
+    assert m.scrolls[SETUP] == 300.0
+    // On the picture it turns and zooms the camera instead.
+    let _ = m.step(0.016)
+    m.wheel(900.0, 400.0, 100.0)
+    m.pointer(1, .Down, 900.0, 300.0, .Mouse)
+    m.pointer(1, .Move, 930.0, 290.0, .Mouse)
+    let c = m.step(0.016)
+    assert c.zoom > 1.0 && c.drag_x == 30.0 && c.drag_y == -10.0 && c.holding
+    // Letting go beside a button does nothing.
+    m.pointer(1, .Up, 930.0, 290.0, .Mouse)
+    let q = spot(mut m, What.Tab { n: 0 })
+    m.pointer(1, .Down, q.x, q.y, .Mouse)
+    m.pointer(1, .Up, 900.0, q.y, .Mouse)
+    assert m.tab == SETUP
+}
+test "names are typed, cut to length and kept" {
+    let m = begun("{\"name\":\"Robin\"}", 1280.0, 720.0, 1.0, false)
+    m.show(PLAYERS, 0.0)
+    click(mut m, What.Field { n: 0 })
+    assert m.typing() == .Some("Robin")
+    assert type_key(mut m, "End")
+    m.text(" Ü")
+    assert m.typing() == .Some("Robin Ü")
+    let _ = type_key(mut m, "Backspace")
+    let _ = m.key("KeyA", true, false, false, true)
+    assert m.marked() == "Robin "
+    m.text("abcdefghijklmnopqrstuvwxyz")
+    let _ = type_key(mut m, "Enter")
+    assert m.settings().name == "abcdefghijklmnop" && m.typing().is_none()
+    // Typing a letter that does something while driving stays text.
+    click(mut m, What.Field { n: 1 })
+    let _ = type_key(mut m, "KeyG")
+    m.text("g")
+    let _ = type_key(mut m, "Escape")
+    assert m.settings().room == "g" && !m.settings().high_gear && m.is_open()
+}
+test "the keyboard alone goes through the menu and drives" {
+    let m = begun("", 1280.0, 720.0, 1.0, false)
+    let n: u64 = 0
+    while m.focus != .Go && n < 30 { assert type_key(mut m, "Tab"); n += 1 }
+    assert n < 30 && type_key(mut m, "Enter") && !m.is_open()
+    let _ = m.key("KeyW", true, false, false, false)
+    let _ = m.key("KeyD", true, false, false, false)
+    let c = Controls {}
+    for _i in 0..120u64 { c = m.step(0.016) }
+    assert c.drive > 0.9 && c.steer > 0.9 && m.source() == .Keyboard
+    let _ = m.key("KeyW", false, false, false, false)
+    assert type_key(mut m, "KeyG") && m.settings().high_gear
+    assert type_key(mut m, "Escape") && m.is_open()
+    assert type_key(mut m, "Escape") && !m.is_open()
+}
+test "two fingers drive while a third looks around" {
+    let m = begun("", 844.0, 390.0, 3.0, true)
+    click(mut m, What.Go)
+    let (a, b) = (spot(mut m, What.StickLeft), spot(mut m, What.StickRight))
+    m.pointer(1, .Down, a.x, a.y, .Finger)
+    m.pointer(2, .Down, b.x, b.y, .Finger)
+    m.pointer(1, .Move, a.x, a.y - 95.0, .Finger)
+    m.pointer(2, .Move, b.x + 95.0, b.y, .Finger)
+    m.pointer(3, .Down, 420.0, 200.0, .Finger)
+    m.pointer(3, .Move, 440.0, 205.0, .Finger)
+    let c = m.step(0.016)
+    for _i in 0..30u64 { let d = m.step(0.016); assert d.drive >= c.drive; c.drive = d.drive; c.steer = d.steer }
+    assert c.drive == 1.0 && c.steer == 1.0 && c.drag_x == 20.0
+    m.pointer(1, .Up, a.x, 10.0, .Finger)
+    m.pointer(2, .Cancel, b.x, b.y, .Finger)
+    for _i in 0..30u64 { c = m.step(0.016) }
+    assert c.drive == 0.0 && c.steer == 0.0
+    // Two on the picture pinch.
+    m.pointer(4, .Down, 420.0, 100.0, .Finger)
+    m.pointer(4, .Move, 420.0, 50.0, .Finger)
+    let z = m.step(0.016)
+    assert z.zoom < 1.0 && z.drag_x == 0.0
+}
+test "a finger scrolls a page without pressing what it lands on" {
+    let m = begun("", 390.0, 844.0, 3.0, true)
+    click(mut m, What.Tab { n: SETUP })
+    let p = spot(mut m, What.Set { n: 4 })
+    m.pointer(1, .Down, p.x, p.y, .Finger)
+    for i in 1..12u64 { let _ = m.step(0.016); m.pointer(1, .Move, p.x, p.y - i.to_f64() * 12.0, .Finger) }
+    m.pointer(1, .Up, p.x, p.y - 132.0, .Finger)
+    let at = m.scrolls[SETUP]
+    assert at > 100.0 && m.list.is_none()
+    // It runs on for a moment.
+    for _i in 0..20u64 { let _ = m.step(0.016) }
+    assert m.scrolls[SETUP] > at + 5.0
+    m.glide = 0.0
+    click(mut m, What.Tab { n: 0 })
+    let q = spot(mut m, What.Map { n: 1 })
+    m.pointer(1, .Down, q.x, q.y, .Finger)
+    m.pointer(1, .Up, q.x, q.y, .Finger)
+    assert m.settings().map == "coast"
+}
+test "the garage changes parts and forgets them again" {
+    let m = begun("", 1280.0, 720.0, 1.0, false)
+    m.show(GARAGE, 0.0)
+    click(mut m, What.Swatch { g: 0, p: 0, c: 2 })
+    assert did(mut m, Act.Part { truck: "pickup", part: "paint", choice: "c" })
+    click(mut m, What.Part { g: 1, p: 1 })
+    assert m.build_text("pickup") == "{\"paint\":\"c\",\"rack\":\"yes\"}"
+    click(mut m, What.Standard)
+    assert m.build_text("pickup") == "{}" && did(mut m, Act.Standard { truck: "pickup" })
+    click(mut m, What.Truck { n: 1 })
+    assert m.settings().truck == "tank"
+}
+test "settings are kept in the browser's own words" {
+    let kept = "{\"map\":\"coast\",\"truck\":\"tank\",\"builds\":{\"tank\":{\"hull\":\"#2f7a4a\"}},\"steerMax\":30,\"new one\":[1,2.5,null]}"
+    let m = begun(kept, 1280.0, 720.0, 1.0, false)
+    m.show(SETUP, 0.0)
+    m.set_range(What.Set { n: 1 }, 85.0)
+    let last = ""
+    for a in m.take_acts() { if a is .Keep { key, text } && key == KEPT_SETTINGS { last = text.clone() } }
+    assert last == "{\"map\":\"coast\",\"truck\":\"tank\",\"builds\":{\"tank\":{\"hull\":\"#2f7a4a\"}},\"steerMax\":30,\"cexpo\":40,\"grip\":\"1.05\",\"gear\":\"low\",\"speed\":85,\"drive\":\"right\",\"endless\":\"no\",\"name\":\"Driver 55\",\"room\":\"\",\"server\":\"\",\"online\":\"no\",\"cam\":\"pilot\",\"pad\":\"sticks\",\"flipX\":\"no\",\"flipY\":\"no\",\"fpvCrawler\":-5,\"fpvWide\":80,\"zoom\":\"auto\",\"lamps\":\"auto\",\"data\":\"yes\",\"buttons\":\"icons\",\"detail\":\"high\",\"volume\":60,\"engine\":30,\"around\":60,\"new one\":[1,2.5,null]}"
+}
+test "edges of the screen stay free" {
+    let m = begun("", 844.0, 390.0, 3.0, true)
+    m.resize(844.0, 390.0, 3.0, Insets { left: 47.0, right: 47.0, bottom: 21.0 })
+    let _ = m.draw()
+    for i in m.items { assert i.b.x >= 47.0 && (i.area == .Page || i.b.bottom() <= 390.0 - 21.0) }
+    click(mut m, What.Go)
+    for i in m.items { assert i.b.x >= 47.0 && i.b.right() <= 844.0 - 47.0 }
+}
+test "a page at rest draws nothing anew" {
+    for page in 0..PAGES {
+        let m = begun("", 844.0, 390.0, 3.0, true)
+        m.show(page, 0.0)
+        wait(mut m, xbox(), 100)
+        let was = m.sheet().revision
+        wait(mut m, xbox(), 100)
+        assert m.sheet().revision == was
+    }
+}

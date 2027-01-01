@@ -1,0 +1,145 @@
+/// The game as WebAssembly. The page passes on what the player does, calls `c_frame` for every picture and answers to the
+/// functions of `Page`. It must not call the game again from inside one of those.
+namespace page
+
+extern service Page {
+    fn tell(@ptr t: [u8], n: u32) = "c_tell";
+    fn read(@ptr t: [u8], n: u32) = "c_read";
+    fn want(@ptr name: [u8], n: u32) = "c_want";
+    fn keep(@ptr name: [u8], n: u32, @ptr text: [u8], m: u32) = "c_keep";
+    fn ask(what: u32) = "c_ask";
+    fn dial(line: u32, @ptr url: [u8], n: u32) = "c_dial";
+    fn hang_up(line: u32) = "c_hang_up";
+    fn send(line: u32, words: u32, @ptr data: [u8], n: u32) = "c_send";
+}
+struct Game { g: play.Game, pads: Vec<menu.Pad>, had_pads: bool, touch: bool, size: (f64, f64) }
+
+fn count(b: [u8]) -> u32 { b.len().to_u32() }
+fn text(b: [u8]) -> str { (std.text.from_utf8_slice(b) ?? "").clone() }
+
+/// `chance`: four numbers under 2^32, by luck.
+@export("c_new")
+pub fn begin(settings: [u8], buttons: [u8], radio: [u8], place: [u8], chance: [f64], touch: u32, rate: f64) -> u64 {
+    let luck = [chance[0].to_u64(), chance[1].to_u64(), chance[2].to_u64(), chance[3].to_u64()]
+    let from = text(place)
+    let g = play.Game.new(menu.Kept { settings: text(settings), buttons: text(buttons), radio: text(radio) }, luck, touch != 0, rate, from)
+    g.menu.set_from_file(from.starts_with("file:"))
+    std.hot.box_new<Game>(Game { g: move g, pads: [], had_pads: false, touch: touch != 0, size: (0.0f64, 0.0f64) })
+}
+@export("c_file")
+pub fn file(at: u64, name: [u8], data: [u8]) { let g = std.hot.box_take<Game>(at); g.g.file(text(name), std.slice.to_vec(data)); std.hot.box_put<Game>(at, move g) }
+@export("c_missing")
+pub fn missing(at: u64, name: [u8]) { let g = std.hot.box_take<Game>(at); g.g.missing(text(name)); std.hot.box_put<Game>(at, move g) }
+
+/// `how`: 1 pressed down, 2 held down since before, 4 with shift, 8 with Ctrl or Cmd. Says whether the game used it.
+@export("c_key")
+pub fn key(at: u64, code: [u8], how: u32) -> u32 {
+    let g = std.hot.box_take<Game>(at)
+    let used = g.g.menu.key(text(code), how & 1 != 0, how & 2 != 0, how & 4 != 0, how & 8 != 0)
+    std.hot.box_put<Game>(at, move g)
+    if used { 1 } else { 0 }
+}
+@export("c_text")
+pub fn words(at: u64, t: [u8]) { let g = std.hot.box_take<Game>(at); g.g.menu.text(text(t)); std.hot.box_put<Game>(at, move g) }
+/// A screen reader uses a thing of the menu by its name, with a value where it takes one, or goes to it.
+@export("c_use")
+pub fn use_thing(at: u64, id: [u8], value: [u8]) { let g = std.hot.box_take<Game>(at); g.g.menu.use_item(text(id), text(value)); std.hot.box_put<Game>(at, move g) }
+@export("c_go")
+pub fn go_to(at: u64, id: [u8]) { let g = std.hot.box_take<Game>(at); g.g.menu.focus_item(text(id)); std.hot.box_put<Game>(at, move g) }
+/// `when`: 0 down, 1 moved, 2 up, 3 taken away.
+@export("c_pointer")
+pub fn pointer(at: u64, id: u32, when: u32, x: f64, y: f64, finger: u32) {
+    let m = if when == 0 { menu.Moment.Down } else if when == 1 { menu.Moment.Move } else if when == 2 { menu.Moment.Up } else { menu.Moment.Cancel }
+    let g = std.hot.box_take<Game>(at)
+    g.g.menu.pointer(id.to_u64(), m, x, y, if finger != 0 { menu.Touching.Finger } else { menu.Touching.Mouse })
+    std.hot.box_put<Game>(at, move g)
+}
+@export("c_wheel")
+pub fn wheel(at: u64, x: f64, y: f64, down: f64) { let g = std.hot.box_take<Game>(at); g.g.menu.wheel(x, y, down); std.hot.box_put<Game>(at, move g) }
+/// One of the controllers; all of them come before every picture. `v`: its number, is it known what is where on it, how
+/// many axes, the axes, and pressed and how far for every button.
+@export("c_pad")
+pub fn pad(at: u64, name: [u8], v: [f64]) {
+    let (axes, buttons) = (Vec.new<f64>(), Vec.new<menu.Press>())
+    let n = v[2].to_u64()
+    for i in 0..n { axes.push(v[3 + i]) }
+    let i = 3 + n
+    while i + 1 < v.len() { buttons.push(menu.Press { pressed: v[i] != 0.0, value: v[i + 1] }); i += 2 }
+    let p = menu.Pad { index: v[0].to_u64(), id: text(name), standard: v[1] != 0.0, axes, buttons }
+    let g = std.hot.box_take<Game>(at)
+    g.pads.push(move p)
+    std.hot.box_put<Game>(at, move g)
+}
+/// Can the picture fill the screen, does it, and did it just fail to?
+@export("c_full")
+pub fn full(at: u64, can: u32, is: u32, failed: u32) { let g = std.hot.box_take<Game>(at); g.g.menu.set_full(can != 0, is != 0); if failed != 0 { g.g.menu.no_full() }; std.hot.box_put<Game>(at, move g) }
+@export("c_away")
+pub fn away(at: u64, hidden: u32) { let g = std.hot.box_take<Game>(at); g.g.away(hidden != 0); std.hot.box_put<Game>(at, move g) }
+
+/// One picture. `v`: the time in ms, width and height in dots, dots to a unit of the page, what the edges take away,
+/// how many bytes wait to be sent, and how long the last picture took the processor in ms.
+@export("c_frame")
+pub fn frame(at: u64, v: [f64]) -> u32 needs { Page, crawler.Gl } {
+    let g = std.hot.box_take<Game>(at)
+    // With a limit on the pictures per second, not every call draws one. The screen keeps the last one, unless its size changed.
+    if !g.g.due(v[0]) && g.size.0 == v[1] && g.size.1 == v[2] { g.pads.clear(); std.hot.box_put<Game>(at, move g); return 0 }
+    g.size = (v[1], v[2])
+    if g.pads.len() > 0 || g.had_pads { g.had_pads = g.pads.len() > 0; g.g.menu.set_pads(g.pads); g.pads.clear() }
+    g.g.resize(v[1].to_i32(), v[2].to_i32(), v[3], menu.Insets { top: v[4], right: v[5], bottom: v[6], left: v[7] })
+    g.g.net.waiting = v[8].to_u64()
+    g.g.cost = v[9]
+    g.g.frame(v[0], 0)
+    for f in g.g.wants() { let b = std.bytes.of_str(f); Page.want(b, count(b)) }
+    for k in g.g.keeps() { let (a, b) = (std.bytes.of_str(k.0), std.bytes.of_str(k.1)); Page.keep(a, count(a), b, count(b)) }
+    for a in g.g.asks() { Page.ask(match a { .FullScreen => 0u32, .Wake => 1u32 }) }
+    for w in g.g.wires() {
+        match w {
+            .Open { line, url } => { let b = std.bytes.of_str(url); Page.dial(line.to_u32(), b, count(b)) }
+            .Close { line } => Page.hang_up(line.to_u32()),
+            .Text { line, text: t } => { let b = std.bytes.of_str(t); Page.send(line.to_u32(), 1, b, count(b)) }
+            .Bytes { line, bytes } => Page.send(line.to_u32(), 0, bytes, count(bytes)),
+        }
+    }
+    // What is on the screen in words, when that changed.
+    if g.g.menu.mirror() is .Some(t) { let b = std.bytes.of_str(t); Page.read(b, count(b)) }
+    std.hot.box_put<Game>(at, move g)
+    1
+}
+/// The next bit of sound, left and right in turns.
+@export("c_hear")
+pub fn hear(at: u64, mut out: [f32]) { let g = std.hot.box_take<Game>(at); g.g.hear(mut out); std.hot.box_put<Game>(at, move g) }
+
+// ---- The line to the others ---------------------------------------------------------------------------------------------
+
+/// `what`: 0 it is open, 1 it is closed, 2 it can't be opened, 3 not from a page with a lock, 4 words came, 5 bytes came.
+@export("c_wire")
+pub fn wire(at: u64, now: f64, line: u32, what: u32, data: [u8]) {
+    let l = line.to_u64()
+    let g = std.hot.box_take<Game>(at)
+        if what == 0 { g.g.net.opened(l) } else if what == 1 { g.g.net.closed(now, l) } else if what < 4 { g.g.net.refused(l, what == 3) }
+        else if what == 4 { g.g.net.received_text(now, l, text(data)) } else { g.g.net.received(now, l, data) }
+    std.hot.box_put<Game>(at, move g)
+}
+
+// ---- What the page asks ------------------------------------------------------------------------------------------------
+
+/// How the mouse looks: 0 an arrow, 1 a hand, 2 for text, 3 not there; and 4 more while the player types.
+@export("c_look")
+pub fn look(at: u64) -> u32 {
+    let g = std.hot.box_take<Game>(at)
+    let n = match g.g.menu.pointer_look() { .Arrow => 0u32, .Hand => 1, .Text => 2, .Hidden => 3 } + (if g.g.menu.typing().is_some() { 4u32 } else { 0 }) + (if g.g.ready() { 8u32 } else { 0 })
+    std.hot.box_put<Game>(at, move g)
+    n
+}
+/// Tells the page the text of the field: 0 all of it, 1 what is marked, 2 where the truck is.
+@export("c_field")
+pub fn field(at: u64, which: u32) needs { Page } {
+    let g = std.hot.box_take<Game>(at)
+    let p = g.g.drive.sim.pos
+    let t = if which == 0 { g.g.menu.typing() ?? "" } else if which == 1 { g.g.menu.marked() } else { "{\"at\":[${p.x},${p.y},${p.z}],\"speed\":${g.g.drive.sim.vel.length()},\"frames\":${g.g.frames},\"players\":${g.g.net.players.len()}}" }
+    std.hot.box_put<Game>(at, move g)
+    let b = std.bytes.of_str(t)
+    Page.tell(b, count(b))
+}
+@export("c_root")
+pub fn root() {}

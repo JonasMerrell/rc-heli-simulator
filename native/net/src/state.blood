@@ -1,0 +1,154 @@
+/// What is sent of a vehicle many times a second, and how it looks as bytes. web/net.js explains the numbers.
+namespace net
+
+const VERSION: u8 = 1
+
+/// Where a vehicle is and what it does. Metres, seconds and radians; x right, y up, z back.
+@derive(Copy, Eq, Show)
+pub struct State {
+    pub pos: [f64; 3] = [0.0, 0.0, 0.0],
+    pub quat: [f64; 4] = [0.0, 0.0, 0.0, 1.0],
+    /// In the world.
+    pub vel: [f64; 3] = [0.0, 0.0, 0.0],
+    /// Around the axes of the vehicle.
+    pub omega: [f64; 3] = [0.0, 0.0, 0.0],
+    /// How far the axles are pushed in, and how far they lean.
+    pub front_y: f64 = 0.0,
+    pub rear_y: f64 = 0.0,
+    pub front_tilt: f64 = 0.0,
+    pub rear_tilt: f64 = 0.0,
+    pub steer: f64 = 0.0,
+    /// Speed of the wheels, and how far they have turned. A tank has its own numbers for left and right.
+    pub wheel: f64 = 0.0,
+    pub wheel_angle: f64 = 0.0,
+    pub wheel_l: f64 = 0.0,
+    pub wheel_r: f64 = 0.0,
+    pub angle_l: f64 = 0.0,
+    pub angle_r: f64 = 0.0,
+    pub throttle: f64 = 0.0,
+    pub turret: f64 = 0.0,
+    /// LAMPS and AWAY.
+    pub flags: u32 = 0,
+}
+/// The headlights are on.
+pub const LAMPS: u32 = 1
+/// Is in the menu.
+pub const AWAY: u32 = 2
+
+// The same as a row of numbers, for all that is done with each of them.
+const NUMBERS: u64 = 27
+const POS: u64 = 0
+const QUAT: u64 = 3
+const VEL: u64 = 7
+const OMEGA: u64 = 10
+const WHEEL: u64 = 18
+const WHEEL_L: u64 = 20
+const WHEEL_R: u64 = 21
+const TURRET: u64 = 25
+const FLAGS: u64 = 26
+const LINES: [u64; 9] = [13, 14, 15, 16, 17, 18, 20, 21, 24]
+/// Angles, and the speed that turns each of them; the turret has none.
+const ANGLES: [(u64, u64); 4] = [(19, 18), (22, 20), (23, 21), (25, 99)]
+
+@derive(Copy)
+enum Kind { F32, I16, I8, Angle, U32 }
+/// What is multiplied before it is rounded, and the change that does not count as movement.
+@derive(Copy)
+struct Field { kind: Kind, scale: f64 = 1.0, still: f64 }
+fn field(i: u64) -> Field {
+    if i < 3 { return Field { kind: .F32, still: 0.0005 } }
+    if i < 7 { return Field { kind: .I16, scale: 32767.0, still: 0.001 } }
+    if i < 10 { return Field { kind: .I16, scale: 1000.0, still: 0.02 } }
+    if i < 13 { return Field { kind: .I16, scale: 500.0, still: 0.05 } }
+    if i < 15 { return Field { kind: .I16, scale: 100000.0, still: 0.0003 } }
+    if i < 17 { return Field { kind: .I16, scale: 10000.0, still: 0.002 } }
+    match i {
+        17 => Field { kind: .I16, scale: 10000.0, still: 0.005 },
+        18 | 20 | 21 => Field { kind: .I16, scale: 50.0, still: 0.1 },
+        19 | 22 | 23 => Field { kind: .Angle, still: 0.02 },
+        24 => Field { kind: .I8, scale: 100.0, still: 0.03 },
+        25 => Field { kind: .Angle, still: 0.005 },
+        _ => Field { kind: .U32, still: 0.0 },
+    }
+}
+/// How many bytes a state takes.
+pub const BYTES: u64 = 69
+
+fn State.row(s: State) -> [f64; 27] {
+    let (p, q, v, w) = (s.pos, s.quat, s.vel, s.omega)
+    [
+        p[0], p[1], p[2], q[0], q[1], q[2], q[3], v[0], v[1], v[2], w[0], w[1], w[2], s.front_y, s.rear_y, s.front_tilt, s.rear_tilt,
+        s.steer, s.wheel, s.wheel_angle, s.wheel_l, s.wheel_r, s.angle_l, s.angle_r, s.throttle, s.turret, s.flags.to_f64(),
+    ]
+}
+fn from_row(r: [f64; 27]) -> State {
+    State {
+        pos: three(r, POS), quat: four(r), vel: three(r, VEL), omega: three(r, OMEGA), front_y: r[13], rear_y: r[14], front_tilt: r[15], rear_tilt: r[16],
+        steer: r[17], wheel: r[18], wheel_angle: r[19], wheel_l: r[20], wheel_r: r[21], angle_l: r[22], angle_r: r[23], throttle: r[24], turret: r[25], flags: r[26].to_u32(),
+    }
+}
+fn three(r: [f64; 27], i: u64) -> [f64; 3] { [r[i], r[i + 1], r[i + 2]] }
+fn four(r: [f64; 27]) -> [f64; 4] { [r[3], r[4], r[5], r[6]] }
+fn put3(mut r: [f64; 27], i: u64, v: [f64; 3]) { for k in 0..3u64 { r[i + k] = v[k] } }
+fn put4(mut r: [f64; 27], v: [f64; 4]) { for k in 0..4u64 { r[3 + k] = v[k] } }
+
+/// A state as bytes. `time`: when it was true, by the sender's clock in ms; `held`: how long it stood still just before;
+/// `lag`: the sender's delay to the server in ms. Whatever is not a number is sent as 0.
+pub fn encode(s: State, time: f64, held: f64, lag: f64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(BYTES)
+    b.push_byte(VERSION)
+    b.push_u32_be(rest(round(time * 10.0), 4294967296.0).to_u32())
+    b.push_u16_be(bound(round(held * 10.0), 0.0, 65535.0).to_u16())
+    b.push_byte(bound(round(lag), 0.0, 255.0).to_u8())
+    let r = s.row()
+    for i in 0..NUMBERS {
+        let f = field(i)
+        let x = if std.f64.is_finite(r[i]) { r[i] } else if i == 6 { 1.0f64 } else { 0.0f64 }
+        match f.kind {
+            .F32 => b.push_u32_be(x.to_f32().to_bits()),
+            .U32 => b.push_u32_be(x.to_u32()),
+            .Angle => b.push_u16_be(rest(round(x / TAU * 65536.0), 65536.0).to_u16()),
+            .I16 => b.push_u16_be(round(bound(x * f.scale, -32767.0, 32767.0)).to_i16().to_u16()),
+            .I8 => b.push_byte(round(bound(x * f.scale, -127.0, 127.0)).to_i8().to_u8()),
+        }
+    }
+    b.into_vec()
+}
+
+/// A state that came in, with what stands in front of it.
+@derive(Copy, Show)
+pub struct Message { pub time: f64, pub held: f64, pub lag: f64, pub state: State }
+
+/// Bytes back to a state, or nothing if they make no sense.
+pub fn decode(b: [u8]) -> Option<Message> {
+    if b.len() != BYTES || b[0] != VERSION { return .None }
+    let r = std.bytes.Reader.new(b[1..])
+    let (time, held, lag) = (r.u32_be()?.to_f64() / 10.0, r.u16_be()?.to_f64() / 10.0, r.u8()?.to_f64())
+    let row: [f64; 27] = [0.0; 27]
+    for i in 0..NUMBERS {
+        let f = field(i)
+        row[i] = match f.kind {
+            .F32 => std.f32.from_bits(r.u32_be()?).to_f64(),
+            .U32 => r.u32_be()?.to_f64(),
+            .Angle => r.u16_be()?.to_f64() / 65536.0 * TAU,
+            .I16 => r.u16_be()?.to_i16().to_f64() / f.scale,
+            .I8 => r.u8()?.to_i8().to_f64() / f.scale,
+        }
+    }
+    let q = four(row)
+    let l = std.f64.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if !(l > 0.5) { return .None }
+    for i in 0..3u64 { if !(std.f64.abs(row[i]) < 10000.0) { return .None } }
+    put4(mut row, unit(q))
+    .Some(Message { time, held, lag, state: from_row(row) })
+}
+/// Whether nothing moved between two states, as far as anyone can see.
+fn same(a: [f64; 27], b: [f64; 27]) -> bool {
+    for i in 0..NUMBERS {
+        let f = field(i)
+        let d = a[i] - b[i]
+        if f.kind is .Angle { d = wrap(d) }
+        if !(std.f64.abs(d) <= f.still) { return false }
+    }
+    true
+}

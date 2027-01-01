@@ -1,0 +1,4 @@
+/// Settings, buttons and the menu, without drawing calls.
+namespace menu
+
+pub fn root() {}

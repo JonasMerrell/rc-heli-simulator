@@ -1,0 +1,96 @@
+/// Small pictures of the buttons on a controller and the keys on a keyboard, to stand next to what they do.
+namespace menu
+
+const PLAIN: u32 = 0xf1f4ec
+const DARK: u32 = 0x1c211e
+const EDGE: u32 = 0x8b968d
+/// How big the pictures are: they are drawn on 24 units and stand 21 high.
+const GLYPH: f64 = 21.0
+
+fn arm(k: u64) -> str { if k == 0 { "M9 9V2.5h6V9l-3 3z" } else if k == 1 { "M15 9h6.5v6H15l-3-3z" } else if k == 2 { "M15 15v6.5H9V15l3-3z" } else { "M9 15H2.5V9H9l3 3z" } }
+fn wide_units(t: str) -> f64 { let n: u64 = 0; for c in t.chars() { let _ = c; n += 1 }; std.f64.max(24.0, 12.0 + n.to_f64() * 8.4) }
+fn is_sony(id: str) -> bool { let s = small(id); s.contains("054c") || s.contains("playstation") || s.contains("dualshock") || s.contains("dualsense") || s.contains("sony") }
+
+/// The words of a wide picture, or nothing for a round one.
+fn icon_words(x: Push, standard: bool, id: str) -> str {
+    match x {
+        .Hat { .. } => "",
+        .Axis { a, from, to } => if standard && a <= 3 { "" } else { "${a + 1}${if to > from { "+" } else { "−" }}" },
+        .Button { n } => {
+            if !standard || n > 16 { return if n < 99 { "" } else { "${n + 1}" } }
+            if n < 4 || n > 7 { return "" }
+            let names: [str; 4] = if is_sony(id) { ["L1", "R1", "L2", "R2"] } else { ["LB", "RB", "LT", "RT"] }
+            names[n - 4].clone()
+        }
+    }
+}
+fn icon_width(x: Push, standard: bool, id: str) -> f64 { let t = icon_words(x, standard, id); (if t.len() > 0 { wide_units(t) } else { 24.0 }) * GLYPH / 24.0 }
+fn key_width(t: str) -> f64 { wide_units(t) * GLYPH / 24.0 }
+
+fn Paint.glyph_text(mut p: Paint, t: Turn, x: f64, words: str, size: f64, c: Ink) {
+    let k = t.a
+    let ty = Type { size: size * k, bold: true }
+    let w = p.wide(words, ty)
+    let _ = p.text(words, t.e + x * k - w / 2.0, t.f + (12.5 + size * 0.4) * k, ty, c)
+}
+fn Paint.rim(mut p: Paint, t: Turn) { p.disc(12.0, 12.0, 10.8, t, 0.0, ink(DARK)); p.disc(12.0, 12.0, 10.8, t, 1.4, ink(EDGE)) }
+fn Paint.key(mut p: Paint, words: str, r: f64, x: f64, y: f64) {
+    let t = p.on_dots(x, y, GLYPH / 24.0)
+    let w = wide_units(words)
+    let b = box_of(1.0, 2.5, w - 2.0, 19.0)
+    p.tile(b, r, t, 0.0, ink(DARK))
+    p.tile(b, r, t, 1.4, ink(EDGE))
+    p.glyph_text(t, w / 2.0, words, 14.0, ink(PLAIN))
+}
+/// A D-pad with some of its arms lit: 0 is up, then clockwise.
+fn Paint.cross(mut p: Paint, lit: [bool; 4], x: f64, y: f64) {
+    let t = p.on_dots(x, y, GLYPH / 24.0)
+    let d = "M8 1.5h8V8h6.5v8H16v6.5H8V16H1.5V8H8z"
+    p.svg(d, t, 0.0, false, ink(DARK))
+    p.svg(d, t, 1.4, true, ink(EDGE))
+    for k in 0..4u64 { if lit[k] { p.svg(arm(k), t, 0.0, false, ink(PLAIN)) } }
+}
+/// An input as a picture, its top left corner at `x`, `y`.
+fn Paint.icon(mut p: Paint, x: Push, standard: bool, id: str, px: f64, py: f64) {
+    let words = icon_words(x, standard, id)
+    if words.len() > 0 { p.key(words, if x is .Axis { .. } { 9.0 } else { 5.0 }, px, py); return }
+    let t = p.on_dots(px, py, GLYPH / 24.0)
+    let light = ink(PLAIN)
+    match x {
+        .Hat { way, .. } => {
+            let lit: [bool; 4] = [false; 4]
+            if way % 2 == 1 { lit[(way - 1) / 2] = true; lit[(way + 1) / 2 % 4] = true } else { lit[way / 2 % 4] = true }
+            p.cross(lit, px, py)
+        },
+        .Axis { a, from, to } => {
+            let plus = to > from
+            let deg: f64 = if a % 2 == 1 { if plus { 180.0 } else { 0.0 } } else if plus { 90.0 } else { 270.0 }
+            p.rim(t)
+            p.svg("M12 2.2l3 3.6H9z", t.after(Turn.about(deg, 12.0, 12.0)), 0.0, false, light)
+            p.glyph_text(t, 12.0, if a < 2 { "L" } else { "R" }, 11.0, light)
+        },
+        .Button { n } => {
+            if standard && n >= 12 && n < 16 { let at: [u64; 4] = [0, 2, 3, 1]; let lit: [bool; 4] = [false; 4]; lit[at[n - 12]] = true; p.cross(lit, px, py); return }
+            p.rim(t)
+            if !standard || n > 16 { p.glyph_text(t, 12.0, "${n + 1}", 13.0, light); return }
+            let sony = is_sony(id)
+            if n < 4 && sony {
+                let c = ink(([0x9db8ffu32, 0xff8d85, 0xf0a3d6, 0x7fdcc0])[n])
+                if n == 1 { p.disc(12.0, 12.0, 5.0, t, 2.2, c) } else { p.svg(if n == 0 { "M7.5 7.5l9 9M16.5 7.5l-9 9" } else if n == 2 { "M7.5 7.5h9v9h-9z" } else { "M12 6.4l5.4 9.4H6.6z" }, t, 2.2, true, c) }
+            } else if n < 4 { p.glyph_text(t, 12.0, PARTS[n], 15.0, ink(([0x8fe36bu32, 0xff7b6b, 0x7cb8ff, 0xffd34d])[n])) }
+            else if n == 8 && sony { p.svg("M12 6.5v4M8 7.5l1.5 3.4M16 7.5l-1.5 3.4", t, 1.8, true, light); p.tile(box_of(8.0, 12.6, 8.0, 4.0), 1.0, t, 0.0, light) }
+            else if n == 8 { for d in ["M6.8 7h7v6h-7z", "M10.2 10.6h7v6h-7z"] { p.svg(d, t, 0.0, false, ink(DARK)); p.svg(d, t, 1.7, false, light) } }
+            else if n == 9 { p.svg("M7.2 8.2h9.6M7.2 12h9.6M7.2 15.8h9.6", t, 1.9, true, light) }
+            else if n < 12 { p.disc(12.0, 12.0, 7.6, t, 1.0, ink(EDGE)); p.glyph_text(t, 12.0, if n == 10 { "L" } else { "R" }, 11.0, light) }
+            else { p.svg("M6.5 12.5L12 7.5l5.5 5M8.5 11.5V16.500h7V11.5", t, 1.7, false, light) }
+        }
+    }
+}
+/// Which arm of a D-pad an input is, if it is one.
+fn arm_of(x: Option<Push>, standard: bool) -> Option<u64> {
+    match x {
+        .Some(.Hat { way, .. }) => if way % 2 == 1 { .None } else { .Some(way / 2) },
+        .Some(.Button { n }) => if standard && n > 11 && n < 16 { .Some(([0u64, 2, 3, 1])[n - 12]) } else { .None },
+        _ => .None
+    }
+}

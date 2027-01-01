@@ -1,0 +1,54 @@
+/// Reads what scenes.mjs wrote: one long row of numbers.
+namespace hear
+
+pub struct Tape { pub v: Vec<f64>, pub at: u64 = 0, pub frames: u64 = 0, pub dt: f64 = 0.0, pub steps: u64 = 0 }
+pub fn Tape.new(b: [u8]) -> Tape {
+    let v = Vec.with_capacity<f64>(b.len() / 8)
+    for i in 0..b.len() / 8 {
+        let n: u64 = 0
+        for k in 0..8u64 { n = n | b[i * 8 + k].to_u64() << (8 * k) }
+        v.push(std.f64.from_bits(n))
+    }
+    Tape { v: move v }
+}
+fn Tape.next(mut t: Tape) -> f64 { let v = t.v[t.at]; t.at += 1; v }
+fn Tape.yes(mut t: Tape) -> bool { t.next() > 0.5 }
+fn Tape.three(mut t: Tape) -> [f64; 3] { [t.next(), t.next(), t.next()] }
+fn Tape.count(mut t: Tape) -> u64 { t.next().to_u64() }
+fn Tape.sources(mut t: Tape) -> Vec<sound.Source> {
+    let o: Vec<sound.Source> = []
+    for _ in 0..t.count() { o.push(sound.Source { x: t.next(), y: t.next(), z: t.next(), w: t.next() }) }
+    o
+}
+fn Tape.zones(mut t: Tape) -> Vec<sound.Zone> {
+    let o: Vec<sound.Zone> = []
+    for _ in 0..t.count() { o.push(sound.Zone { a: t.next(), b: t.next(), c: t.next(), d: t.next(), w: t.next() }) }
+    o
+}
+/// The map, the volumes and how the time is cut.
+pub fn Tape.begin(mut t: Tape, mut s: sound.Sound) {
+    let (outdoor, sea, wet) = (t.yes(), t.next(), t.yes())
+    let bog: [f64; 2] = [t.next(), t.next()]
+    s.enter(.Some(sound.Land { outdoor, sea, bog: if wet { .Some(bog) } else { .None }, falls: t.sources(), streams: t.sources(), pools: t.sources(), fires: t.sources(), green: t.zones(), open: t.zones() }))
+    s.volumes(t.next(), t.next(), t.next())
+    t.dt = t.next()
+    t.steps = t.count()
+    t.frames = t.count()
+}
+/// One picture.
+pub fn Tape.frame(mut t: Tape, mut s: sound.Sound) {
+    let ear = sound.Ear { at: t.three(), right: sound.right_of([t.next(), t.next(), t.next(), t.next()]), on_board: t.yes(), paused: t.yes() }
+    let c = sound.Truck { pos: t.three(), quat: [t.next(), t.next(), t.next(), t.next()], vel: t.three(), omega: t.three(), wheel: t.next(), wheel_l: t.next(), wheel_r: t.next(), gear: t.next(), shift_t: t.next(), amps: t.next(), volts: t.next(), throttle: t.next(), steer: t.next(), rescues: t.next(), ground_kind: t.next(), scrape: t.next(), bump: t.next(), front_y: t.next(), front_vy: t.next(), rear_y: t.next(), rear_vy: t.next(), tyre: t.next(), free: t.next(), travel: t.next(), cells: t.next(), tracks: t.yes(), lamps: t.yes(), roofs: t.count() }
+    let wheels: Vec<sound.Wheel> = []
+    for _ in 0..t.count() { wheels.push(sound.Wheel { at: t.three(), on: t.yes(), under: t.count(), thin: t.yes() }) }
+    let others: Vec<sound.Other> = []
+    for _ in 0..t.count() { others.push(sound.Other { id: t.count(), pos: t.three(), motor: t.next(), wheel: t.next(), speed: t.next(), kind: t.count() }) }
+    let does = t.count()
+    if does & 1 == 1 { s.click() }
+    if does & 2 == 2 { s.greet(true) }
+    if does & 4 == 4 { s.greet(false) }
+    if does & 8 == 8 { s.arm() }
+    if does & 16 == 16 { s.drown() }
+    s.update(ear, c, wheels, t.dt)
+    s.others(others, ear, ear.paused)
+}

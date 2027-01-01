@@ -1,0 +1,8 @@
+/// The game itself: maps, trucks, pictures and shaders. Knows nothing about the window or the page it runs in.
+Package {
+    name: "crawler"
+    src: "src"
+    caps: []
+    deps: [Dep { name: "heli", allow_ffi: true }, Dep { name: "craft" }, Dep { name: "menu" }, Dep { name: "image", source: .Blood }]
+    ffi: Ffi { symbols: ["gl*"] }
+}

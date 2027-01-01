@@ -1,0 +1,112 @@
+namespace craft
+
+/// The owner's pickup: sage green cab with a white roof and a caged bed with the battery in it
+fn pickup(mut p: Part, k: Kit, c: Cut) -> Places {
+    let g0 = c.trim
+    p.side([[-86.0, 64.0], [-86.0, 77.0], [-83.0, 79.5], [-34.0, 86.5], [-33.0, 64.0]], { y, z => 29.5 + (z + 86.0) * 0.04 }, k.paint, 2.0)
+    p.side([[-84.0, 77.0], [-83.0, 80.6], [-37.0, 87.7], [-36.0, 80.0]], { y, z => 17.0 + (z + 86.0) * 0.03 }, k.paint, 1.2)
+    // Wings: flat tops over the front wheels, falling back to the sill.
+    for s in SIDES {
+        front_wing(mut p, k.paint, s, g0)
+        // Louvres on the hood and behind the wheel, hinges and catches.
+        for i in steps(11) {
+            p.box(9.0, 0.5, 0.75, k.inner, s * 22.5, 84.6 - i * 0.18, -45.0 - i * 1.35, -0.14)
+        }
+        for i in steps(4) {
+            p.box(0.6, 0.9, 6.5, k.inner, s * 32.0, 77.0 - i * 2.1, -43.0 + i * 0.4)
+        }
+        p.box(2.0, 1.2, 7.0, k.black, s * 16.5, 87.6, -39.0, -0.14)
+        p.box(1.6, 1.4, 4.0, k.black, s * 14.0, 86.2, -55.0, -0.14)
+        p.box(1.0, 1.0, 6.0, k.black, s * 14.0, 85.0, -62.0, -0.14)
+        p.box(3.6, 0.9, 1.0, k.black, s * 14.0, 84.6, -64.6, -0.14)
+        p.box(3.0, 0.9, 1.0, k.black, s * 14.0, 85.4, -59.4, -0.14)
+    }
+    p.add(pill(51.0, 13.0), k.black, 0.0, 70.6, -87.6)
+    p.add(slab([[-13.0, -3.8], [13.0, -3.8], [13.0, 3.8], [-13.0, 3.8]], 0.5), k.plastic, 0.0, 70.6, -88.6)
+    for s in SIDES {
+        p.add(torus(4.9, 0.8, 8, 28), k.black, s * 19.0, 70.6, -88.4)
+        p.add(cylinder(4.6, 4.6, 0.8, 28).by(turn_x(PI / 2.0)), k.silver, s * 19.0, 70.6, -88.0)
+        p.add(sphere(4.4, 20, 12).by(stretched(1.0, 1.0, 0.45)), k.lens, s * 19.0, 70.6, -88.2)
+    }
+    // Cab: tub with doors, pillars, glass and roof.
+    p.side([[-34.0 + g0 * 0.9, 45.0 + g0], [-36.0 + g0 * 0.6, 60.0 + g0], [-34.0, 81.0], [16.0, 81.0], [16.0, 43.0], [-30.0 + g0, 43.0]], { y, _b => 33.0 + min(0.0, (y - 78.0) * 0.02) }, k.paint, 1.4)
+    for s in SIDES {
+        let door: Vec<[f64; 2]> = [[-31.0, 80.0], [-31.0, 54.0], [-28.0, 50.5], [-3.0, 50.5], [0.0, 54.0], [0.0, 80.0]]
+        for i in steps(door.len() - 1) {
+            pickup_seam(door[i.to_u64()], door[(i + 1.0).to_u64()], s, mut p, k)
+        }
+        pickup_seam([-31.0, 73.0], [-1.0, 73.0], s, mut p, k)
+        pickup_seam([-31.0, 70.5], [-1.0, 70.5], s, mut p, k)
+        pickup_seam([4.0, 80.0], [4.0, 68.0], s, mut p, k)
+        pickup_seam([4.0, 68.0], [14.0, 68.0], s, mut p, k)
+        p.box(1.2, 2.6, 5.0, k.paint, s * 33.4, 71.8, -4.5)
+        for y in [56.0f64, 74.0] {
+            p.box(1.6, 3.0, 4.0, k.paint, s * 33.4, y, -32.5)
+        }
+        // Pillars lean in towards the roof.
+        p.rod(pickup_pillar(-34.0, 80.0, s), pickup_pillar(-29.0, 103.5, s), 1.5, k.paint)
+        p.rod(pickup_pillar(1.5, 80.0, s), pickup_pillar(1.5, 103.5, s), 1.7, k.paint)
+        p.rod(pickup_pillar(4.5, 80.0, s), pickup_pillar(4.5, 103.5, s), 1.7, k.paint)
+        p.rod(pickup_pillar(15.0, 80.0, s), pickup_pillar(14.5, 103.5, s), 1.7, k.paint)
+        p.rod(pickup_pillar(-30.0, 102.6, s), pickup_pillar(14.0, 102.6, s), 1.3, k.paint)
+        p.add(window_pane([[-33.0, 81.0], [-28.6, 102.0], [0.5, 102.0], [0.5, 81.0]], 0.4), k.glass, s * 31.6 - 0.2, 0.0, 0.0)
+        p.add(window_pane([[6.0, 83.0], [6.0, 101.0], [13.4, 101.0], [13.4, 83.0]], 0.4), k.glass, s * 31.8 - 0.2, 0.0, 0.0)
+        p.rod([s * 33.0, 79.0, -30.0], [s * 38.5, 80.0, -31.0], 0.9, k.black)
+        p.rod([s * 38.5, 80.0, -31.0], [s * 39.5, 86.0, -31.0], 0.8, k.black)
+        p.box(6.0, 9.5, 1.6, k.black, s * 40.0, 89.0, -31.0, 0.0, s * 0.2)
+    }
+    p.rod([-31.5, 81.0, -34.0], [31.5, 81.0, -34.0], 1.5, k.paint)
+    p.rod([-30.5, 102.6, -29.0], [30.5, 102.6, -29.0], 1.4, k.paint)
+    p.box(60.0, 21.0, 0.5, k.glass, 0.0, 91.7, -31.7, 0.22)
+    p.box(63.0, 20.0, 1.0, k.paint, 0.0, 71.5, 15.6)
+    p.box(60.0, 20.0, 0.5, k.glass, 0.0, 92.0, 14.8)
+    p.side([[-37.5, 103.6], [-36.0, 106.6], [-31.0, 108.4], [13.0, 108.4], [18.5, 106.8], [19.5, 103.6]], { y, _b => 34.6 - (y - 103.6) * (y - 103.6) * 0.09 }, k.roof, 1.4)
+    electronics(mut p, k, -8.0)
+    // Bed: panels with raised braces inside a round-tube cage.
+    let lift = g0 * 0.8
+    for s in SIDES {
+        p.tube([[pickup_width(18.0, 0.0, s), 43.0, 18.0], [pickup_width(18.0, 0.0, s), 101.0, 18.0], [s * 27.0, 106.0, 18.5]], 1.9, k.trim)
+        p.tube([[pickup_width(19.0, 0.0, s), 69.0, 19.0], [pickup_width(92.0, 0.0, s), 69.0, 92.0]], 1.7, k.trim)
+        p.tube([[pickup_width(19.0, 0.0, s), 47.0, 19.0], [pickup_width(40.0 - lift, 0.0, s), 47.0, 40.0 - lift], [pickup_width(54.0 - lift, 0.0, s), 57.0 + lift * 0.4, 54.0 - lift], [pickup_width(91.0, 0.0, s), 57.0 + lift * 0.4, 91.0], [pickup_width(92.0, 0.0, s), 69.0, 92.0]], 1.6, k.trim)
+        p.add(bed_panel(s, lift), k.plastic)
+        for (a, b) in [(22.0f64, 46.0f64), (50.0f64, 68.0f64), (68.0f64, 89.0f64)] {
+            p.rod([pickup_width(a, 0.3, s), 58.0, a], [pickup_width(b, 0.3, s), 68.0, b], 0.7, k.trim)
+            p.rod([pickup_width(a, 0.3, s), 68.0, a], [pickup_width(b, 0.3, s), 58.0, b], 0.7, k.trim)
+            p.rod([pickup_width(b + 1.0, 0.3, s), 57.0, b + 1.0], [pickup_width(b + 1.0, 0.3, s), 69.0, b + 1.0], 0.7, k.trim)
+        }
+        p.tube([[s * 17.0, 105.5, 19.0], [s * 16.5, 102.0, 31.0], [s * 14.5, 72.0, 88.0], [s * 14.5, 69.0, 91.0]], 1.7, k.trim)
+        for (y, z) in [(69.0f64, 92.0f64), (57.0f64, 91.0f64)] {
+            p.add(sphere(1.2, 8, 6), k.steel, pickup_width(z, 1.4, s), y, z)
+        }
+        p.box(9.0, 3.4, 1.2, k.trim, s * 14.0, 63.0, 93.4)
+        p.disc(1.3, 1.6, k.steel, s * 14.0, 63.0, 94.0, .Z, 10)
+    }
+    p.tube([[-27.0, 106.0, 18.5], [27.0, 106.0, 18.5]], 1.9, k.trim)
+    p.tube([[-26.6, 69.0, 92.0], [26.6, 69.0, 92.0]], 1.7, k.trim)
+    p.tube([[-16.4, 100.0, 33.0], [16.4, 100.0, 33.0]], 1.5, k.trim)
+    p.tube([[-15.0, 78.0, 77.0], [15.0, 78.0, 77.0]], 1.5, k.trim)
+    p.rod([-16.2, 99.0, 35.0], [14.9, 76.0, 81.0], 1.5, k.trim)
+    p.rod([16.2, 99.0, 35.0], [-14.9, 76.0, 81.0], 1.5, k.trim)
+    p.box(53.0, 12.0, 1.4, k.plastic, 0.0, 63.0, 92.0)
+    p.tube([[-26.0, 57.0, 92.5], [-15.0, 57.0, 93.0], [-12.0, 54.5, 93.0], [12.0, 54.5, 93.0], [15.0, 57.0, 93.0], [26.0, 57.0, 92.5]], 1.5, k.trim)
+    p.box(44.0, 1.2, 66.0, k.print, 0.0, 53.0, 56.0)
+    battery(mut p, k, 1.0, 63.0, 53.0, 0.06)
+    p.wire([[8.0, 66.0, 82.0], [14.0, 74.0, 74.0], [15.0, 75.0, 50.0], [12.0, 73.0, 30.0], [8.0, 76.0, 20.0]], 1.0, k.red)
+    p.wire([[-6.0, 66.0, 82.0], [-12.0, 73.0, 72.0], [-12.0, 74.0, 52.0], [-9.0, 72.0, 34.0], [-4.0, 74.0, 20.0]], 1.0, k.wire_black)
+    p.wire([[20.0, 60.0, 24.0], [25.0, 72.0, 27.0], [28.0, 80.0, 36.0], [32.0, 84.0, 44.0]], 1.4, k.red)
+    p.wire([[18.0, 60.0, 25.0], [23.0, 70.0, 29.0], [26.0, 78.0, 38.0], [31.0, 81.0, 45.0]], 1.4, k.wire_black)
+    p.box(5.0, 8.0, 10.0, k.yellow, 34.0, 86.0, 50.0, -0.5, 0.4)
+    Places {
+        lamp: [0.0, 70.6, -90.0]
+        mount: [0.0, 97.0, -40.0]
+        rack: RackSpot { y: 108.4, z: -9.0, x: 30.0, l: 24.0 }
+        bar: .Some(BarSpot { y: 107.6, z: -33.5, x: 26.0 })
+        spare: SpareSpot { at: [0.0, 98.0, 67.0], lean: 0.48, legs: [[14.8, 78.0, 78.0], [16.0, 95.0, 46.0]] }
+        snorkel: SnorkelSpot { from: [33.0, 78.0, -44.0], foot: [36.0, 82.0, -35.5], top: [34.4, 108.0, -29.5] }
+        bumper: .Some(BumperSpot { y: 52.0, z: -92.0 })
+    }
+}
+fn pickup_seam(a: [f64; 2], b: [f64; 2], s: f64, mut p: Part, k: Kit) { p.rod([s * 33.2, a[1], a[0]], [s * 33.2, b[1], b[0]], 0.32, k.inner, 0.32, 5) }
+fn pickup_pillar(z: f64, y: f64, s: f64) -> [f64; 3] { [s * (32.4 - (y - 80.0) * 0.045), y, z] }
+fn pickup_wide(z: f64) -> f64 { 32.0 - max(0.0, z - 20.0) * 0.075 }
+fn pickup_width(z: f64, o: f64, s: f64) -> f64 { s * (pickup_wide(z) + o) }

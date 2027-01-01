@@ -1,0 +1,44 @@
+/// What can't be made from a few numbers: the printed parts of buggy and tank as triangles, and the letters of the pictures.
+/// They are in data/craft.bin (made by tools/pack.mjs), whose bytes the program hands in.
+///
+/// The buggy's cage, plates and panels: "SCX24 Buggy" by 1_24Buddy, printables.com/model/1156782, CC BY 4.0, simplified and scaled to
+/// 95 %. The letters: Barlow Semi Condensed, SIL Open Font License 1.1, The Barlow Project Authors.
+namespace craft
+
+/// The file starts with the number of its parts, then a name of 16 letters, start and length for each. Numbers have the low byte first.
+pub struct Goods { bytes: Vec<u8> }
+pub fn Goods.from_bytes(move bytes: Vec<u8>) -> Goods { Goods { bytes } }
+fn Goods.u16(g: Goods, at: u64) -> u32 { g.bytes[at].to_u32() + g.bytes[at + 1].to_u32() * 256 }
+fn Goods.i16(g: Goods, at: u64) -> f64 {
+    let v = g.u16(at).to_f64()
+    if v >= 32768.0 { v - 65536.0 } else { v }
+}
+fn Goods.u32(g: Goods, at: u64) -> u64 { g.u16(at).to_u64() + g.u16(at + 2).to_u64() * 65536 }
+/// Where a part starts and how long it is; nothing for one that isn't there.
+fn Goods.find(g: Goods, name: str) -> [u64; 2] {
+    if g.bytes.len() < 4 { return [0, 0] }
+    let word = std.bytes.of_str(name)
+    for i in 0..g.u32(0) {
+        let (at, same) = (4 + i * 24, true)
+        for k in 0..16u64 { if g.bytes[at + k] != (if k < word.len() { word[k] } else { 0 }) {
+             same = false
+             break
+         } }
+        if same { return [g.u32(at + 16), g.u32(at + 20)] }
+    }
+    [0, 0]
+}
+/// Corners in millimetres, triangles, and how much light each triangle gets, where that is known.
+struct Mesh { p: Vec<f32>, idx: Vec<u32>, light: Vec<u8> }
+/// Corners are kept in 0.01 mm.
+fn Goods.mesh(g: Goods, name: str) -> Mesh {
+    let o = Mesh { p: [], idx: [], light: [] }
+    let at = g.find(name)[0]
+    if at == 0 { return o }
+    let (corners, triangles, shaded) = (g.u32(at), g.u32(at + 4), g.u32(at + 8))
+    let (a, b) = (at + 12, at + 12 + corners * 6)
+    for i in 0..corners * 3 { o.p.push((g.i16(a + i * 2) / 100.0).to_f32()) }
+    for i in 0..triangles * 3 { o.idx.push(g.u16(b + i * 2)) }
+    for i in 0..triangles * shaded { o.light.push(g.bytes[b + triangles * 6 + i]) }
+    o
+}

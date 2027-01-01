@@ -1,0 +1,267 @@
+/// The vehicles, the parts that fit them and the colours they come in: numbers and words, no drawing.
+///
+/// Only the pickup's tyres and outside sizes come from photos of a real truck. Every other size, all weights, springs, motors
+/// and grips are estimates for a truck of this size, not measurements. The truggy's wheelbase, track and tyres are the maker's for
+/// its chassis. The tank's sizes are those of its drawings.
+namespace craft
+
+/// Millimetres. base: half the wheelbase, track: middle of the truck to the middle of a tyre, tyre: radius, width: of a tyre,
+/// cg: height of the balance point above level ground, axle: height of the axles at rest. belt: only the tank's, from the axle to
+/// the line in the track that keeps its length, which sets the speed; its `tyre` reaches to the tip of a bar.
+@derive(Copy)
+pub struct Size { base: f64, track: f64, tyre: f64, width: f64, cg: f64, axle: f64, length: f64, belt: f64 = 0.0 }
+/// Where the extras sit: rack: roof height, z, half width, half length; lightbar: height, z; spare: middle height, z, top, rear end;
+/// snorkel: top, x, z; bumper: underside, front end.
+@derive(Copy)
+pub struct Mounts { rack: [f64; 4] = [0.0; 4], lightbar: [f64; 2] = [0.0; 2], spare: [f64; 4] = [0.0; 4], snorkel: [f64; 3] = [0.0; 3], bumper: [f64; 2] = [0.0; 2] }
+/// mass and axle (one axle with its wheels) in grams. gyration: millimetres, how far out the weight sits when it pitches, yaws and
+/// rolls. Per axle: spring N/m, damping N s/m, tilt N m/rad, tilt_damping N m s/rad, travel mm each way, tilt_max rad. axle_i and
+/// drive_i kg m², stall N m at the wheels and free rad/s at two cells. body: points that can scrape, right half only: x, height, z
+/// to the rear. The tank has no springs and gets its motor elsewhere, so those are 0.
+pub struct Vehicle {
+    id: str, name: str, about: str, size: Size, mass: f64, gyration: [f64; 3], axle: f64 = 0.0, axle_i: f64 = 0.0, spring: f64 = 0.0, damping: f64 = 0.0, tilt: f64 = 0.0, tilt_damping: f64 = 0.0
+    travel: f64 = 0.0, tilt_max: f64 = 0.0, drive_i: f64 = 0.0, stall: f64 = 0.0, free: f64 = 0.0, mounts: Mounts = Mounts {}, body: Vec<[f64; 3]>
+}
+/// Every vehicle, in the order of the garage.
+pub fn vehicles() -> [str; 8] { ["pickup", "scout", "buggy", "racer", "van", "crew", "truggy", "tank"] }
+/// The numbers of a vehicle as it comes; those of the pickup for a name that isn't there.
+pub fn vehicle(id: str) -> Vehicle {
+    match id {
+        "scout" => Vehicle {
+            id: "scout", name: "Scout", about: "Short and light: turns tight and fits between rocks."
+            size: Size { base: 59.0, track: 46.0, tyre: 29.0, width: 22.0, cg: 40.0, axle: 28.0, length: 150.0 }
+            mass: 360.0, gyration: [48.0, 55.0, 33.0], axle: 85.0, axle_i: 0.00016, spring: 230.0, damping: 2.8, tilt: 0.14, tilt_damping: 0.002, travel: 8.0, tilt_max: 0.42, drive_i: 0.0004, stall: 0.42, free: 53.0
+            mounts: Mounts { rack: [107.0, -2.0, 30.0, 18.0], lightbar: [107.0, -19.0], spare: [66.0, 88.0, 94.0, 98.0], snorkel: [115.0, 39.0, -18.0], bumper: [45.0, -93.0] }
+            body: [[17.0, 27.0, -15.0], [17.0, 27.0, 14.0], [38.0, 36.0, -17.0], [38.0, 36.0, 8.0], [14.0, 29.0, -30.0], [17.0, 45.0, -80.0], [46.0, 66.0, -76.0], [24.0, 82.0, -66.0], [33.0, 46.0, 76.0], [45.0, 72.0, 74.0], [38.0, 78.0, 30.0], [32.0, 105.0, -16.0], [32.0, 105.0, 18.0], [30.0, 100.0, 36.0]]
+        }
+        "buggy" => Vehicle {
+            id: "buggy", name: "Rock buggy", about: "Big wheels, long travel and steering at both ends."
+            size: Size { base: 77.5, track: 56.0, tyre: 36.0, width: 30.0, cg: 37.0, axle: 35.0, length: 190.0 }
+            mass: 470.0, gyration: [59.0, 70.0, 38.0], axle: 115.0, axle_i: 0.00028, spring: 190.0, damping: 3.0, tilt: 0.12, tilt_damping: 0.0024, travel: 14.0, tilt_max: 0.55, drive_i: 0.0007, stall: 0.55, free: 45.0
+            mounts: Mounts { rack: [103.0, 4.0, 25.0, 21.0], lightbar: [99.0, -30.0], spare: [100.0, 70.0, 128.0, 104.0], snorkel: [116.0, 37.0, -20.0], bumper: [58.0, -118.0] }
+            body: [[17.0, 34.0, -18.0], [17.0, 34.0, 8.0], [37.0, 37.0, -22.0], [37.0, 37.0, 18.0], [16.0, 40.0, -32.0], [16.0, 45.0, 40.0], [17.0, 51.0, -97.0], [13.0, 76.0, -105.0], [28.0, 76.0, -95.0], [40.0, 75.0, -45.0], [17.0, 51.0, 92.0], [25.0, 76.0, 100.0], [30.0, 104.0, -18.0], [30.0, 105.0, 24.0]]
+        }
+        "racer" => Vehicle {
+            id: "racer", name: "Desert racer", about: "Fast and soft: made for sand and open ground."
+            size: Size { base: 82.5, track: 54.0, tyre: 31.0, width: 22.0, cg: 37.0, axle: 30.0, length: 215.0 }
+            mass: 440.0, gyration: [63.0, 74.0, 36.0], axle: 95.0, axle_i: 0.00021, spring: 170.0, damping: 2.9, tilt: 0.13, tilt_damping: 0.0022, travel: 13.0, tilt_max: 0.42, drive_i: 0.00045, stall: 0.33, free: 78.0
+            mounts: Mounts { rack: [111.0, 4.0, 30.0, 19.0], lightbar: [113.0, -12.0], spare: [97.0, 82.0, 118.0, 112.0], snorkel: [120.0, 44.0, -12.0], bumper: [47.0, -125.0] }
+            body: [[17.0, 30.0, -20.0], [17.0, 30.0, 14.0], [39.0, 37.0, -32.0], [40.0, 38.0, 24.0], [10.0, 43.0, -106.0], [22.0, 60.0, -113.0], [33.0, 73.0, -113.0], [52.0, 74.0, -80.0], [10.0, 56.0, 108.0], [48.0, 74.0, 108.0], [52.0, 74.0, 60.0], [20.0, 119.0, -14.0], [35.0, 110.0, -6.0], [35.0, 110.0, 26.0]]
+        }
+        "van" => Vehicle {
+            id: "van", name: "Camper van", about: "Tall and heavy: take side slopes slowly."
+            size: Size { base: 72.0, track: 47.0, tyre: 30.0, width: 22.0, cg: 51.0, axle: 29.0, length: 195.0 }
+            mass: 520.0, gyration: [60.0, 68.0, 40.0], axle: 100.0, axle_i: 0.0002, spring: 330.0, damping: 3.9, tilt: 0.3, tilt_damping: 0.0032, travel: 8.0, tilt_max: 0.38, drive_i: 0.00046, stall: 0.5, free: 48.0
+            mounts: Mounts { rack: [123.0, -44.0, 33.0, 31.0], lightbar: [125.0, -80.0], spare: [80.0, 108.0, 109.0, 119.0], snorkel: [134.0, 45.0, -64.0], bumper: [46.0, -113.0] }
+            body: [[17.0, 28.0, -17.0], [17.0, 28.0, 12.0], [39.0, 37.0, -30.0], [39.0, 37.0, 4.0], [42.0, 41.0, 25.0], [17.0, 46.0, -95.0], [16.0, 54.0, -101.0], [41.0, 69.0, -97.0], [37.0, 121.0, -82.0], [24.0, 129.0, 4.0], [28.0, 127.0, 86.0], [37.0, 118.0, 94.0], [31.0, 47.0, 101.0], [42.0, 72.0, 97.0]]
+        }
+        "crew" => Vehicle {
+            id: "crew", name: "Crew cab", about: "Long and calm, but hangs up on its belly."
+            size: Size { base: 74.0, track: 48.5, tyre: 31.0, width: 24.0, cg: 43.0, axle: 30.0, length: 205.0 }
+            mass: 460.0, gyration: [61.0, 72.0, 36.0], axle: 100.0, axle_i: 0.0002, spring: 285.0, damping: 3.5, tilt: 0.19, tilt_damping: 0.0025, travel: 8.0, tilt_max: 0.38, drive_i: 0.0005, stall: 0.46, free: 51.0
+            mounts: Mounts { rack: [113.0, 9.0, 30.0, 24.0], lightbar: [115.0, -19.0], spare: [99.0, 74.0, 112.0, 104.0], snorkel: [123.0, 42.0, -20.0], bumper: [49.0, -113.0] }
+            body: [[17.0, 29.0, -20.0], [17.0, 29.0, 0.0], [17.0, 29.0, 14.0], [39.0, 38.0, -28.0], [39.0, 38.0, 20.0], [16.0, 47.0, -92.0], [15.0, 51.0, -105.0], [54.0, 72.0, -92.0], [52.0, 70.0, 50.0], [29.0, 49.0, 110.0], [38.0, 85.0, 104.0], [52.0, 64.0, 102.0], [35.0, 113.0, -20.0], [35.0, 113.0, 38.0]]
+        }
+        "truggy" => Vehicle {
+            id: "truggy", name: "Trail truggy", about: "A light printed shell on small wheels: nimble, but big rocks stop it sooner."
+            size: Size { base: 67.0, track: 43.5, tyre: 24.0, width: 17.0, cg: 39.0, axle: 23.0, length: 210.0 }
+            mass: 330.0, gyration: [49.0, 57.0, 32.0], axle: 75.0, axle_i: 0.00013, spring: 215.0, damping: 2.6, tilt: 0.14, tilt_damping: 0.0019, travel: 8.0, tilt_max: 0.42, drive_i: 0.00028, stall: 0.34, free: 64.0
+            mounts: Mounts { rack: [112.0, 5.0, 26.0, 18.0], lightbar: [114.0, -14.0], spare: [100.0, 76.0, 109.0, 100.0], snorkel: [121.0, 36.0, -14.0], bumper: [46.0, -119.0] }
+            body: [[13.0, 28.0, -24.0], [13.0, 28.0, 16.0], [35.0, 40.0, -38.0], [35.0, 40.0, 25.0], [18.0, 44.0, -80.0], [14.0, 50.0, -101.0], [18.0, 60.0, -96.0], [26.0, 69.0, -106.0], [29.0, 42.0, 106.0], [20.0, 73.0, 100.0], [3.0, 72.0, 118.0], [31.0, 110.0, -15.0], [31.0, 110.0, 26.0]]
+        }
+        "tank" => Vehicle {
+            id: "tank", name: "Mini tank", about: "A 3D printed tank: slow, turns on the spot and climbs, but the rigid hull rocks over everything."
+            size: Size { base: 41.36, track: 44.1, tyre: 21.43, width: 14.6, cg: 36.89494382022472, axle: 21.43, length: 125.6, belt: 18.43 }
+            mass: 356.0, gyration: [35.48019747179112, 39.78910756129552, 30.49976948854732]
+            body: [[34.8, 13.3, -45.5], [34.8, 13.3, 1.0], [34.8, 13.3, 47.4], [45.5, 13.3, -13.3], [45.5, 13.3, 13.7], [27.0, 23.3, -55.8], [29.5, 31.3, -62.3], [27.5, 47.0, -59.0], [36.9, 60.0, -55.7], [33.7, 22.0, 57.2], [37.0, 50.0, 53.6], [47.5, 55.0, -50.0], [47.5, 60.0, 44.0], [36.0, 61.3, 50.0]]
+        }
+        _ => Vehicle {
+            id: "pickup", name: "Pickup", about: "The all-rounder: steady on rocks and easy to drive."
+            size: Size { base: 70.0, track: 48.5, tyre: 32.0, width: 24.5, cg: 41.0, axle: 31.0, length: 185.0 }
+            mass: 420.0, gyration: [55.63486402641868, 65.46536707079771, 34.50327796711771], axle: 100.0, axle_i: 0.0002, spring: 260.0, damping: 3.2, tilt: 0.16, tilt_damping: 0.0022, travel: 8.5, tilt_max: 0.42, drive_i: 0.0005, stall: 0.45, free: 52.0
+            mounts: Mounts { rack: [108.0, -9.0, 31.0, 24.0], lightbar: [111.0, -33.0], spare: [98.0, 67.0, 118.0, 99.0], snorkel: [118.0, 38.0, -29.0], bumper: [44.0, -106.0] }
+            body: [[20.0, 30.0, -18.0], [20.0, 30.0, 14.0], [38.0, 34.0, -20.0], [38.0, 34.0, 12.0], [14.0, 29.0, -42.0], [16.0, 31.0, 42.0], [12.0, 44.0, -92.0], [30.0, 58.0, -96.0], [29.0, 74.0, -94.0], [30.0, 52.0, 87.0], [30.0, 68.0, 88.0], [35.0, 105.0, -36.0], [36.0, 105.0, 18.0], [20.0, 88.0, 60.0]]
+        }
+    }
+}
+
+/// One choice of a part: what it is called and what it does.
+pub struct Choice { id: str, label: str, about: str }
+/// A part of the garage. `only` and `not` name the vehicles it is for or not for.
+pub struct PartKind { id: str, label: str, only: Vec<str>, not: Vec<str>, options: Vec<Choice> }
+/// What the garage offers, in its order. The usual option is `stock` or `standard`, or else the first.
+pub fn parts() -> Vec<PartKind> {
+    [
+        PartKind { id: "tyres", label: "Tyres", only: [], not: ["tank"], options: [
+            Choice { id: "mud", label: "Mud", about: "Deep lugs: best in mud, fine everywhere else." }
+            Choice { id: "trail", label: "All-terrain", about: "Even on every ground, a bit better on dirt, gravel and road." }
+            Choice { id: "sticky", label: "Soft rock", about: "Soft rubber: best on rock and road, poor in mud, sand and snow, so-so on dirt." }
+            Choice { id: "paddle", label: "Sand", about: "Paddles that dig into sand and loose snow, but slip on rock." }
+            Choice { id: "studs", label: "Studs", about: "Metal studs for ice and snow, a bit slippery on rock and road." }
+            Choice { id: "slick", label: "Road", about: "Smooth: best on road and wood, good on dry rock, bad on dirt, grass, sand, mud and snow." }
+        ] }
+        PartKind { id: "size", label: "Tyre size", only: [], not: ["tank"], options: [
+            Choice { id: "small", label: "Small", about: "Lower and harder to tip, slower, but pulls harder." }
+            Choice { id: "standard", label: "Standard", about: "The size it came with." }
+            Choice { id: "large", label: "Large", about: "Climbs steps better and drives faster, but is heavier and tips sooner." }
+            Choice { id: "huge", label: "Huge", about: "Rolls over almost anything. Heavy, pulls less and tips a lot sooner." }
+        ] }
+        PartKind { id: "width", label: "Tyre width", only: [], not: ["tank"], options: [
+            Choice { id: "narrow", label: "Narrow", about: "Light and digs in, less grip on loose ground." }
+            Choice { id: "standard", label: "Standard", about: "The width it came with." }
+            Choice { id: "wide", label: "Wide", about: "More grip on sand, mud and snow, harder to tip, a bit less nimble." }
+        ] }
+        PartKind { id: "motor", label: "Motor", only: [], not: [], options: [
+            Choice { id: "stock", label: "Standard", about: "A bit of both." }
+            Choice { id: "torque", label: "Strong", about: "Pulls harder, drives slower." }
+            Choice { id: "speed", label: "Fast", about: "Drives faster, pulls less." }
+        ] }
+        PartKind { id: "battery", label: "Battery", only: [], not: ["tank"], options: [
+            Choice { id: "2s", label: "2 cells", about: "Light, and lasts longer." }
+            Choice { id: "3s", label: "3 cells", about: "Half as fast again and stronger, but heavier and empty sooner." }
+        ] }
+        PartKind { id: "springs", label: "Springs", only: [], not: ["tank"], options: [
+            Choice { id: "soft", label: "Soft", about: "Follows rough ground, leans more." }
+            Choice { id: "stock", label: "Standard", about: "Good for most ground." }
+            Choice { id: "firm", label: "Firm", about: "Leans less, bounces more." }
+        ] }
+        PartKind { id: "lift", label: "Lift", only: [], not: ["tank"], options: [
+            Choice { id: "none", label: "None", about: "Body at its usual height." }
+            Choice { id: "5mm", label: "5 mm", about: "More room under the body, but it tips sooner." }
+        ] }
+        PartKind { id: "weights", label: "Axle weights", only: [], not: ["tank"], options: [
+            Choice { id: "none", label: "None", about: "Light axles." }
+            Choice { id: "brass", label: "Brass", about: "Heavy axles: harder to tip over." }
+        ] }
+        PartKind { id: "rear", label: "Rear steering", only: ["buggy"], not: [], options: [
+            Choice { id: "off", label: "Off", about: "Only the front wheels steer." }
+            Choice { id: "tight", label: "Tight", about: "Rear wheels turn the other way: very tight turns." }
+            Choice { id: "crab", label: "Crab", about: "Rear wheels turn the same way: moves sideways, turns wide." }
+        ] }
+        PartKind { id: "top", label: "Top", only: ["tank"], not: [], options: [
+            Choice { id: "turret", label: "Turret", about: "The laser tag turret with its servo: some weight up high." }
+            Choice { id: "lid", label: "Flat lid", about: "Lower and lighter: a bit harder to tip." }
+        ] }
+        PartKind { id: "rack", label: "Roof rack", only: [], not: ["tank"], options: [
+            Choice { id: "no", label: "No", about: "Leave it off." }
+            Choice { id: "yes", label: "Yes", about: "Looks the part, but puts weight up high." }
+        ] }
+        PartKind { id: "lightbar", label: "Light bar", only: [], not: ["tank"], options: [
+            Choice { id: "no", label: "No", about: "Leave it off." }
+            Choice { id: "yes", label: "Yes", about: "Bright lights on the roof." }
+        ] }
+        PartKind { id: "spare", label: "Spare wheel", only: [], not: ["tank"], options: [
+            Choice { id: "no", label: "No", about: "Leave it off." }
+            Choice { id: "yes", label: "Yes", about: "A real wheel on the back, and its weight." }
+        ] }
+        PartKind { id: "snorkel", label: "Snorkel", only: [], not: ["tank"], options: [
+            Choice { id: "no", label: "No", about: "Leave it off." }
+            Choice { id: "yes", label: "Yes", about: "Drives through deeper water." }
+        ] }
+        PartKind { id: "bumper", label: "Winch bumper", only: [], not: ["tank"], options: [
+            Choice { id: "no", label: "No", about: "Leave it off." }
+            Choice { id: "yes", label: "Yes", about: "A strong bumper with a winch. Some weight, low at the front." }
+        ] }
+    ]
+}
+/// One colour or finish: how it is called and the CSS colour of its button ("" for the finishes).
+pub struct Swatch { id: str, label: str, color: str }
+/// Something to choose about the looks. `list`: a list of words rather than coloured buttons.
+pub struct LookKind { id: str, label: str, list: bool, only: Vec<str>, not: Vec<str>, options: Vec<Swatch> }
+pub fn looks() -> Vec<LookKind> {
+    [
+        LookKind { id: "paint", label: "Body", list: false, only: [], not: ["tank"], options: [
+            Swatch { id: "#7f9b79", label: "Sage green", color: "#7f9b79" }
+            Swatch { id: "#5f6b45", label: "Olive", color: "#5f6b45" }
+            Swatch { id: "#a8322a", label: "Red", color: "#a8322a" }
+            Swatch { id: "#c9782b", label: "Orange", color: "#c9782b" }
+            Swatch { id: "#d8b24a", label: "Sand yellow", color: "#d8b24a" }
+            Swatch { id: "#3f6f9e", label: "Blue", color: "#3f6f9e" }
+            Swatch { id: "#24476b", label: "Navy", color: "#24476b" }
+            Swatch { id: "#6b8f98", label: "Grey blue", color: "#6b8f98" }
+            Swatch { id: "#7a5a3c", label: "Brown", color: "#7a5a3c" }
+            Swatch { id: "#cdbf9f", label: "Beige", color: "#cdbf9f" }
+            Swatch { id: "#e9e6dc", label: "White", color: "#e9e6dc" }
+            Swatch { id: "#8b8f91", label: "Silver", color: "#8b8f91" }
+            Swatch { id: "#1f2123", label: "Black", color: "#1f2123" }
+        ] }
+        LookKind { id: "roof", label: "Roof", list: false, only: [], not: ["tank"], options: [
+            Swatch { id: "#ece6d8", label: "White", color: "#ece6d8" }
+            Swatch { id: "#1f2123", label: "Black", color: "#1f2123" }
+            Swatch { id: "#7f9b79", label: "Sage green", color: "#7f9b79" }
+            Swatch { id: "#5f6b45", label: "Olive", color: "#5f6b45" }
+            Swatch { id: "#a8322a", label: "Red", color: "#a8322a" }
+            Swatch { id: "#3f6f9e", label: "Blue", color: "#3f6f9e" }
+            Swatch { id: "#cdbf9f", label: "Beige", color: "#cdbf9f" }
+        ] }
+        LookKind { id: "rims", label: "Rims", list: false, only: [], not: ["tank"], options: [
+            Swatch { id: "heat", label: "Burnt metal", color: "linear-gradient(135deg, #6a3aa8, #c79a3f)" }
+            Swatch { id: "black", label: "Black", color: "#1b1c1e" }
+            Swatch { id: "silver", label: "Silver", color: "#b9bec4" }
+            Swatch { id: "gold", label: "Gold", color: "#b8923a" }
+            Swatch { id: "yellow", label: "Yellow", color: "#d08f1f" }
+            Swatch { id: "white", label: "White", color: "#ece9e1" }
+        ] }
+        LookKind { id: "hull", label: "Hull", list: false, only: ["tank"], not: [], options: [
+            Swatch { id: "#8f8c86", label: "Warm grey", color: "#8f8c86" }
+            Swatch { id: "#b9bcbd", label: "Light grey", color: "#b9bcbd" }
+            Swatch { id: "#55585c", label: "Dark grey", color: "#55585c" }
+            Swatch { id: "#1c1d1f", label: "Black", color: "#1c1d1f" }
+            Swatch { id: "#e4e2da", label: "White", color: "#e4e2da" }
+            Swatch { id: "#d4601a", label: "Orange", color: "#d4601a" }
+            Swatch { id: "#dfae1c", label: "Yellow", color: "#dfae1c" }
+            Swatch { id: "#a82a22", label: "Red", color: "#a82a22" }
+            Swatch { id: "#5f6b45", label: "Olive", color: "#5f6b45" }
+            Swatch { id: "#2f7a4a", label: "Green", color: "#2f7a4a" }
+            Swatch { id: "#2c5f9e", label: "Blue", color: "#2c5f9e" }
+            Swatch { id: "#b7a27a", label: "Sand", color: "#b7a27a" }
+        ] }
+        LookKind { id: "cover", label: "Turret or lid", list: false, only: ["tank"], not: [], options: [
+            Swatch { id: "#8f8c86", label: "Warm grey", color: "#8f8c86" }
+            Swatch { id: "#b9bcbd", label: "Light grey", color: "#b9bcbd" }
+            Swatch { id: "#55585c", label: "Dark grey", color: "#55585c" }
+            Swatch { id: "#1c1d1f", label: "Black", color: "#1c1d1f" }
+            Swatch { id: "#e4e2da", label: "White", color: "#e4e2da" }
+            Swatch { id: "#d4601a", label: "Orange", color: "#d4601a" }
+            Swatch { id: "#dfae1c", label: "Yellow", color: "#dfae1c" }
+            Swatch { id: "#a82a22", label: "Red", color: "#a82a22" }
+            Swatch { id: "#5f6b45", label: "Olive", color: "#5f6b45" }
+            Swatch { id: "#2f7a4a", label: "Green", color: "#2f7a4a" }
+            Swatch { id: "#2c5f9e", label: "Blue", color: "#2c5f9e" }
+            Swatch { id: "#b7a27a", label: "Sand", color: "#b7a27a" }
+        ] }
+        LookKind { id: "wheels", label: "Wheels", list: false, only: ["tank"], not: [], options: [
+            Swatch { id: "#8f8c86", label: "Warm grey", color: "#8f8c86" }
+            Swatch { id: "#b9bcbd", label: "Light grey", color: "#b9bcbd" }
+            Swatch { id: "#55585c", label: "Dark grey", color: "#55585c" }
+            Swatch { id: "#1c1d1f", label: "Black", color: "#1c1d1f" }
+            Swatch { id: "#e4e2da", label: "White", color: "#e4e2da" }
+            Swatch { id: "#d4601a", label: "Orange", color: "#d4601a" }
+            Swatch { id: "#dfae1c", label: "Yellow", color: "#dfae1c" }
+            Swatch { id: "#a82a22", label: "Red", color: "#a82a22" }
+            Swatch { id: "#5f6b45", label: "Olive", color: "#5f6b45" }
+            Swatch { id: "#2f7a4a", label: "Green", color: "#2f7a4a" }
+            Swatch { id: "#2c5f9e", label: "Blue", color: "#2c5f9e" }
+            Swatch { id: "#b7a27a", label: "Sand", color: "#b7a27a" }
+        ] }
+        LookKind { id: "finish", label: "Paint finish", list: true, only: [], not: ["tank"], options: [
+            Swatch { id: "satin", label: "Satin", color: "" }
+            Swatch { id: "gloss", label: "Glossy", color: "" }
+            Swatch { id: "worn", label: "Worn and scratched", color: "" }
+        ] }
+    ]
+}
+/// How a vehicle comes: the choices of `looks` it starts with, and parts that belong to its look.
+pub fn usual_looks(vehicle: str) -> Build {
+    match vehicle {
+        "pickup" => Build { picks: [("finish", "satin"), ("paint", "#7f9b79"), ("roof", "#ece6d8"), ("rims", "heat")] }
+        "scout" => Build { picks: [("finish", "satin"), ("paint", "#d8b24a"), ("roof", "#1f2123"), ("rims", "white"), ("spare", "yes")] }
+        "buggy" => Build { picks: [("finish", "satin"), ("paint", "#c9782b"), ("roof", "#1f2123"), ("rims", "black")] }
+        "racer" => Build { picks: [("finish", "satin"), ("paint", "#3f6f9e"), ("roof", "#ece6d8"), ("rims", "silver"), ("tyres", "trail")] }
+        "van" => Build { picks: [("finish", "satin"), ("paint", "#a8322a"), ("roof", "#ece6d8"), ("rims", "silver"), ("tyres", "trail")] }
+        "crew" => Build { picks: [("finish", "satin"), ("paint", "#8b8f91"), ("roof", "#1f2123"), ("rims", "black"), ("tyres", "trail")] }
+        "truggy" => Build { picks: [("finish", "satin"), ("paint", "#5f6b45"), ("roof", "#5f6b45"), ("rims", "yellow"), ("tyres", "trail")] }
+        "tank" => Build { picks: [("hull", "#8f8c86"), ("cover", "#8f8c86"), ("wheels", "#55585c")] }
+        _ => Build { picks: [("finish", "satin")] }
+    }
+}

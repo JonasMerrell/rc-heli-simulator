@@ -1,0 +1,123 @@
+/// The mixer against what is known without a browser. compare/run.sh holds it against the browser version itself.
+namespace sound
+
+fn ready(rate: f64) -> Sound { let s = Sound.new(rate); s.seed(12345); while s.prepare() { }; s }
+fn scene(mut s: Sound, t: f64, kind: u64) {
+    let ear = Ear { at: [0.25, 0.45, 0.75] }
+    let c = Truck { vel: [0.0, 0.0, -1.2], wheel: 44.0, amps: 2.0, throttle: 0.6, steer: 0.2 * std.f64.sin(t * 3.0), ground_kind: kind.to_f64(), roofs: 6 }
+    let w = Wheel { at: [0.0, 0.03, 0.0], on: true, under: kind }
+    s.update(ear, c, [w, w, w, w], 0.0174)
+    s.others([Other { id: 3, pos: [1.0 + t, 0.0, 0.5], motor: 0.6, wheel: 30.0, speed: 1.0, kind }], ear, false)
+}
+fn loud(x: [f32]) -> f64 { let e: f64 = 0.0; for v in x { e += v.to_f64() * v.to_f64() }; db(std.f64.sqrt(e / x.len().to_f64()) + 1e-12) }
+fn park() -> Option<Land> { .Some(Land { falls: [Source { x: 1.0, y: 0.5, z: 0.0, w: 1.0 }], green: [Zone { a: -3.0, b: 3.0, c: -3.0, d: 3.0, w: 1.0 }], sea: 0.5 }) }
+
+test "the dice are those of the browser version" {
+    let d = Dice { seed: 12345 }
+    assert std.f64.abs(d.one() - 0.9797282677609473) < 1e-15
+    assert std.f64.abs(d.one() - 0.3067522644996643) < 1e-15
+}
+test "an echo is the same as adding up every sample" {
+    let d = Dice { seed: 5 }
+    let n: u64 = 14000
+    let (l, r) = (Vec.filled<f32>(n, 0.0), Vec.filled<f32>(n, 0.0))
+    for i in 0..n { l[i] = d.span(-0.1, 0.1).to_f32(); r[i] = d.span(-0.1, 0.1).to_f32() }
+    let t = Turns.new()
+    let e = Echo.new(l, r, t)
+    // Three single clicks, far apart, make three copies of the answer.
+    let clicks: [(u64, f64); 3] = [(3, 1.0), (5000, -0.5), (9001, 0.25)]
+    let worst: f64 = 0.0
+    for k in 0..220u64 {
+        let (x, y, a, b): ([f32; 128], [f32; 128], [f32; 128], [f32; 128]) = ([0.0; 128], [0.0; 128], [0.0; 128], [0.0; 128])
+        for (at, g) in clicks { if at / 128 == k { x[at % 128] = g.to_f32(); y[at % 128] = -(g.to_f32()) } }
+        e.step(t, x, y, 1.0, 1.0, mut a, mut b)
+        for i in 0..128u64 {
+            let (p, q) = (0.0f64, 0.0f64)
+            for (at, g) in clicks { let j = 128 * k + i; if j >= at && j - at < n { p += g * l[j - at].to_f64(); q -= g * r[j - at].to_f64() } }
+            worst = most(worst, most(std.f64.abs(p - a[i].to_f64()), std.f64.abs(q - b[i].to_f64())))
+        }
+    }
+    assert worst < 1e-6
+}
+test "filters let through what the standard says" {
+    // A low pass at its own pitch gives back its resonance, here 6 dB.
+    let f = Filter.new(Coefs.low(2000.0, 6.0))
+    let t = Turn.new(0.0, TAU * 2000.0 / RATE)
+    let x: [f32; 128] = [0.0; 128]
+    for _ in 0..40u64 { for i in 0..128u64 { x[i] = t.next().to_f32() }; let c = f.c; f.one(mut x, c) }
+    assert std.f64.abs(loud(x) - 6.0 + 3.0103) < 0.2
+}
+test "the limiter lifts what is quiet and holds back what is loud" {
+    for (gain, from, to) in [(0.01f64, -39.3f64, -38.8f64), (3.0, -5.0, -4.0)] {
+        let c = Limit.new()
+        let t = Turn.new(0.0, TAU * 500.0 / RATE)
+        let out: [f32; 256] = [0.0; 256]
+        for _ in 0..400u64 { let x: [f32; 128] = [0.0; 128]; for i in 0..128u64 { x[i] = (t.next() * gain).to_f32() }; c.pass(x, x, mut out) }
+        let v = loud(out)
+        assert v > from && v < to
+    }
+}
+test "it does not matter in which pieces the sound is fetched" {
+    let (a, b) = (ready(RATE), ready(RATE))
+    a.enter(park())
+    b.enter(park())
+    scene(mut a, 0.0, 3)
+    scene(mut b, 0.0, 3)
+    a.arm()
+    b.arm()
+    let x = Vec.filled<f32>(2 * 9000, 0.0)
+    a.mix(mut x)
+    let (at, n) = (0u64, 1u64)
+    let y = Vec.filled<f32>(2 * 9000, 0.0)
+    while at < 9000 {
+        let m = std.num.min(n, 9000 - at)
+        b.mix(mut y.items.slice_mut(2 * at, 2 * (at + m)))
+        at += m
+        n = n * 7 % 1013 + 1
+    }
+    assert x == y
+}
+test "other speeds of the speakers sound as loud, and nothing is made anew while it plays" {
+    let level: [f64; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        let rate = [44100.0f64, 48000.0, 32000.0][k]
+        let s = ready(rate)
+        s.enter(park())
+        let (n, sum) = ((rate * 0.0174).to_u64(), 0.0f64)
+        let x = Vec.filled<f32>(2 * n, 0.0)
+        for i in 0..20u64 { scene(mut s, i.to_f64() * 0.0174, 2); s.mix(mut x) }
+        let before = std.perf.heap_allocs()
+        for i in 20..150u64 { scene(mut s, i.to_f64() * 0.0174, 2); s.mix(mut x); let e = std.f64.pow(10.0, loud(x) / 10.0); sum += e; assert e < 1.0 }
+        level[k] = 10.0 * std.f64.log10(sum / 130.0)
+        // The scene itself makes its lists of wheels; the mixer adds nothing to that.
+        assert std.perf.heap_allocs() - before < 130 * 4
+    }
+    assert std.f64.abs(level[1] - level[0]) < 0.3 && std.f64.abs(level[2] - level[0]) < 0.5
+}
+test "it is silent before it is ready, when turned down, and after the others have gone" {
+    let s = Sound.new(RATE)
+    let x = Vec.filled<f32>(2048, 1.0)
+    s.click()
+    s.mix(mut x)
+    assert loud(x) < -200.0
+    while s.prepare() { }
+    s.volumes(0.0, 0.6, 0.4)
+    for i in 0..60u64 { scene(mut s, i.to_f64() * 0.02, 4); s.mix(mut x) }
+    assert loud(x) < -100.0
+    s.volumes(0.6, 0.0, 0.4)
+    s.others([], Ear {}, false)
+    for _ in 0..80u64 { s.update(Ear { paused: true }, Truck {}, [], 0.02); s.mix(mut x) }
+    assert loud(x) < -100.0
+    s.click()
+    s.mix(mut x)
+    assert loud(x) > -60.0
+}
+test "a pile of short sounds has an end" {
+    let s = ready(RATE)
+    for _ in 0..2000u64 { s.drown(); s.greet(true) }
+    assert s.desk.shots.len() == MOST && s.desk.beeps.len() == MOST
+    let x = Vec.filled<f32>(2 * 100000, 0.0)
+    s.mix(mut x)
+    assert s.desk.shots.len() == 0 && s.desk.beeps.len() == 0
+    for v in x { assert std.f32.abs(v) < 2.0 }
+}

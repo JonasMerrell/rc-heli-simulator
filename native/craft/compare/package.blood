@@ -1,0 +1,7 @@
+/// Writes vehicles as numbers, to compare with the browser version (compare.mjs) and to measure how long one takes.
+Package {
+    name: "show"
+    src: "src"
+    entry: "show.main"
+    deps: [Dep { name: "craft" }]
+}

@@ -1,0 +1,306 @@
+/// What the truck does to the ground and the ground to the truck: tread prints pressed into sand and mud, wet and muddy
+/// prints elsewhere, dust, grit and drops from the wheels, and dirt that builds up on the truck and washes off in the river.
+namespace crawler
+
+/// The prints are kept in a square of this many metres that moves along with the truck. Its picture wraps around: a spot on
+/// the map always lands on the same dot, and what the square leaves behind is wiped for what comes into it.
+const SPAN: f64 = 7.0
+const STAMPS: u64 = 64
+const SPECKS: u64 = 900
+/// The last ones hang in the air of a hall and catch the light.
+const MOTES: u64 = 160
+const POINTS: u32 = 0
+
+/// What one wheel remembers: its last print and what sticks to it.
+@derive(Copy)
+pub struct Mark {
+    c: heli.Vec3 = heli.Vec3.ZERO
+    p: heli.Vec3 = heli.Vec3.ZERO
+    l: heli.Vec3 = heli.Vec3.ZERO
+    r: heli.Vec3 = heli.Vec3.ZERO
+    run: f64 = 0.0
+    on: bool = false
+    wet: f64 = 0.0
+    mud: f64 = 0.0
+    spill: f64 = 0.0
+    under: u64 = 0
+    // For the splashes: how deep it stands, and what is still to be thrown.
+    deep: f64 = 0.0
+    lobs: f64 = 0.0
+    mist: f64 = 0.0
+    puffs: f64 = 0.0
+    /// How much water the tread still holds, from 0 to 1.
+    held: f64 = 0.0
+}
+/// A truck as it drives along: its own dirt and its own wet tyres.
+@derive(Copy)
+pub struct Car {
+    fit: Fit = Fit {}
+    marks: [Mark; 4] = [Mark {}; 4]
+    mud: f64 = 0.0
+    dust: f64 = 0.12
+    wet: f64 = 0.0
+    /// How light it is where it stands.
+    light: f64 = 1.0
+}
+
+@derive(Copy)
+struct Speck { p: heli.Vec3 = heli.Vec3.ZERO, v: heli.Vec3 = heli.Vec3.ZERO, size: f64 = 0.0, alpha: f64 = 0.0, kind: u64 = 0, seed: f64 = 0.0, left: f64 = 0.0, last: f64 = 1.0, full: f64 = 0.0, tone: [f64; 3] = [0.0; 3] }
+
+/// Corners that change every frame.
+struct Flow { array: u32, buffer: u32 }
+/// `parts`: for each place in the shader, how many numbers.
+fn Flow.new(parts: [(u32, i32)]) -> Flow needs { Gl } {
+    let f = Flow { array: new_array(), buffer: new_buffer() }
+    Gl.bind_array(f.array)
+    Gl.bind_buffer(ARRAY, f.buffer)
+    let wide: u64 = 0
+    for p in parts { wide += p.1.to_u64() * 4 }
+    let at: u64 = 0
+    for p in parts { attribute(p.0, p.1, F32, false, wide, at); at += p.1.to_u64() * 4 }
+    Gl.bind_array(0)
+    f
+}
+fn Flow.send(f: Flow, v: [f32]) needs { Gl } { Gl.bind_array(f.array); Gl.bind_buffer(ARRAY, f.buffer); Gl.fill_f32(ARRAY, size(v.len() * 4), v, STREAM) }
+fn Flow.drop(f: Flow) needs { Gl } { Gl.drop_arrays(1, [f.array]); Gl.drop_buffers(1, [f.buffer]) }
+
+pub struct Life {
+    prints: Sheet, wide: i32, empty: u32
+    here: [f64; 2]
+    stamp: Program, spot: Program, dry: Program, cloud: Program
+    strip: Flow, dots: Flow, flying: Flow
+    stamps: Vec<f32>, spots: Vec<f32>, sent: Vec<f32>
+    wipes: Vec<[i32; 4]>
+    specks: Vec<Speck>
+    next: u64
+    sweep: f64, dries: bool
+    clock: f64
+    dice: Dice
+}
+
+const FLAT_VERT: str = "layout(location = 0) in vec3 position; layout(location = 1) in vec4 tread; layout(location = 2) in vec3 load; out vec4 vTread; out vec3 vLoad; void main(){ vTread = tread; vLoad = load; gl_Position = vec4(position.xy, 0., 1.); }"
+const STAMP_FRAG: str = r#"layout(location = 0) out vec4 o; in vec4 vTread; in vec3 vLoad;
+#define BAR .0079
+void main(){ float x = vTread.x, a = abs(x), side = step(0., x), band = step(vLoad.r, 0.), k = fract(vTread.y / mix(.0106, BAR, band) + (a * .55 + side * .5) * (1. - band)), lug = smoothstep(.12, .24, k) * (1. - smoothstep(.62, .74, k)) * max(band, smoothstep(.02, .1, a)), edge = 1. - smoothstep(.82, 1., a); float patchy = .6 + .4 * vn(vTread.zw * 90.);
+  o = vec4(abs(vLoad.r) * edge * (.34 + .66 * lug), vLoad.g * edge * patchy * (.45 + .55 * lug), vLoad.b * edge * patchy * lug, 1.); }"#
+const SPOT_VERT: str = "layout(location = 0) in vec3 position; void main(){ gl_Position = vec4(position.xy, 0., 1.); gl_PointSize = position.z; }"
+const SPOT_FRAG: str = "layout(location = 0) out vec4 o; void main(){ float r = length(gl_PointCoord * 2. - 1.); o = vec4(0., .75 * smoothstep(1., .6, r), 0., 1.); }"
+const DRY_FRAG: str = "layout(location = 0) out vec4 o; void main(){ o = vec4(0., 3. / 255., 0., 0.); }"
+const CLOUD_VERT: str = r#"layout(location = 0) in vec3 position; layout(location = 1) in vec4 info; layout(location = 2) in vec3 tone; out vec4 vInfo; out vec3 vTone;
+void main(){ vInfo = info; vTone = tone; vec4 p = viewMatrix * vec4(position, 1.); gl_Position = projectionMatrix * p; gl_PointSize = info.y > 0. ? clamp(info.x * projectionMatrix[1][1] * screen.w / -p.z, 1.2, 400.) : 0.; if (info.y <= 0.) gl_Position = vec4(2., 2., 2., 1.); }"#
+const CLOUD_FRAG: str = r#"layout(location = 0) out vec4 o; in vec4 vInfo; in vec3 vTone;
+void main(){ vec2 q = gl_PointCoord * 2. - 1.; float r = length(q); if (r > 1.) discard; float a = vInfo.y; vec3 c = vTone;
+  if (vInfo.z < .5) { float n = vn(gl_PointCoord * 4. + vInfo.w * 40.) * .6 + vn(gl_PointCoord * 9. + vInfo.w * 70.) * .4; a *= pow(1. - r, 1.4) * (.35 + n); } else if (vInfo.z < 1.5) { c *= .55 + .6 * clamp(.5 - q.y * .5 + q.x * .2, 0., 1.); a *= smoothstep(1., .75, r); } else { c = c * (.35 + 2.4 * smoothstep(.45, .1, length(q + vec2(.25, .3)))); a *= .3 + .6 * smoothstep(.4, .95, r); }
+  o = vec4(c * a, a); }"#
+
+fn Dice.from(mut d: Dice, a: f64, b: f64) -> f64 { a + d.next() * (b - a) }
+
+/// `wide`: how many dots across the prints are kept. `indoor`: with specks in the air.
+pub fn Life.build(wide: i32, indoor: bool) -> Life needs { Gl } fails { Broken } {
+    let p = Sheet.new(wide, wide, RGBA8, levels(wide.to_u64(), 1))
+    bind(15, FLAT, p.texture)
+    options(FLAT, MIPS, LINEAR, REPEAT)
+    Gl.texture_measure(FLAT, 0x84FE, 4.0)
+    let dice = Dice { seed: 77 }
+    let specks = Vec.filled<Speck>(SPECKS, Speck {})
+    for i in SPECKS - MOTES..SPECKS {
+        specks[i] = Speck { p: v3(dice.from(-3.0, 3.0), dice.from(-0.6, 1.4), dice.from(-3.0, 3.0)), size: dice.from(0.0008, 0.002), alpha: if indoor { dice.from(0.12, 0.4) } else { 0.0 }, kind: 1, seed: dice.next(), tone: [2.2, 1.8, 1.3] }
+    }
+    Life {
+        prints: p, wide, empty: new_array(), here: [0.0, 0.0], next: 0, sweep: 0.0, dries: false, clock: 0.0, dice, specks,
+        stamp: Program.make("$HEAD$FLAT_VERT", "$HEAD$NOISE$STAMP_FRAG")?, spot: Program.make("$HEAD$SPOT_VERT", "$HEAD$SPOT_FRAG")?, dry: Program.make("$HEAD$FULL_VERT", "$HEAD$DRY_FRAG")?, cloud: Program.make("$HEAD$CLOUD_VERT", "$HEAD$NOISE$CLOUD_FRAG")?,
+        strip: Flow.new([(0u32, 3i32), (1, 4), (2, 3)]), dots: Flow.new([(0u32, 3i32)]), flying: Flow.new([(0u32, 3i32), (1, 4), (2, 3)]),
+        stamps: Vec.new<f32>(), spots: Vec.new<f32>(), sent: Vec.new<f32>(), wipes: { let w = Vec.new<[i32; 4]>(); w.push([0, 0, wide, wide]); w },
+    }
+}
+pub fn Life.drop(l: Life) needs { Gl } {
+    l.prints.drop()
+    for f in [l.strip.array, l.dots.array, l.flying.array, l.empty] { Gl.drop_arrays(1, [f]) }
+    for f in [l.strip.buffer, l.dots.buffer, l.flying.buffer] { Gl.drop_buffers(1, [f]) }
+    for p in [l.stamp.id, l.spot.id, l.dry.id, l.cloud.id] { Gl.drop_program(p) }
+}
+
+/// A wet spot where a drop fell.
+fn Life.wet_spot(mut l: Life, x: f64, z: f64, wide: f64) {
+    if l.spots.len() >= 64 * 3 || std.num.max(std.f64.abs(x - l.here[0]), std.f64.abs(z - l.here[1])) > SPAN / 2.0 - 0.3 { return }
+    let dots = wide * 2.0 / SPAN * l.wide.to_f64()
+    add(mut l.spots, [(wrap(x / SPAN, 1.0) * 2.0 - 1.0).to_f32(), (wrap(z / SPAN, 1.0) * 2.0 - 1.0).to_f32(), (if dots > 2.0 { dots } else { 2.0 }).to_f32()])
+}
+/// Wipes the prints between two spots along one axis.
+fn Life.wipe(mut l: Life, axis: u64, from: f64, to: f64) {
+    let w = l.wide
+    let u = round(wrap(from / SPAN, 1.0) * w.to_f64()).to_i32()
+    let n = round((to - from) / SPAN * w.to_f64()).to_i32()
+    let e = std.num.min(w, u + n)
+    if e > u { l.wipes.push(if axis == 0 { [u, 0, e - u, w] } else { [0, u, w, e - u] }) }
+    if u + n > w { l.wipes.push(if axis == 0 { [0, 0, u + n - w, w] } else { [0, 0, w, u + n - w] }) }
+}
+fn Life.follow(mut l: Life, x: f64, z: f64) {
+    let half = SPAN / 2.0
+    let to: [f64; 2] = [round(x * 4.0).to_f64() / 4.0, round(z * 4.0).to_f64() / 4.0]
+    if std.f64.abs(to[0] - l.here[0]) >= SPAN || std.f64.abs(to[1] - l.here[1]) >= SPAN { l.here = to; l.wipes.push([0, 0, l.wide, l.wide]); return }
+    for k in 0..2u64 {
+        if to[k] > l.here[k] { l.wipe(k, l.here[k] + half, to[k] + half) } else if to[k] < l.here[k] { l.wipe(k, to[k] - half, l.here[k] - half) }
+    }
+    l.here = to
+}
+
+fn Life.throw(mut l: Life, kind: u64, p: heli.Vec3, v: heli.Vec3, size: f64, alpha: f64, last: f64, tone: [f64; 3]) {
+    l.specks[l.next] = Speck { p, v, size, alpha, kind, seed: l.dice.next(), left: last, last, full: alpha, tone }
+    l.next = (l.next + 1) % (SPECKS - MOTES)
+}
+
+/// What the dust of every kind of ground looks like.
+const TONES: [[f64; 3]; 10] = [[0.3, 0.28, 0.25], [0.62, 0.45, 0.25], [0.09, 0.06, 0.04], [0.34, 0.29, 0.23], [0.5, 0.46, 0.4], [0.12, 0.12, 0.12], [0.85, 0.9, 1.0], [0.7, 0.8, 0.9], [0.42, 0.31, 0.19], [0.24, 0.22, 0.12]]
+/// How deep a tyre presses into it.
+const SOFT: [f64; 10] = [0.12, 1.0, 1.0, 0.55, 0.0, 0.1, 1.0, 0.06, 0.4, 0.2]
+
+/// One truck: what its wheels press into the ground and throw up, and how dirty that makes it.
+fn Life.tread(mut l: Life, mut car: Car, m: Motion, land: Land, dt: f64) {
+    let f = car.fit
+    let light = land.light_on(m.at.x, m.at.z)
+    let on_deck = land.on_deck(m.at.x, m.at.z, m.at.y)
+    let ahead = m.turn.turn(v3(0.0, 0.0, -1.0))
+    let going = m.vel.dot(ahead)
+    let fast = std.f64.abs(going)
+    let rough = std.f64.abs((m.rolls[0] + m.rolls[1]) / 2.0 - going)
+    let kind = if on_deck { 0u64 } else if land.water(m.at.x, m.at.z) > land.height(m.at.x, m.at.z, m.at.y) + 0.004 { WATER } else { land.kind_at(m.at.x, m.at.z) }
+    for i in 0..4u64 {
+        let w = car.marks[i]
+        let left = i % 2 == 1
+        let slip = m.rolls[i] - going - (if f.tracked { m.spin * (if left { -0.05 } else { 0.05 }) } else { 0.0 })
+        let rough = std.f64.abs(slip)
+        w.c = m.hubs[i]
+        let axis = v3(m.axles[i].x, 0.0, m.axles[i].z).unit()
+        let h = land.height(w.c.x, w.c.z, m.at.y)
+        let touch = w.c.y - f.tyre < h + 0.006 && w.c.y > h
+        let under = if on_deck { 0u64 } else if land.water(w.c.x, w.c.z) > h + 0.003 { WATER } else { land.kind_at(w.c.x, w.c.z) }
+        let a = v3(w.c.x, h, w.c.z)
+        if under == WATER { w.wet = 1.0; w.mud = std.num.max(0.0, w.mud - dt * 0.8) }
+        else if under == MUD { w.mud = std.num.min(1.0, w.mud + dt * fast * 2.0); w.wet = std.num.max(w.wet, 0.5) }
+        else { w.wet = std.num.max(0.0, w.wet - fast * dt * 0.7); w.mud = std.num.max(0.0, w.mud - fast * dt * 0.45) }
+        let (lo, hi) = (a.sub(axis.scale(f.half)), a.add(axis.scale(f.half)))
+        let step = std.f64.hypot(a.x - w.p.x, a.z - w.p.z)
+        // A track leaves one print, where it lets go of the ground.
+        let prints = touch && w.on && !on_deck && under != WATER && !(f.tracked && (i < 2) == (going > 0.0))
+        if prints && step > 0.0015 && step < 0.12 {
+            let (y0, y1) = (w.run, w.run + step)
+            let load: [f64; 3] = [if f.tracked { -SOFT[under] } else { SOFT[under] }, w.wet, w.mud]
+            let four = [w.l, w.r, lo, hi]
+            let (xs, zs) = ([0i64; 4], [0i64; 4])
+            for k in 0..4u64 { xs[k] = std.f64.floor(four[k].x / SPAN).to_i64(); zs[k] = std.f64.floor(four[k].z / SPAN).to_i64() }
+            // Where the square wraps around, a print is made on both sides.
+            for p in 0..4u64 { for q in 0..4u64 {
+                let twice = false
+                for k in 0..p { if xs[k] == xs[p] { twice = true } }
+                for k in 0..q { if zs[k] == zs[q] { twice = true } }
+                if twice || l.stamps.len() >= STAMPS * 60 { continue }
+                for c in [(w.l, -1.0f64, y0), (w.r, 1.0, y0), (hi, 1.0, y1), (w.l, -1.0, y0), (hi, 1.0, y1), (lo, -1.0, y1)] {
+                    let v = c.0
+                    add(mut l.stamps, [((v.x / SPAN - xs[p].to_f64()) * 2.0 - 1.0).to_f32(), ((v.z / SPAN - zs[q].to_f64()) * 2.0 - 1.0).to_f32(), 0.0, c.1.to_f32(), c.2.to_f32(), v.x.to_f32(), v.z.to_f32(), load[0].to_f32(), load[1].to_f32(), load[2].to_f32()])
+                }
+            } }
+            w.run = y1
+            w.p = a
+            w.l = lo
+            w.r = hi
+        } else if !prints || step >= 0.12 { w.p = a; w.l = lo; w.r = hi }
+        w.on = touch
+        w.under = under
+        if touch && ((under > 0 && under < WATER) || under >= SNOW) {
+            let c = TONES[under]
+            for k in 0..3u64 { c[k] *= 0.25 + light * 1.5 }
+            let s = if slip < 0.0 { -1.0f64 } else { 1.0 }
+            let base = v3(a.x - ahead.x * s * 0.018, h + 0.004, a.z - ahead.z * s * 0.018)
+            w.spill += (fast * 6.0 + rough * 60.0) * (if under == MUD { 0.9 } else if under == ICE { 0.25 } else { 1.2 }) * dt
+            let n = std.f64.floor(w.spill)
+            w.spill -= n
+            for _k in 0..std.num.min(n.to_u64(), 12) {
+                let t = v3(-ahead.x * s * rough * 0.55 + l.dice.from(-0.06, 0.06), l.dice.from(0.15, 0.75) * std.num.min(rough + fast * 0.3, 1.6), -ahead.z * s * rough * 0.55 + l.dice.from(-0.06, 0.06))
+                if under != MUD && l.dice.next() < (if under == SAND || under == SNOW || under == DIRT { 0.45 } else { 0.3 }) {
+                    let (size, alpha, last) = (l.dice.from(0.012, 0.03), l.dice.from(0.07, 0.2) * std.num.min(1.0, 0.3 + rough + fast * 0.4), l.dice.from(0.7, 1.7))
+                    l.throw(0, base, v3(t.x * 0.35, 0.05 + t.y * 0.15, t.z * 0.35), size, alpha, last, c)
+                } else { let size = l.dice.from(0.0007, if under == MUD { 0.0034 } else { 0.0019 }); l.throw(1, base, t, size, 1.0, 0.9, c) }
+            }
+        }
+        car.marks[i] = w
+    }
+    if kind == MUD { car.mud = std.num.min(1.0, car.mud + dt * (fast * 0.12 + rough * 0.1)); car.wet = std.num.max(car.wet, 0.35) }
+    else if kind == WATER { car.wet = std.num.min(1.0, car.wet + dt * 1.5); car.mud = std.num.max(0.12 * car.mud, car.mud - dt * 0.12); car.dust = std.num.max(0.0, car.dust - dt * 0.2) }
+    else {
+        car.wet = std.num.max(0.0, car.wet - dt / 40.0)
+        if kind == SAND || kind == GRAVEL || kind == DIRT { car.dust = std.num.min(0.85, car.dust + dt * (fast + rough) * (1.0 - car.wet) * 0.05) }
+    }
+}
+
+/// Moves everything on that flies, hangs in the air or was left on the ground. `at`: where your truck is.
+fn Life.pass(mut l: Life, land: Land, at: heli.Vec3, dt: f64, running: bool) {
+    l.clock += dt
+    let t = l.clock
+    let mid: [f64; 3] = [at.x, at.y + 0.4, at.z]
+    let room: [f64; 3] = [3.0, 1.0, 3.0]
+    for i in SPECKS - MOTES..SPECKS {
+        let k = i.to_f64()
+        let p = l.specks[i].p
+        let q: [f64; 3] = [p.x + std.f64.sin(t * 0.13 + k) * 0.012 * dt, p.y + std.f64.sin(t * 0.21 + k * 1.7) * 0.01 * dt, p.z + std.f64.cos(t * 0.17 + k * 2.3) * 0.012 * dt]
+        for c in 0..3u64 { let w = room[c]; q[c] = mid[c] - w + wrap(q[c] - mid[c] + w, 2.0 * w) }
+        l.specks[i].p = v3(q[0], q[1], q[2])
+    }
+    l.follow(at.x, at.z)
+    if !running { return }
+    l.sweep += dt
+    if l.sweep > 1.5 { l.sweep = 0.0; l.dries = true }
+    // What flies falls, slows down and fades.
+    for i in 0..SPECKS - MOTES {
+        let s = l.specks[i]
+        if s.left <= 0.0 { if s.alpha != 0.0 { l.specks[i].alpha = 0.0 }; continue }
+        s.left -= dt
+        if s.kind == 0 {
+            let f = std.f64.exp(-dt * 2.4)
+            s.v = v3(s.v.x * f, s.v.y * f + 0.012 * dt, s.v.z * f)
+            s.size += dt * 0.045
+            s.alpha = s.full * std.f64.pow(bounded(s.left / s.last, 0.0, 1.0), 1.3)
+        } else { s.v.y -= 9.81 * dt }
+        s.p = s.p.add(s.v.scale(dt))
+        if s.kind != 0 && s.v.y < 0.0 && s.p.y < land.height(s.p.x, s.p.z, s.p.y + 0.05) { s.left = 0.0 }
+        l.specks[i] = s
+    }
+}
+
+/// Brings the prints up to date on the graphics chip. The block of common numbers has to be filled already.
+fn Life.press(mut l: Life) needs { Gl } {
+    if l.wipes.len() + l.stamps.len() + l.spots.len() == 0 && !l.dries { return }
+    l.prints.open()
+    Gl.disable(DEPTH_TEST)
+    Gl.disable(CULLING)
+    if l.wipes.len() > 0 {
+        Gl.enable(SCISSORS)
+        Gl.clear_color(0.0, 0.0, 0.0, 1.0)
+        for w in l.wipes { Gl.scissor(w[0], w[1], w[2], w[3]); Gl.clear(COLOR_BIT) }
+        Gl.disable(SCISSORS)
+        l.wipes.clear()
+    }
+    Gl.enable(BLENDING)
+    Gl.blend(1, 1)
+    Gl.blend_how(0x8008)
+    if l.stamps.len() > 0 { Gl.use_program(l.stamp.id); l.strip.send(l.stamps); Gl.draw(TRIANGLES, 0, (l.stamps.len() / 10).to_i32()); l.stamps.clear() }
+    if l.spots.len() > 0 { Gl.use_program(l.spot.id); l.dots.send(l.spots); Gl.draw(POINTS, 0, (l.spots.len() / 3).to_i32()); l.spots.clear() }
+    if l.dries { Gl.blend_how(0x800B); Gl.use_program(l.dry.id); Gl.bind_array(l.empty); Gl.draw(TRIANGLES, 0, 3); l.dries = false }
+    Gl.blend_how(0x8006)
+    Gl.disable(BLENDING)
+    Gl.enable(DEPTH_TEST)
+    bind(15, FLAT, l.prints.texture)
+    Gl.mipmap(FLAT)
+}
+/// Draws what flies. Blending is on and nothing writes depth.
+fn Life.draw(mut l: Life) needs { Gl } {
+    l.sent.clear()
+    for s in l.specks {
+        if s.alpha <= 0.0 { continue }
+        add(mut l.sent, [s.p.x.to_f32(), s.p.y.to_f32(), s.p.z.to_f32(), s.size.to_f32(), s.alpha.to_f32(), s.kind.to_f32(), s.seed.to_f32(), s.tone[0].to_f32(), s.tone[1].to_f32(), s.tone[2].to_f32()])
+    }
+    if l.sent.len() == 0 { return }
+    Gl.use_program(l.cloud.id)
+    l.flying.send(l.sent)
+    Gl.draw(POINTS, 0, (l.sent.len() / 10).to_i32())
+}

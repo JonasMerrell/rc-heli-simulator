@@ -1,0 +1,8 @@
+/// The whole game without a window: hand it files, keys, sticks and time, and it draws, sounds and talks to the others.
+Package {
+    name: "play"
+    src: "src"
+    entry: "play.root"
+    deps: [Dep { name: "crawler", allow_ffi: true }, Dep { name: "heli", allow_ffi: true }, Dep { name: "craft" }, Dep { name: "menu" }, Dep { name: "sound" }, Dep { name: "net" }]
+    ffi: Ffi { symbols: ["gl*"] }
+}

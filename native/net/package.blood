@@ -1,0 +1,6 @@
+/// Playing together: the protocol, without the wire. See src/net.blood; the wire for a computer is in wire/.
+Package {
+    name: "net"
+    src: "src"
+    caps: []
+}

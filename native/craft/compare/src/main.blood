@@ -1,0 +1,54 @@
+/// show <craft.bin> <cases.txt> <out folder>: builds a vehicle for every line `name|vehicle|part=option,..|pose` and writes
+/// <name>.bin: length of the head, the head as JSON, then the numbers it points to. The pose is ten numbers, see craft.Pose.
+namespace show
+
+struct Heap { bytes: Vec<u8> }
+fn Heap.word(mut h: Heap, b: u32) { for k in 0..4u32 { h.bytes.push(((b >> (8 * k)) & 255).to_u8()) } }
+fn Heap.floats(mut h: Heap, v: [f32]) -> str { let at = h.bytes.len(); for x in v { h.word(x.to_bits()) }; "[$at,${v.len()}]" }
+fn Heap.whole(mut h: Heap, v: [u32]) -> str { let at = h.bytes.len(); for x in v { h.word(x) }; "[$at,${v.len()}]" }
+fn list(v: [f64]) -> str { let o = "["; for i in 0..v.len() { if i > 0 { o.push(",") }; o.push("${v[i]}") }; o.push("]"); o }
+fn bare(v: Vec<str>) -> str { "[${std.text.join(v, ",")}]" }
+
+fn head(m: craft.Model, mut h: Heap) -> str {
+    let (nodes, coats, shapes, pictures) = (Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), Vec.new<str>())
+    for i in 0..m.nodes.len() { let n = m.nodes[i]; nodes.push("{\"up\":${n.up},\"pos\":${list(n.at)},\"quat\":${list(n.turn)},\"scale\":${list(n.scale)},\"geo\":${n.shape},\"mat\":${n.coat},\"cast\":${n.casts},\"visible\":${n.shown},\"world\":${list(m.world(i))}}") }
+    for c in m.coats {
+        let axis = match c.layers { .None => 0u64, .X => 1, .Y => 2 }
+        coats.push("{\"color\":${list(c.color)},\"rough\":${c.rough},\"metal\":${c.metal},\"opacity\":${c.opacity},\"clear\":${c.clear},\"shine\":${list(c.shine)},\"glow\":${c.glow},\"sky\":${c.sky},\"varnish\":${c.varnish},\"varnish_rough\":${c.varnish_rough},\"offset\":${c.offset},\"painted\":${c.painted},\"both\":${c.both_sides},\"map\":${c.map},\"normal_map\":${c.normal_map},\"mixed\":${c.mixed},\"worn\":${c.worn},\"printed\":${c.printed},\"axis\":$axis,\"belt\":${c.belt}}")
+    }
+    for s in m.shapes { shapes.push("{\"position\":${h.floats(s.p)},\"normal\":${h.floats(s.n)},\"uv\":${h.floats(s.uv)},\"color\":${h.floats(s.color)},\"surf\":${h.floats(s.surf)},\"link\":${h.floats(s.link)},\"index\":${h.whole(s.idx)}}") }
+    for p in m.pictures { let at = h.bytes.len(); for b in p.data { h.bytes.push(b) }; pictures.push("{\"w\":${p.w},\"h\":${p.h},\"data\":[$at,${p.data.len()}]}") }
+    let wheels = ["$w" for w in m.wheels]
+    "{\"nodes\":${bare(nodes)},\"mats\":${bare(coats)},\"geos\":${bare(shapes)},\"pics\":${bare(pictures)},\"wheels\":${bare(wheels)},\"lamp\":${list(m.lamp)},\"mount\":${list(m.mount)},\"bright\":${m.bright},\"lens\":${m.lens},\"muzzle\":${m.muzzle},\"belts\":${list(m.belts)}}"
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.NotFound } { provide { std.sys.Host } {
+    let a = std.os.args()
+    let goods = craft.Goods.from_bytes(std.sys.Fs.read(a[0])?)
+    for line in std.sys.Fs.read_text(a[1])?.lines() {
+        let q = line.split("|")
+        if q.len() < 4 { continue }
+        let chosen = craft.Build.new()
+        for pick in q[2].split(",") { let w = pick.split("="); if w.len() == 2 { chosen.set(w[0], w[1]) } }
+        let v = Vec.new<f64>()
+        for w in q[3].split(" ") { v.push(std.num.parse_f64(w)?) }
+        let best: u64 = 1 << 60
+        let m = craft.build(goods, q[1], craft.shape_of(q[1], chosen))
+        for _ in 0..5u64 {
+            let t = std.perf.now_ns()
+            m = craft.build(goods, q[1], craft.shape_of(q[1], chosen))
+            best = std.num.min(best, std.perf.now_ns() - t)
+        }
+        m.pose(craft.Pose { front_y: v[0], rear_y: v[1], front_tilt: v[2], rear_tilt: v[3], steer: v[4], rear_steer: v[5], wheel: v[6], left: v[7], right: v[8], turret: v[9] })
+        let h = Heap { bytes: [] }
+        let text = head(m, mut h)
+        let bytes = std.bytes.of_str(text)
+        while bytes.len() % 4 != 0 { bytes.push(32) }
+        let o = Heap { bytes: [] }
+        o.word(bytes.len().to_u32())
+        for b in bytes { o.bytes.push(b) }
+        for b in h.bytes { o.bytes.push(b) }
+        std.sys.Fs.write("${a[2]}/${q[0]}.bin", o.bytes)?
+        std.sys.Stdio.write_out("${q[0]} ${best / 1000}\n")?
+    }
+} }

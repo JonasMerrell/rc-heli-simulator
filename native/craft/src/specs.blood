@@ -1,0 +1,321 @@
+/// What the garage and the physics need to know of a vehicle with its parts. `spec_of` gives the numbers of the simulation,
+/// `shape_of` what the model is built from.
+namespace craft
+
+/// Which option of each part and look is chosen, by name.
+pub struct Build { picks: Vec<(str, str)> }
+pub fn Build.new() -> Build { Build { picks: [] } }
+/// "" where nothing is chosen.
+pub fn Build.get(b: Build, part: str) -> str {
+    for q in b.picks { if q.0 == part { return q.1.clone() } }
+    ""
+}
+pub fn Build.set(mut b: Build, part: str, option: str) {
+    for i in 0..b.picks.len() { if b.picks[i].0 == part {
+         b.picks[i].1 = option.clone()
+         return
+     } }
+     b.picks.push((part.clone(), option.clone()))
+}
+fn Build.with(move a: Build, b: Build) -> Build {
+    let o = a
+    for q in b.picks { o.set(q.0, q.1) }
+    o
+}
+
+/// Whether something with these lists goes on a vehicle.
+fn meant_for(vehicle: str, only: [str], not: [str]) -> bool { (only.len() == 0 || listed(only, vehicle)) && !listed(not, vehicle) }
+fn listed(list: [str], name: str) -> bool {
+    for q in list { if q == name { return true } }
+    false
+}
+/// Whether a part goes on a vehicle.
+pub fn fits(part: str, vehicle: str) -> bool {
+    for p in parts() { if p.id == part { return meant_for(vehicle, p.only, p.not) } }
+    false
+}
+/// What the garage shows for a part's option on this vehicle: its name and what it does. "" for an unknown one.
+pub fn part_text(part: str, option: str, vehicle: str) -> Choice {
+    // The usual words do not fit the tank's motors.
+    if vehicle == "tank" && part == "motor" { match option {
+        "stock" => { return Choice { id: option.clone(), label: "100 rpm", about: "The gear motors it has: 0.19 m/s flat out." } }
+        "torque" => { return Choice { id: option.clone(), label: "55 rpm", about: "Lower gears: half as fast, pulls much harder than the tracks grip." } }
+        "speed" => { return Choice { id: option.clone(), label: "300 rpm", about: "Three times as fast, with a third of the pull: steep ground gets hard." } }
+        _ => {}
+    } }
+    for p in parts() { if p.id == part { for q in p.options { if q.id == option { return q.clone() } } } }
+    Choice { id: option.clone(), label: "", about: "" }
+}
+/// The choices of `looks` that make sense for a vehicle.
+pub fn looks_for(vehicle: str) -> Vec<LookKind> { [q.clone() for q in looks() if meant_for(vehicle, q.only, q.not)] }
+/// The parts a vehicle comes with. Parts that do not fit it are left out.
+pub fn default_build(vehicle: str) -> Build {
+    let (id, b) = (known(vehicle), Build.new())
+    for p in parts() {
+        if !meant_for(id, p.only, p.not) { continue }
+        let pick = p.options[0].id.clone()
+        for q in p.options { if q.id == "stock" || q.id == "standard" { pick = q.id.clone() } }
+        if id == "buggy" && p.id == "rear" { pick = "tight" }
+        b.set(p.id, pick)
+    }
+    b
+}
+/// Everything about a vehicle as the garage has it: how it comes, then what was chosen.
+pub fn build_of(vehicle: str, chosen: Build) -> Build { default_build(vehicle).with(usual_looks(vehicle)).with(chosen) }
+fn known(vehicle: str) -> str {
+    for v in vehicles() { if v == vehicle { return v.clone() } }
+    "pickup"
+}
+
+/// "#rrggbb" as 0xrrggbb.
+fn colour_of(text: str, usual: u32) -> u32 {
+    let (o, n): (u32, u64) = (0, 0)
+    for c in std.bytes.of_str(text) {
+        let v = c.to_u32()
+        if v == 35 { continue }
+        let d = if v >= 48 && v <= 57 { v - 48 } else if v >= 97 && v <= 102 { v - 87 } else if v >= 65 && v <= 70 { v - 55 } else { return usual }
+        o = o * 16 + d
+        n += 1
+    }
+    if n == 6 { o } else { usual }
+}
+fn picked(text: str, usual: str) -> str { if text == "" { usual.clone() } else { text.clone() } }
+/// What the model is built from. Anything missing is the vehicle's usual look.
+pub fn shape_of(vehicle: str, build: Build) -> Look {
+    let b = usual_looks(vehicle).with(build)
+    Look {
+        paint: colour_of(b.get("paint"), 0x7f9b79), roof: colour_of(b.get("roof"), 0xece6d8), rims: picked(b.get("rims"), if vehicle == "tank" { "black" } else { "heat" }), tyres: picked(b.get("tyres"), "mud")
+        finish: if vehicle == "tank" { "satin" } else { picked(b.get("finish"), "satin") }, weights: picked(b.get("weights"), "none"), size: picked(b.get("size"), "standard"), width: picked(b.get("width"), "standard"), lift: picked(b.get("lift"), "none")
+        rack: b.get("rack") == "yes", lightbar: b.get("lightbar") == "yes", spare: b.get("spare") == "yes", snorkel: b.get("snorkel") == "yes", bumper: b.get("bumper") == "yes"
+        hull: colour_of(b.get("hull"), 0x8f8c86), cover: colour_of(b.get("cover"), 0x8f8c86), wheels: colour_of(b.get("wheels"), 0x55585c), top: picked(b.get("top"), "turret")
+    }
+}
+
+/// How well the tyres hold on each ground, against the usual tyre. Road counts for wooden decks too.
+@derive(Copy)
+pub struct Grips { rock: f64 = 1.0, sand: f64 = 1.0, mud: f64 = 1.0, gravel: f64 = 1.0, water: f64 = 1.0, road: f64 = 1.0, snow: f64 = 1.0, ice: f64 = 1.0, dirt: f64 = 1.0, grass: f64 = 1.0 }
+fn tyre_grips(tyres: str) -> Grips {
+    match tyres {
+        "trail" => Grips { rock: 1.0, sand: 0.95, mud: 0.88, gravel: 1.08, water: 1.0, road: 1.06, snow: 0.96, ice: 1.0, dirt: 1.06, grass: 1.03 }
+        "sticky" => Grips { rock: 1.15, sand: 0.85, mud: 0.75, gravel: 0.95, water: 1.1, road: 1.12, snow: 0.85, ice: 1.1, dirt: 0.95, grass: 0.92 }
+        "paddle" => Grips { rock: 0.8, sand: 1.35, mud: 1.15, gravel: 1.0, water: 0.85, road: 0.8, snow: 1.2, ice: 0.8, dirt: 1.0, grass: 1.02 }
+        "studs" => Grips { rock: 0.88, sand: 0.95, mud: 0.95, gravel: 0.95, water: 0.9, road: 0.8, snow: 1.3, ice: 2.2, dirt: 0.97, grass: 1.05 }
+        "slick" => Grips { rock: 1.07, sand: 0.7, mud: 0.6, gravel: 0.85, water: 0.85, road: 1.2, snow: 0.6, ice: 0.85, dirt: 0.76, grass: 0.66 }
+        _ => Grips {}
+    }
+}
+fn Grips.times(a: Grips, b: Grips) -> Grips { Grips { rock: a.rock * b.rock, sand: a.sand * b.sand, mud: a.mud * b.mud, gravel: a.gravel * b.gravel, water: a.water * b.water, road: a.road * b.road, snow: a.snow * b.snow, ice: a.ice * b.ice, dirt: a.dirt * b.dirt, grass: a.grass * b.grass } }
+
+/// The v_ fields of the simulation's state. v_box: half width, height and length around body and tyres, and the height of its middle
+/// above the balance point. v_scrape: points that can touch the ground, x, height, z in mm, and what they belong to: 0 the body, 1 the front
+/// axle, 2 the rear one.
+pub struct Sim {
+    v_mass: f64, v_i_pitch: f64, v_i_yaw: f64, v_i_roll: f64, v_cg: f64, v_tyre: f64, v_row: f64, v_base: f64, v_track: f64, v_axle_y: f64, v_axle_m: f64, v_axle_i: f64
+    v_spring: f64, v_spring_c: f64, v_tilt_k: f64, v_tilt_c: f64, v_travel: f64, v_tilt_max: f64, v_drive_i: f64, v_stall: f64, v_free: f64, v_punch: f64, v_cells: f64, v_capacity: f64
+    v_rear_steer: f64, v_kind: f64, v_belt: f64, v_box: [f64; 4], v_scrape: Vec<[f64; 4]>
+}
+/// The numbers of a vehicle with its parts. mass g, cg mm (the height of the balance point above level ground), rise mm (the same without
+/// the weight of any parts, where the drawing has its middle), tyre, base, track and width m, top_speed m/s (low gear 0.6, high 1.5
+/// times), depth m of water that drowns it. tracked is true for the tank, whose `tyre` is the outside of the track; there top_speed is
+/// the belt, not the tyre, times the wheels' speed.
+pub struct Spec { sim: Sim, grips: Grips, mass: f64, cg: f64, tyre: f64, base: f64, track: f64, width: f64, rise: f64, top_speed: f64, cells: f64, depth: f64, tracked: bool, box: [f64; 4] }
+
+/// Lift and brass weight per axle; how much of the weight rides on the springs; a wheel with its tyre (g).
+const LIFT: f64 = 5.0
+const BRASS: f64 = 25.0
+const CARRIED: f64 = 0.75
+const WHEEL: f64 = 24.0
+/// Half width, height and length, and the middle's height above the balance point, in metres.
+fn box_of(x: f64, z: f64, top: f64, cg: f64) -> [f64; 4] { [x / 1e3, top / 2e3, z / 1e3, (top / 2.0 - cg) / 1e3] }
+/// Points of the body on both sides.
+fn mirrored(points: [[f64; 3]]) -> Vec<[f64; 4]> {
+    let o = Vec.new<[f64; 4]>()
+    for p in points {
+        o.push([p[0], p[1], p[2], 0.0])
+        o.push([-p[0], p[1], p[2], 0.0])
+    }
+    o
+}
+fn furthest(points: [[f64; 3]], k: u64, least: f64) -> f64 {
+    let o = least
+    for p in points { o = max(o, abs(p[k])) }
+    o
+}
+/// Weight that a part adds, in grams, and where: out to the side (both sides), height, to the rear.
+@derive(Copy)
+struct Load { g: f64, x: f64, y: f64, z: f64 }
+
+/// Anything missing or unknown in `build` is the vehicle's usual part.
+pub fn spec_of(vehicle_id: str, build: Build) -> Spec {
+    let id = known(vehicle_id)
+    let b = default_build(id)
+    for p in parts() { if meant_for(id, p.only, p.not) {
+         let pick = build.get(p.id)
+         for q in p.options { if q.id == pick { b.set(p.id, pick) } }
+     } }
+    let v = vehicle(id)
+    if id == "tank" { return tank_spec(v, b) }
+    let (z0, m) = (v.size, v.mounts)
+    let (stall, free): (f64, f64) = match b.get("motor") { "torque" => (1.35, 0.8), "speed" => (0.8, 1.3), _ => (1.0, 1.0) }
+    stall = v.stall * stall
+    free = v.free * free
+    // 550 mAh and 450 mAh, in coulombs.
+    let (cells, capacity): (f64, f64) = if b.get("battery") == "3s" { (3.0, 1620.0) } else { (2.0, 1980.0) }
+    let (stiff, give): (f64, f64) = match b.get("springs") { "soft" => (0.6, 1.15), "firm" => (1.7, 0.9), _ => (1.0, 1.0) }
+    // Millimetres on the radius, and how far the body has to go up to clear them.
+    let (bigger, clear): (f64, f64) = match b.get("size") { "small" => (-3.0, 0.0), "large" => (3.0, 2.0), "huge" => (6.0, 5.0), _ => (0.0, 0.0) }
+    let (by, extra): (f64, Grips) = match b.get("width") {
+        "narrow" => (0.8, Grips { dirt: 0.97, grass: 0.97, sand: 0.92, mud: 0.95, snow: 0.94, water: 1.03 })
+        "wide" => (1.25, Grips { dirt: 1.04, grass: 1.04, sand: 1.1, mud: 1.07, snow: 1.1, gravel: 1.03 })
+        _ => (1.0, Grips {})
+    }
+    let (base, tyre, width, brass, snorkel) = (z0.base, z0.tyre + bigger, z0.width * by, b.get("weights") == "brass", b.get("snorkel") == "yes")
+    let track = z0.track + (width - z0.width) / 2.0
+    // The body goes up on its axles by `lift`, and everything but the ground by the tyre as well.
+    let lift = (if b.get("lift") == "5mm" { LIFT } else { 0.0 }) + clear
+    let up = lift + bigger
+
+    // Raise the body: only what the springs carry moves up.
+    let above = (z0.cg - z0.tyre) / CARRIED
+    let rise = z0.cg + bigger + CARRIED * lift
+    let lifted = v.mass * CARRIED * (1.0 - CARRIED) * ((above + lift) * (above + lift) - above * above)
+    let (added, points): (Vec<Load>, Vec<[f64; 3]>) = ([], [[p[0], p[1] + up, p[2]] for p in v.body])
+    // Wheels: weight against the usual ones, goes with the rubber on them.
+    let ratio = (tyre / z0.tyre) * (tyre / z0.tyre) * by
+    let wheel = WHEEL * (ratio - 1.0)
+    if wheel != 0.0 { for z in [-base, base] { added.push(Load { g: 2.0 * wheel, x: track, y: tyre, z }) } }
+    if cells == 3.0 { added.push(Load { g: 12.0, x: 8.0, y: z0.cg + up, z: 0.0 }) }
+    if b.get("rack") == "yes" {
+        let r = m.rack
+        added.push(Load { g: 14.0, x: r[2] * 0.7, y: r[0] + 6.0 + up, z: r[1] })
+        points.push([r[2], r[0] + 9.0 + up, r[1] - r[3]])
+        points.push([r[2], r[0] + 9.0 + up, r[1] + r[3]])
+    }
+    if b.get("lightbar") == "yes" {
+        let r = m.lightbar
+        added.push(Load { g: 6.0, x: 14.0, y: r[0] + up, z: r[1] })
+        points.push([27.0, r[0] + 5.0 + up, r[1]])
+    }
+    if b.get("spare") == "yes" {
+        let r = m.spare
+        added.push(Load { g: WHEEL * ratio, x: 10.0, y: r[0] + up, z: r[1] })
+        points.push([18.0, r[2] + bigger + up, r[1]])
+        points.push([12.0, r[0] + up, r[3] + bigger])
+    }
+    if snorkel {
+        let r = m.snorkel
+        added.push(Load { g: 4.0, x: r[1], y: r[0] - 20.0 + up, z: r[2] })
+        points.push([r[1], r[0] + up, r[2]])
+    }
+    if b.get("bumper") == "yes" {
+        let r = m.bumper
+        added.push(Load { g: 18.0, x: 10.0, y: r[0] + 10.0 + up, z: r[1] + 15.0 })
+        points.push([13.0, r[0] + 2.0 + up, r[1] + 3.0])
+    }
+    if brass { for z in [-base, base] { added.push(Load { g: BRASS, x: track * 0.6, y: tyre, z }) } }
+
+    // The balance point moves up or down with them. Lengthways it is kept in the middle.
+    let (mass, cg) = (v.mass, v.mass * rise)
+    for p in added {
+        mass += p.g
+        cg += p.g * p.y
+    }
+    cg = cg / mass
+    // Turning inertia in g mm²: the bare truck about the new balance point, plus the parts.
+    let down = v.mass * (rise - cg) * (rise - cg)
+    let (pitch, yaw, roll) = (v.mass * v.gyration[0] * v.gyration[0] + lifted + down, v.mass * v.gyration[1] * v.gyration[1], v.mass * v.gyration[2] * v.gyration[2] + lifted + down)
+    for p in added {
+        let high = (p.y - cg) * (p.y - cg)
+        pitch += p.g * (high + p.z * p.z)
+        yaw += p.g * (p.x * p.x + p.z * p.z)
+        roll += p.g * (high + p.x * p.x)
+    }
+
+    let (heavy, sag, damp) = (if brass { BRASS } else { 0.0 }, 1.2 * mass / 420.0, sqrt(stiff))
+    let scrape = mirrored(points)
+    for (z, kind) in [(-base, 1f64), (base, 2.0)] {
+        scrape.push([0.0, tyre - 13.0, z, kind])
+        scrape.push([24.0, tyre - 6.0, z, kind])
+        scrape.push([-24.0, tyre - 6.0, z, kind])
+    }
+    // Roof rack, spare wheel and the like do not count.
+    let box = box_of(furthest(v.body, 0, track + width / 2.0), furthest(v.body, 2, base + tyre), furthest(v.body, 1, 0.0) + up, cg)
+    // Full stick on three cells or the strong motor: no harder than keeps the front wheels down.
+    let punch = if cells > 2.0 || b.get("motor") == "torque" { 0.5 * 9810.0 * base / cg / tyre } else { 1e4 }
+    Spec {
+        sim: Sim {
+            v_mass: mass / 1e3, v_i_pitch: pitch / 1e9, v_i_yaw: yaw / 1e9, v_i_roll: roll / 1e9
+            v_cg: cg / 1e3, v_tyre: tyre / 1e3, v_row: width * 0.4 / 1e3, v_base: base / 1e3, v_track: track / 1e3, v_axle_y: (tyre - sag - cg) / 1e3
+            v_axle_m: (v.axle + heavy + 2.0 * wheel) / 1e3, v_axle_i: v.axle_i + (heavy * (track * 0.6) * (track * 0.6) + 2.0 * WHEEL * (ratio * track * track - z0.track * z0.track)) / 1e9
+            v_spring: v.spring * stiff, v_spring_c: v.damping * damp, v_tilt_k: v.tilt * stiff, v_tilt_c: v.tilt_damping * damp
+            v_travel: v.travel * give / 1e3, v_tilt_max: v.tilt_max
+            v_drive_i: v.drive_i + 4.0 * 0.7 * WHEEL * (ratio * tyre * tyre - z0.tyre * z0.tyre) / 1e9, v_stall: stall, v_free: free, v_punch: punch, v_cells: cells, v_capacity: capacity
+            v_rear_steer: match b.get("rear") { "tight" => -0.7, "crab" => 0.6, _ => 0.0 }, v_kind: 0.0, v_belt: 0.0, v_box: box, v_scrape: scrape
+        }
+        grips: tyre_grips(b.get("tyres")).times(extra), mass, cg, tyre: tyre / 1e3, base: base / 1e3, track: track / 1e3, width: width / 1e3, rise
+        // Full stick on level rock with a full pack, less what rolling takes.
+        top_speed: free * tyre / 1e3 * (1.0375 * (cells / 2.0) - 0.042 / stall), cells, depth: if snorkel { 0.095 } else { 0.075 }, tracked: false, box
+    }
+}
+
+// ---- The tank. Never weighed: plastic as the slicer counts it, the rest is what such parts usually weigh. Of the motors only 100 turns
+// a minute at 6 V is known; what they pull (0.15 N m for this gear ratio), the pack (850 mAh fits its bay) and how the printed rubber
+// grips are estimates.
+/// Grams, out to the side (both sides), height above ground, to the rear, and size in x, height, z.
+fn tank_weights(top: str) -> Vec<[f64; 7]> {
+    let o: Vec<[f64; 7]> = [
+        [88.0, 0.0, 36.0, -3.0, 90.0, 45.0, 118.0] // The hull, taken a bit larger because its weight is in the walls.
+        [12.0, 0.0, 38.0, -2.0, 67.0, 4.0, 97.0], [8.0, 0.0, 15.0, -10.0, 41.0, 6.0, 89.0] // Electronics plate, battery hatch.
+        [30.0, 44.0, 21.4, 0.0, 13.0, 36.0, 112.0], [19.0, 44.0, 21.4, 0.0, 15.0, 43.0, 118.0] // Four wheels, two tracks.
+        [20.0, 24.0, 21.4, 41.4, 24.0, 10.0, 12.0], [50.0, 0.0, 25.0, -8.0, 35.0, 18.0, 70.0] // Two motors, battery.
+        [38.0, 0.0, 47.0, 13.0, 54.0, 15.0, 63.0], [5.0, 0.0, 24.0, 50.0, 19.0, 13.0, 12.0], [11.0, 15.0, 38.0, 0.0, 40.0, 20.0, 50.0] // The board, switch, wires and plug.
+        [17.0, 32.0, 38.0, 0.0, 5.0, 30.0, 90.0] // Screws.
+    ]
+    // Turret: plate, turret with barrel, its servo and the two infrared boards. Its top is 87.5 mm above the ground.
+    let tops: Vec<[f64; 7]> = if top == "lid" { [[22.0, 0.0, 59.0, -2.0, 72.0, 4.0, 103.0]] } else { [[23.0, 0.0, 59.0, 1.0, 72.0, 4.0, 103.0], [18.0, 0.0, 78.0, -32.0, 48.0, 22.0, 75.0], [13.0, 4.0, 49.0, -32.0, 23.0, 25.0, 12.0], [4.0, 0.0, 74.0, -32.0, 20.0, 12.0, 25.0]] }
+    for w in tops { o.push(w) }
+    o
+}
+const TURRET: [[f64; 3]; 5] = [[24.0, 72.0, -59.0], [24.0, 72.0, 8.0], [15.0, 87.5, -50.0], [15.0, 87.5, 0.0], [2.0, 78.0, -94.8]]
+/// The drawing has its middle at the height of `size.cg`, whatever is on top.
+fn tank_spec(v: Vehicle, b: Build) -> Spec {
+    let (z, all, turret) = (v.size, tank_weights(b.get("top")), b.get("top") == "turret")
+    // Turns a minute at 6 V, and N m of one stalled motor. The same motor behind other gears; the 55 turn one would pull 0.27, but
+    // its small gears are taken to give up before.
+    let (rpm, stall): (f64, f64) = match b.get("motor") { "torque" => (55.0, 0.25), "speed" => (300.0, 0.05), _ => (100.0, 0.15) }
+    let (mass, cg): (f64, f64) = (0.0, 0.0)
+    for w in all {
+        mass += w[0]
+        cg += w[0] * w[2]
+    }
+    cg = cg / mass
+    // Turning inertia about the balance point in g mm². What sits out to both sides is counted there, with its own size.
+    let (pitch, yaw, roll): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for w in all {
+        let (x, y, r, a, h, c) = (w[1] * w[1], (w[2] - cg) * (w[2] - cg), w[3] * w[3], w[4] * w[4] / 12.0, w[5] * w[5] / 12.0, w[6] * w[6] / 12.0)
+        pitch += w[0] * (y + r + h + c)
+        yaw += w[0] * (x + r + a + c)
+        roll += w[0] * (x + y + a + h)
+    }
+    let points = [p for p in v.body]
+    if turret { for p in TURRET { points.push(p) } }
+    let (speed, loss, ratio) = (rpm * PI / 30.0, 0.08f64, 100.0 / rpm)
+    // The box is hull and tracks. As with a roof rack, the turret is not counted.
+    let box = box_of(z.track + z.width / 2.0, furthest(v.body, 2, z.base + z.tyre), furthest(v.body, 1, 0.0), cg)
+    Spec {
+        sim: Sim {
+            v_mass: mass / 1e3, v_i_pitch: pitch / 1e9, v_i_yaw: yaw / 1e9, v_i_roll: roll / 1e9
+            v_cg: cg / 1e3, v_tyre: z.tyre / 1e3, v_row: 4.3 / 1e3, v_base: z.base / 1e3, v_track: z.track / 1e3, v_axle_y: (z.tyre - cg) / 1e3
+            // Nothing is sprung. The simulation does not look at these for a tank.
+            v_axle_m: 0.1, v_axle_i: 0.0002, v_spring: 0.0, v_spring_c: 0.0, v_tilt_k: 0.0, v_tilt_c: 0.0, v_travel: 0.001, v_tilt_max: 0.01
+            // One side: wheels and track, and the motor's own rotor (about 0.09 g cm²) behind a gear of 150 to 1 and its like.
+            v_drive_i: 5e-6 + 2e-4 * ratio * ratio, v_stall: stall, v_free: speed / (1.0 - loss), v_punch: 1e4, v_cells: 2.0, v_capacity: 3060.0
+            v_rear_steer: 0.0, v_kind: 1.0, v_belt: z.belt / 1e3, v_box: box, v_scrape: mirrored(points)
+        }
+        // Harder rubber holds less on what is smooth and hard, bars bite in what is loose.
+        grips: Grips { rock: 0.84, sand: 1.12, mud: 1.1, gravel: 1.02, water: 0.95, road: 0.8, snow: 1.15, ice: 0.8, dirt: 1.08, grass: 1.12 }
+        mass, cg, tyre: z.tyre / 1e3, base: z.base / 1e3, track: z.track / 1e3, width: z.width / 1e3, rise: z.cg
+        // The motors never get more than 6 V, so a full pack is no faster. Water reaches battery plug and motors first.
+        top_speed: speed * z.belt / 1e3, cells: 2.0, depth: 0.03, tracked: true, box
+    }
+}

@@ -1,0 +1,51 @@
+/// The address to connect to.
+namespace net
+
+/// A page that came from a server uses that one: `page` is its address, or empty for a program. A page opened from disk
+/// and a program use what was typed: a name, an address with or without a port, or a whole link. Nothing if there is
+/// nothing to go by.
+pub fn server_for(page: str, typed: str) -> Option<str> {
+    let text = typed.trim()
+    let web = std.text.lower(page)
+    if web.starts_with("http://") || web.starts_with("https://") {
+        let from: u64 = if web.starts_with("https") { 8 } else { 7 }
+        text = page[0..end_of_name(page, from)].clone()
+    }
+    if text.is_empty() || text.contains("\n") || text.contains("\r") { return .None }
+    let (scheme, left) = split_scheme(text)
+    if !(scheme == "" || scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss") { return .None }
+    let .Some(u) = parsed("http://$left") else { return .None }
+    let name = u.host.clone()
+    if name.is_empty() { return .None }
+    let port = port_of(left)
+    let plain = dots_and_digits(name) || name.starts_with("[") || !name.contains(".")
+        || name.ends_with(".local") || name.ends_with(".lan") || name.ends_with(".localhost") || (port != "" && port != "443")
+    let safe = if scheme == "" { !plain } else { scheme.ends_with("s") }
+    let out = if safe { "wss://$name" } else { "ws://$name" }
+    if port != "" && port != (if safe { "443" } else { "80" }) { out.push(":$port") }
+    if u.path.ends_with("/ws") || u.path.ends_with("/ws/") { out.push(u.path) } else { out.push("/crawler/ws") }
+    .Some(out)
+}
+fn parsed(url: str) -> Option<std.url.Url> { try { .Some(std.url.parse(url)?) } catch { std.Malformed { .. } => .None } }
+/// Where a name with its port ends.
+fn end_of_name(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) != '/' && s.byte(i) != '?' && s.byte(i) != '#' { i += 1 }
+    i
+}
+fn split_scheme(text: str) -> (str, str) {
+    let i: u64 = 0
+    while i < text.len() && (std.text.is_ascii_alnum(text.byte(i)) || text.byte(i) == '_') { i += 1 }
+    if i > 0 && text[i..].starts_with("://") { (std.text.lower(text[0..i]), text[i + 3..].clone()) } else { ("", text.clone()) }
+}
+/// The port as it was typed, or nothing.
+fn port_of(left: str) -> str {
+    let end = end_of_name(left, 0)
+    let from = end
+    while from > 0 && std.text.is_ascii_digit(left.byte(from - 1)) { from -= 1 }
+    if from < end && from > 0 && left.byte(from - 1) == ':' { left[from..end].clone() } else { "" }
+}
+fn dots_and_digits(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if b != '.' && !std.text.is_ascii_digit(b) { return false } }
+    true
+}

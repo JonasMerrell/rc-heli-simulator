@@ -1,0 +1,66 @@
+/// Drives vehicles off every edge of a map and looks for energy that comes from nowhere: the motor cannot give so much so quickly,
+/// so the ground threw it.
+///   shot falls <maps> <trucks> <map> [vehicle] [how many]
+namespace shot
+
+struct Luck { seed: u64 }
+fn Luck.next(mut l: Luck) -> f64 { l.seed = (l.seed * 1664525 + 1013904223) % 4294967296; l.seed.to_f64() / 4294967296.0 }
+
+/// Everything that moves or can fall, in joules.
+fn energy(s: view heli.Sim) -> f64 {
+    let (v, w) = (s.vel, s.omega)
+    0.5 * s.v_mass * v.dot(v) + s.v_mass * 9.81 * s.pos.y + 0.5 * (s.v_i_pitch * w.x * w.x + s.v_i_yaw * w.y * w.y + s.v_i_roll * w.z * w.z) + 0.5 * s.v_drive_i * s.wheel * s.wheel
+}
+
+fn falls(a: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Trouble, crawler.Broken, std.json.Bad, std.sys.IoError } {
+    let map = a[3].clone()
+    let truck = if a.len() > 4 { a[4].clone() } else { "pickup" }
+    let most = if a.len() > 5 { std.num.parse_u64(a[5]) ?? 400 } else { 400u64 }
+    let p = crawler.Pack.open(std.sys.Fs.read("${a[1]}/$map.bin")?)?
+    let world = crawler.World.read(p.about())?
+    let land = crawler.Land.read(p, world, crawler.Picture.read(std.sys.Fs.read("${a[1]}/${world.pre}_light.webp")?)?)?
+    let d = crawler.Drive.new()
+    d.obey(crawler.Rules { endless: true })
+    d.take(craft.spec_of(truck, craft.build_of(truck, craft.Build.new())), heli.Vec3.ZERO)
+    let luck = Luck { seed: 5 }
+    let (tried, thrown, worst, fastest, tries, inside, far, took) = (0u64, 0u64, 0.0f64, 0.0f64, 0u64, 0u64, 0.0f64, 0.0f64)
+    let b = world.box_
+    while tried < most && tries < 4000000 {
+        tries += 1
+        let (x, z) = (b[0] + luck.next() * (b[1] - b[0]), b[2] + luck.next() * (b[3] - b[2]))
+        let turn = luck.next() * 6.2831853
+        let top = luck.next() * 2.0
+        let (dx, dz) = (-std.f64.sin(turn), -std.f64.cos(turn))
+        let y = land.height(x, z, top)
+        // Level where it stands, and at least 7 cm lower just past the edge.
+        if std.f64.abs(land.height(x - dx * 0.1, z - dz * 0.1, y + 0.1) - y) > 0.03 || y - land.height(x + dx * 0.12, z + dz * 0.12, y + 0.1) < 0.07 || y - land.height(x + dx * 0.16, z + dz * 0.16, y + 0.1) < 0.07 { continue }
+        tried += 1
+        let side = (luck.next() - 0.5) * 2.6
+        let high = luck.next() < 0.5
+        d.obey(crawler.Rules { endless: true, high })
+        d.stand(land, x - dx * 0.06, z - dz * 0.06, turn + side, y + 0.06)
+        let (gas, steer) = (if luck.next() < 0.3 { -1.0 } else { 0.3 + 0.7 * luck.next() }, (luck.next() - 0.5) * 2.0)
+        let (e1, e2, e3) = (energy(d.sim), energy(d.sim), energy(d.sim))
+        let (jump, when, up) = (0.0f64, 0u64, 0.0f64)
+        let (sets, from, t0) = (d.sim.rescues, d.sim.pos, std.perf.now_ns())
+        for i in 0..240u64 {
+            d.pass(land, crawler.Sticks { drive: gas, steer }, 1.0 / 60.0)
+            if d.sim.rescues != sets { break }
+            let e = energy(d.sim)
+            if i > 3 && e - e3 > jump { jump = e - e3; when = i }
+            if d.sim.vel.y > up { up = d.sim.vel.y }
+            e3 = e2
+            e2 = e1
+            e1 = e
+        }
+        took += ms(t0) / 240.0
+        // Does its middle lie in the ground at the end, and how far did it get?
+        let q = d.sim.pos
+        if q.y < land.height(q.x, q.z, q.y) - 0.005 { inside += 1 }
+        far += std.f64.hypot(q.x - from.x, q.z - from.z)
+        if jump > worst { worst = jump }
+        if up > fastest { fastest = up }
+        if jump > 0.45 { thrown += 1; if thrown < 4 { std.sys.Stdio.eprintln("  at $x $z $y turn ${turn + side} gas $gas steer $steer high $high: $jump J after ${when.to_f64() / 60.0} s, $up m/s up") } }
+    }
+    std.sys.Stdio.eprintln("$map $truck: $thrown of $tried thrown, worst $worst J in 1/20 s, fastest $fastest m/s up; $inside end inside something, ${far / tried.to_f64()} m driven on average, ${took / tried.to_f64()} ms a picture")
+}

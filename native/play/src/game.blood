@@ -1,0 +1,493 @@
+/// The game: whoever runs it hands over the files it asks for, what the player does and the time, once a frame, and gets a
+/// picture, sound, and things to keep or to send. The same for a window on a computer and for a page in a browser.
+///
+///   let g = play.Game.new(kept, chance, touch, rate)
+///   every frame:  for name in g.wants() { .. g.file(name, bytes) or g.missing(name) .. }
+///                 g.resize(..) ; g.menu.key(..), g.menu.pointer(..), g.menu.set_pads(..)
+///                 g.frame(now, target)
+///                 for k in g.keeps() { .. } ; for a in g.asks() { .. } ; for w in g.wires() { .. } ; g.hear(mut out)
+namespace play
+
+/// One map of the list in maps.json: the files it needs, and the picture for its card.
+struct Place { key: str, title: str, files: Vec<str> }
+/// Something only the window or the page can do.
+@derive(Copy, Eq, Show)
+pub enum Ask { FullScreen, Wake }
+enum Load { Start, Idle, Fetch { key: str }, Show { key: str }, Broken }
+/// Somebody else's truck, as far as `net` does not keep it.
+struct Mate { id: u64, spec: craft.Spec, car: crawler.Car }
+
+pub struct Game {
+    pub menu: menu.Menu
+    pub net: net.Net
+    pub sound: sound.Sound
+    /// Where the page came from, to find the server; "" for a program.
+    pub page: str
+    files: crawler.Files, asked: Vec<str>, places: Vec<Place>, goods: Vec<craft.Goods>, load: Load, map: str
+    // At most one of each: there is none until its files are there.
+    pub stage: Vec<crawler.Stage>, board: Vec<crawler.Board>
+    pub drive: crawler.Drive, truck: str
+    others: net.Others, mates: Vec<Mate>
+    last: f64, now: f64, w: i32, h: i32, dots: f64
+    // How sharp the picture is drawn: less when the computer cannot keep up.
+    scale: f64, slow: f64, fast: f64
+    // When the next picture is due if there may only be so many, how long the last ones took, and what the details were.
+    next: f64, times: Vec<f64>, told: f64, shapes: u64
+    /// How long the processor worked on the last picture, in ms; whoever runs the game measures it.
+    pub cost: f64, costs: f64, size: (i32, i32)
+    keep: Vec<(str, str)>, ask: Vec<Ask>, wishes: Vec<net.Wish>
+    was_net: u64, heard: bool, quiet: bool, trouble: str
+    /// Pictures drawn since the map was there.
+    pub frames: u64
+}
+
+pub fn Game.new(kept: menu.Kept, chance: [u64; 4], touch: bool, rate: f64, page: str) -> Game {
+    let s = sound.Sound.new(rate)
+    s.seed((chance[1] & 0xFFFFFF).to_u32())
+    Game {
+        menu: menu.Menu.new(kept, (chance[0] % 100000).to_f64() / 100000.0, touch), net: net.Net.new(chance), sound: move s, page: page.clone(), files: crawler.Files.new(), asked: ["maps.json", "craft.bin"], places: [], goods: Vec.new<craft.Goods>(),
+        load: .Start, map: "", stage: Vec.new<crawler.Stage>(), board: Vec.new<crawler.Board>(), drive: crawler.Drive.new(), truck: "", others: net.Others.new(), mates: [], last: -1.0, now: 0.0, w: 0, h: 0, dots: 1.0, scale: 1.0, slow: 0.0, fast: 0.0, next: 0.0, times: [], told: 0.0, shapes: 2, cost: 0.0, costs: 0.0, size: (0, 0),
+        keep: [], ask: [], wishes: [], was_net: 0, heard: false, quiet: false, trouble: "", frames: 0,
+    }
+}
+
+// ---- Files ------------------------------------------------------------------------------------------------------------
+
+/// The files it needs now and has not asked for before.
+pub fn Game.wants(mut g: Game) -> Vec<str> { std.mem.take(mut g.asked) }
+pub fn Game.file(mut g: Game, name: str, move data: Vec<u8>) { g.files.put(name, move data) }
+pub fn Game.missing(mut g: Game, name: str) { g.trouble = "$name is missing" }
+pub fn Game.keeps(mut g: Game) -> Vec<(str, str)> { std.mem.take(mut g.keep) }
+pub fn Game.asks(mut g: Game) -> Vec<Ask> { std.mem.take(mut g.ask) }
+pub fn Game.wires(mut g: Game) -> Vec<net.Wish> { std.mem.take(mut g.wishes) }
+/// The next bit of sound, left and right in turns.
+pub fn Game.hear(mut g: Game, mut out: [f32]) { if g.quiet { for v in mut out { v = 0.0 } } else { g.sound.mix(mut out) } }
+/// Nobody looks at it any more, or again.
+pub fn Game.away(mut g: Game, hidden: bool) { g.quiet = hidden; g.menu.away(hidden) }
+pub fn Game.ready(g: Game) -> bool { g.stage.len() > 0 && g.load is .Idle }
+
+/// `w` and `h` in dots; `ratio` dots are one unit of the menu.
+pub fn Game.resize(mut g: Game, w: i32, h: i32, ratio: f64, safe: menu.Insets) {
+    if g.w == w && g.h == h && g.dots == ratio { return }
+    g.w = w
+    g.h = h
+    g.dots = ratio
+    g.menu.resize(w.to_f64() / ratio, h.to_f64() / ratio, ratio, safe)
+}
+
+fn Game.start(mut g: Game) needs { crawler.Gl } fails { crawler.Broken } {
+    if !g.files.has("maps.json") || !g.files.has("craft.bin") { return }
+    let cards = Vec.new<menu.MapCard>()
+    try {
+        let list = std.json.Cursor.new(g.files.read("maps.json")?)
+        while list.next_elem()? is .Some(m) {
+            let (key, title, pre) = (m.field("key")?.as_str()?, m.field("title")?.as_str()?, m.field("pre")?.as_str()?)
+            let files = Vec.new<str>()
+            let fs = m.field("files")?
+            while fs.next_elem()? is .Some(f) { files.push(f.as_str()?) }
+            cards.push(menu.MapCard { key: key.clone(), title: title.clone(), about: m.field("about")?.as_str()?, picture: "${pre}_card.webp" })
+            g.asked.push("${pre}_card.webp")
+            g.places.push(Place { key, title, files })
+        }
+    } catch { crawler.Broken { what } => fail crawler.Broken { what }, _ => fail crawler.Broken { what: "maps.json is damaged" } }
+    g.goods.push(craft.Goods.from_bytes(std.slice.to_vec(g.files.read("craft.bin")?)))
+    g.menu.set_maps(move cards)
+    g.load = .Idle
+    g.fill_garage()
+    g.obey()
+    g.menu.load_map()
+    if g.menu.settings().online { g.join() }
+}
+fn Game.hang_cards(mut g: Game) needs { crawler.Gl } {
+    if g.board.len() == 0 { return }
+    for p in g.places { for f in p.files {
+        if !f.ends_with("_card.webp") || g.board[0].has(f) || !g.files.has(f) { continue }
+        try { g.board[0].hang(f, g.files.read(f)?)? } catch { crawler.Broken { .. } => () }
+    } }
+}
+fn Game.go_on_loading(mut g: Game) needs { crawler.Gl } {
+    if g.trouble != "" { let t = g.trouble.clone(); g.trouble = ""; g.menu.failed(t); g.load = .Broken }
+    match g.load {
+        .Start => try { g.start()? } catch { crawler.Broken { what } => { g.menu.failed(what); g.load = .Broken } },
+        .Fetch { key } => {
+            for p in g.places { if p.key == key { for f in p.files { if !g.files.has(f) { return } } } }
+            // One more picture first, that says what goes on.
+            g.load = .Show { key: key.clone() }
+        }
+        .Show { key } => {
+            let k = key.clone()
+            g.load = .Idle
+            try { g.build(k)?; g.menu.set_ready() } catch { crawler.Broken { what } => { g.menu.failed(what); g.load = .Broken } }
+        }
+        _ => {}
+    }
+}
+fn Game.fetch(mut g: Game, key: str) {
+    for p in g.places { if p.key == key { for f in p.files { if !g.files.has(f) { g.asked.push(f.clone()) } } } }
+    g.load = .Fetch { key: key.clone() }
+    g.others.clear()
+    g.tell_all()
+}
+fn Game.build(mut g: Game, key: str) needs { crawler.Gl } fails { crawler.Broken } {
+    // All of the old map goes first, to have room for the new one.
+    g.stage.clear()
+    g.board.clear()
+    crawler.wipe_out()
+    g.mates.clear()
+    g.others.clear()
+    let truck = known_truck(g.menu.settings().truck)
+    let build = chosen(truck, g.menu.build_of(truck))
+    let model = g.model(truck, build)
+    let mount = crawler.of3(model.mount)
+    g.stage.push(crawler.Stage.build(g.files, key, move model)?)
+    for p in g.places { if p.key == key { for f in p.files { if !f.ends_with("_card.webp") { g.files.drop(f) } } } }
+    g.map = key.clone()
+    g.truck = truck.clone()
+    g.shapes = g.menu.settings().pic.shapes
+    g.drive.take(craft.spec_of(truck, build), mount)
+    g.drive.car.mud = 0.0
+    g.drive.car.wet = 0.0
+    g.drive.car.dust = 0.12
+    g.set_detail()?
+    g.sound.enter(.Some(heard(g.stage[0].park)))
+    g.to_start()
+    g.frames = 0
+}
+fn Game.model(g: Game, truck: str, build: craft.Build) -> craft.Model {
+    let m = craft.build(g.goods[0], truck, craft.shape_of(truck, build))
+    m.thin(g.menu.settings().pic.shapes)
+    m
+}
+fn Game.set_detail(mut g: Game) needs { crawler.Gl } fails { crawler.Broken } {
+    if g.stage.len() == 0 { return }
+    let p = g.menu.settings().pic
+    g.stage[0].set_look(crawler.Finery { shapes: p.shapes, plants: p.plants, smooth: p.smooth, shadows: p.shadows, water: p.water, splash: p.splash, corners: p.corners, glow: p.glow, mirror: p.mirror, haze: p.haze, film: p.film })?
+    if g.shapes != p.shapes && g.truck != "" && g.stage.len() > 0 {
+        // The trucks are made of as many triangles as all the rest; those of the others are built again one by one.
+        let t = g.truck.clone()
+        let m = g.model(t, chosen(t, g.menu.build_of(t)))
+        g.stage[0].fit(move m)?
+        g.drop_mates()
+        for i in 0..g.others.all.len() { g.others.all[i].built = false }
+    }
+    g.shapes = p.shapes
+    g.scale = 1.0
+    g.slow = 0.0
+    g.fast = 0.0
+}
+
+// ---- What the player wants ---------------------------------------------------------------------------------------------
+
+fn Game.obey(mut g: Game) {
+    let s = g.menu.settings()
+    g.drive.obey(crawler.Rules { steer: s.steer_max, expo: s.expo, grip: s.grip, high: s.high_gear, speed: s.speed, endless: s.endless })
+    g.sound.volumes(s.volume / 100.0, s.around / 100.0, s.engine / 100.0)
+}
+fn Game.fill_garage(mut g: Game) { let t = known_truck(g.menu.settings().truck); let b = chosen(t, g.menu.build_of(t)); g.menu.set_garage(garage_of(t, b)) }
+fn Game.where_others(g: Game) -> Vec<heli.Vec3> { let out = Vec.new<heli.Vec3>(); for o in g.others.all { if o.seen { out.push(crawler.of3(o.state.pos)) } }; out }
+fn Game.to_start(mut g: Game) {
+    if g.stage.len() == 0 { return }
+    let near = g.where_others()
+    let w: view crawler.World = g.stage[0].park.world
+    let (box, at) = (w.box_, w.start)
+    g.drive.stand_near(g.stage[0].park.land, box, near, at[0], at[1], at[2], 9.0)
+    g.others.at_start()
+}
+/// The truck of the settings with its parts, where the old one stands.
+fn Game.refit(mut g: Game) needs { crawler.Gl } fails { crawler.Broken } {
+    g.fill_garage()
+    g.tell_all()
+    if g.stage.len() == 0 { return }
+    let t = known_truck(g.menu.settings().truck)
+    let b = chosen(t, g.menu.build_of(t))
+    let m = g.model(t, b)
+    let mount = crawler.of3(m.mount)
+    g.stage[0].fit(move m)?
+    g.truck = t.clone()
+    g.drive.take(craft.spec_of(t, b), mount)
+    g.obey()
+    if !g.drive.refit(g.stage[0].park.land) { g.to_start() }
+}
+fn Game.join(mut g: Game) {
+    let s = g.menu.settings()
+    g.net.server = net.server_for(g.page, s.server)
+    g.tell_all()
+    g.net.join(g.now, s.name, s.room)
+}
+/// What the others have to know to draw your truck.
+fn Game.tell_all(mut g: Game) {
+    let s = g.menu.settings()
+    let t = known_truck(s.truck)
+    let _ = g.net.tell_json(g.now, "{\"truck\":\"$t\",\"build\":${g.menu.build_text(t)},\"map\":\"${s.map}\"}")
+}
+fn Game.act(mut g: Game, a: menu.Act) needs { crawler.Gl } fails { crawler.Broken } {
+    match a {
+        .Drive { fresh } => { if fresh { g.to_start() }; g.obey(); g.drive.cam.cut(); g.sound.arm() }
+        .LoadMap { key } => g.fetch(key),
+        .Truck { .. } | .Part { .. } | .Standard { .. } => g.refit()?,
+        .Setting { key } => { g.obey(); if key == "detail" || (key.starts_with("g") && key != "gLimit" && key != "gFps" && key != "gear" && key != "grip") { g.set_detail()? }; if key == "cam" { g.drive.cam.cut() } }
+        .Lift => g.drive.sim.in_right = 1.0,
+        .Restart => { g.to_start(); g.drive.sim.rescues = 0.0 }
+        .View => g.drive.cam.fresh(),
+        .Join => g.join(),
+        .Leave => { g.net.leave(); g.others.clear(); g.drop_mates() }
+        .Rename => { let n = g.menu.settings().name; g.net.rename(n) }
+        .GoTo { id } => {
+            if g.others.find(id) is .Some(i) && g.others.all[i].seen && g.stage.len() > 0 {
+                let (p, h, near, box) = (g.others.all[i].state.pos, net.heading(g.others.all[i].state.quat), g.where_others(), g.stage[0].park.world.box_)
+                g.drive.stand_near(g.stage[0].park.land, box, near, p[0], p[2], h, p[1])
+                g.others.waiting = 0.0
+                g.menu.stand_by()
+            }
+        }
+        .FullScreen => g.ask.push(.FullScreen),
+        .Keep { key, text } => g.keep.push((key.clone(), text.clone())),
+        .Click => g.sound.click(),
+        .Wake => g.ask.push(.Wake),
+        .OpenMenu => {}
+    }
+}
+
+// ---- One picture ---------------------------------------------------------------------------------------------------------
+
+/// Is it time for the next picture? Not yet, if the player wants fewer than the screen shows.
+pub fn Game.due(mut g: Game, now: f64) -> bool {
+    let limit = g.menu.settings().limit
+    if limit <= 0.0 { return true }
+    if now + 1.5 < g.next { return false }
+    g.next = std.f64.max(g.next + 1000.0 / limit, now)
+    true
+}
+/// Twice a second, how fast it runs.
+fn Game.measure(mut g: Game, ms: f64) {
+    g.times.push(ms)
+    g.costs += g.cost
+    g.told += ms
+    if g.told < 500.0 { return }
+    let n = g.times.len()
+    if n > 600 { g.times = std.slice.to_vec(g.times[n - 600..n]) }
+    let sorted = g.times.clone()
+    sorted.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    let (sum, k, i) = (0.0f64, 0.0f64, g.times.len())
+    while i > 0 && sum < g.told - 0.01 { i -= 1; sum += g.times[i]; k += 1.0 }
+    let worst = sorted[std.num.min(sorted.len() / 100, sorted.len() - 1)]
+    let drawn: (u64, u64) = if g.stage.len() > 0 { g.stage[0].drawn } else { (0, 0) }
+    g.menu.set_speed(menu.Speed { fps: k * 1000.0 / std.f64.max(sum, 0.001), low: 1000.0 / std.f64.max(worst, 0.001), ms: g.costs / k, triangles: drawn.0, draws: drawn.1, w: g.size.0, h: g.size.1 })
+    g.told = 0.0
+    g.costs = 0.0
+}
+/// Everything for one frame. `now` in ms, by any clock that only goes forward; `to`: the target to draw on, 0 for the window.
+pub fn Game.frame(mut g: Game, now: f64, to: u32) needs { crawler.Gl } {
+    let dt = if g.last < 0.0 { 0.0 } else { std.f64.min(std.f64.max((now - g.last) / 1000.0, 0.0), 0.1) }
+    if g.last >= 0.0 && now > g.last { g.measure(now - g.last) }
+    g.last = now
+    g.now = now
+    if !g.heard { g.heard = !g.sound.prepare() ; if g.heard { g.obey() } }
+    g.go_on_loading()
+    // Last, because the old one goes with the old map.
+    if g.board.len() == 0 { try { g.board.push(crawler.Board.build()?) } catch { crawler.Broken { what } => { g.trouble = what } } }
+    g.hang_cards()
+    let c = g.menu.step(dt)
+    for a in g.menu.take_acts() { try { g.act(a)? } catch { crawler.Broken { what } => g.menu.failed(what) } }
+    g.greet()
+    if g.stage.len() == 0 || !(g.load is .Idle) {
+        crawler.blank(to, g.w, g.h)
+        g.send(.None)
+    } else { g.play(c, dt, to) }
+    g.lay(to)
+}
+fn Game.lay(mut g: Game, to: u32) needs { crawler.Gl } {
+    if g.board.len() == 0 { return }
+    let _ = g.menu.draw()
+    g.board[0].learn(g.menu.sheet())
+    g.menu.sheet_taken()
+    g.board[0].lay(g.menu.draw(), to)
+}
+fn Game.send(mut g: Game, mine: Option<net.Mine>) { for w in g.net.step(g.now, mine) { g.wishes.push(w.clone()) } }
+/// Says who came and who left, and shows the menu who is there.
+fn Game.greet(mut g: Game) {
+    for x in g.others.greet(g.net) { g.menu.note(x.note); g.sound.greet(x.came) }
+    if g.was_net == g.net.changes + 1 { return }
+    g.was_net = g.net.changes + 1
+    let players = Vec.new<menu.Player>()
+    for p in g.net.players { players.push(menu.Player { id: p.id, name: p.name.clone(), truck: craft.vehicle(p.info.truck).name, map: p.info.map.clone() }) }
+    g.menu.set_net(menu.Net {
+        status: match g.net.status { .Off => menu.Status.Off, .Connecting => menu.Status.Connecting, .On => menu.Status.On, .Lost => menu.Status.Lost },
+        problem: g.net.problem.clone(), name: g.net.me.name.clone(), room: g.net.me.room.clone(), players,
+    })
+}
+
+/// Less sharp when it runs slow, sharper again when there is time to spare.
+fn Game.pace(mut g: Game, dt: f64, on: bool, limit: f64) {
+    if dt <= 0.0 || dt >= 0.1 || !on { return }
+    // Fewer pictures because the player wants it so are not slow.
+    let wait = if limit > 0.0 { 1.0 / limit } else { 0.0 }
+    if dt > std.f64.max(1.0 / 42.0, wait * 1.3) { g.slow += dt; g.fast = 0.0 } else { g.slow = std.f64.max(0.0, g.slow - dt * 0.5); g.fast = if dt < std.f64.max(1.0 / 57.0, wait * 1.06) { g.fast + dt } else { std.f64.max(0.0, g.fast - dt * 4.0) } }
+    if g.slow > 1.0 && g.scale > 0.6 { g.scale = std.f64.max(0.6, g.scale - 0.1); g.slow = 0.0 }
+    if g.fast > 12.0 && g.scale < 1.0 { g.scale = std.f64.min(1.0, g.scale + 0.1); g.fast = 0.0 }
+}
+
+fn Game.play(mut g: Game, c: menu.Controls, dt: f64, to: u32) needs { crawler.Gl } {
+    let s = g.menu.settings()
+    let on_line = g.net.status == .On
+    g.build_mates()
+    let p0 = g.drive.sim.pos
+    let map = g.map.clone()
+    g.others.update(mut g.net, dt, g.now, map, [p0.x, p0.y, p0.z])
+    // Whoever came last makes room at the start.
+    let left = g.others.waiting
+    if g.others.give_way(g.net, dt, c.drive != 0.0 && !c.paused, c.driving, [p0.x, p0.y, p0.z]) { g.to_start(); g.others.waiting = left - dt }
+    // With others around, the world goes on while you are in the menu: they can still push you.
+    if !c.paused || (c.driving && on_line) {
+        let foe = g.drive.sim.foe
+        g.drive.sim.foe_n = g.others.meet(g.net, g.now, mut foe)
+        g.drive.sim.foe = foe
+        g.drive.pass(g.stage[0].park.land, if c.paused { crawler.Sticks {} } else { crawler.Sticks { drive: c.drive, steer: c.steer } }, dt)
+        let say = g.drive.news()
+        if say != "" && !c.paused { g.menu.note(say); if g.drive.drowned { g.sound.drown() } }
+    }
+    let view = if s.cam == "chase" { crawler.View.Behind } else if s.cam == "fpv" { crawler.View.Aboard } else { crawler.View.Beside }
+    let wide = std.f64.max(g.w.to_f64() / g.dots, 1.0)
+    let wish = crawler.Wish {
+        x: c.look_x, y: c.look_y, centre: c.centre, held: c.holding, show: c.showing, view, tilt: s.fpv_tilt, wide: s.fpv_wide, span: if s.zoom == "wide" { 1.5 } else if s.zoom == "close" { 0.5 } else { 0.85 }
+        shape: g.w.to_f64() / std.f64.max(g.h.to_f64(), 1.0), covered: c.covered / wide,
+    }
+    if c.drag_x != 0.0 || c.drag_y != 0.0 { g.drive.cam.drag(wish, c.drag_x, c.drag_y) }
+    if c.zoom != 1.0 { g.drive.cam.zoom(c.zoom) }
+    let _ = g.drive.aim(wish, dt)
+    let (at, q) = (g.drive.sim.pos, g.drive.sim.quat)
+    let root = g.drive.root()
+    let pose = g.drive.pose()
+    g.stage[0].truck.model.pose(pose)
+    g.stage[0].truck.stand(root, q)
+    let eye = g.drive.cam.pass(g.stage[0].park.land, at, q, g.drive.sim.vel, root, g.drive.spec.mount, g.drive.spec.fit.base, wish, dt)
+    g.drive.shine(g.stage[0].park.land, if s.lamps == "on" { crawler.Lights.On } else if s.lamps == "off" { crawler.Lights.Off } else { crawler.Lights.Auto }, dt)
+    let m = crawler.Motion.of(g.drive.sim, g.drive.spec.fit)
+    g.stage[0].live(mut g.drive.car, m, dt, !c.paused)
+    g.place_mates(dt)
+    let car = g.drive.car
+    g.stage[0].truck.dirt = [car.mud, car.dust, car.wet, car.light]
+    g.stage[0].truck.lit = g.drive.lamps
+    g.ride()
+    g.tags(eye, !c.showing)
+    g.listen(eye, m, c, dt, view == .Aboard && c.driving && !c.showing)
+    let sim: view heli.Sim = g.drive.sim
+    let mine = net.State {
+        pos: [sim.pos.x, sim.pos.y, sim.pos.z], quat: [q.x, q.y, q.z, q.w], vel: [sim.vel.x, sim.vel.y, sim.vel.z], omega: [sim.omega.x, sim.omega.y, sim.omega.z], front_y: sim.front_y, rear_y: sim.rear_y, front_tilt: sim.front_tilt, rear_tilt: sim.rear_tilt
+        steer: sim.steer, wheel: sim.wheel, wheel_angle: sim.wheel_angle, wheel_l: sim.wheel_l, wheel_r: sim.wheel_r, angle_l: sim.angle_l, angle_r: sim.angle_r, throttle: sim.throttle, turret: pose.turret
+        flags: (if g.drive.lit { net.LAMPS } else { 0 }) | (if c.paused { net.AWAY } else { 0 }),
+    }
+    g.send(if c.driving && on_line { .Some(net.Mine { at: g.now, state: mine }) } else { .None })
+    g.pace(dt, s.pic.auto, s.limit)
+    // No sharper than anyone can see, and less if the settings say so.
+    let k = g.scale * s.pic.scale * std.f64.min(1.0, s.pic.most / g.dots)
+    let (w, h) = (std.num.max((g.w.to_f64() * k + 0.5).to_i32(), 16), std.num.max((g.h.to_f64() * k + 0.5).to_i32(), 16))
+    g.size = (w, h)
+    let power = if g.stage[0].park.world.outdoor { 8.0 } else { 18.0 }
+    let lamps = g.stage[0].truck.lights(power)
+    g.stage[0].frame(eye, lamps, dt, w, h, to, g.w, g.h)
+    g.frames += 1
+}
+/// How the truck is doing, for what stands on the screen.
+fn Game.ride(mut g: Game) {
+    let s: view heli.Sim = g.drive.sim
+    let q = s.quat
+    let r = menu.Ride {
+        speed: std.f64.hypot(s.vel.x, s.vel.z) * 3.6, volts: s.volts, cells: g.drive.spec.cells, nose: 2.0 * (q.w * q.x - q.y * q.z), side: 2.0 * (q.x * q.y + q.w * q.z), rolled: s.rolled
+        tipping: g.drive.tips(), slipping: g.drive.slips(), tracked: g.drive.spec.fit.tracked, lamps: g.drive.lamps > 0.5,
+    }
+    g.menu.set_ride(r, crawler.KINDS[std.num.min(s.ground_kind.to_u64(), 9)])
+}
+fn Game.listen(mut g: Game, eye: crawler.Eye, m: crawler.Motion, c: menu.Controls, dt: f64, aboard: bool) {
+    let right = eye.ahead.cross(eye.up).unit()
+    let ear = sound.Ear { at: [eye.at.x, eye.at.y, eye.at.z], right: [right.x, right.y, right.z], on_board: aboard, paused: c.paused }
+    let (s, l): (view heli.Sim, view crawler.Land) = (g.drive.sim, g.stage[0].park.land)
+    let roofs: u64 = 0
+    for i in 0..9u64 { let o = sound.overhead(i); if l.ceiling(s.pos.x + o[0], s.pos.z + o[1], s.pos.y) - s.pos.y < 0.7 { roofs += 1 } }
+    let f = g.drive.spec.fit
+    let truck = sound.Truck {
+        pos: [s.pos.x, s.pos.y, s.pos.z], quat: [s.quat.x, s.quat.y, s.quat.z, s.quat.w], vel: [s.vel.x, s.vel.y, s.vel.z], omega: [s.omega.x, s.omega.y, s.omega.z], wheel: s.wheel, wheel_l: s.wheel_l, wheel_r: s.wheel_r, gear: s.gear, shift_t: s.shift_t
+        amps: s.amps, volts: s.volts, throttle: s.throttle, steer: s.steer, rescues: s.rescues, ground_kind: s.ground_kind, scrape: s.scrape, bump: s.bump, front_y: s.front_y, front_vy: s.front_vy, rear_y: s.rear_y, rear_vy: s.rear_vy
+        tyre: f.roll(), free: s.v_free, travel: s.v_travel, cells: g.drive.spec.cells, tracks: f.tracked, lamps: g.drive.lamps > 0.5, roofs,
+    }
+    let wheels = Vec.with_capacity<sound.Wheel>(4)
+    for i in 0..4u64 { let (h, w) = (m.hubs[i], g.drive.car.marks[i]); wheels.push(sound.Wheel { at: [h.x, h.y, h.z], on: w.on, under: w.under, thin: l.thin(h.x, h.z, h.y) }) }
+    g.sound.update(ear, truck, wheels, dt)
+    if !c.paused { g.drive.sim.bump = 0.0 }
+    let list = Vec.new<sound.Other>()
+    for i in 0..g.others.all.len() {
+        let o = g.others.all[i]
+        if !o.seen || o.away { continue }
+        let .Some(k) = g.mate(o.id) else { continue }
+        let (t, b): (net.State, view craft.Spec) = (o.state, g.mates[k].spec)
+        let wheel = if b.tracked { std.f64.max(std.f64.abs(t.wheel_l), std.f64.abs(t.wheel_r)) } else { std.f64.abs(t.wheel) }
+        list.push(sound.Other { id: o.id, pos: t.pos, motor: wheel / (b.sim.v_free * 0.6), wheel, speed: crawler.of3(t.vel).length(), kind: g.mates[k].car.marks[3].under })
+    }
+    g.sound.others(list, ear, c.paused)
+}
+fn Game.tags(mut g: Game, eye: crawler.Eye, show: bool) {
+    let out = Vec.new<menu.Tag>()
+    if show && g.net.status == .On {
+        let (w, h) = (g.w.to_f64() / g.dots, g.h.to_f64() / g.dots)
+        for t in g.others.tags(eye.view().m, eye.lens().m, eye.near, w, h) { out.push(menu.Tag { x: t.x, y: t.y, name: t.name.clone(), more: t.more.clone(), id: t.id, off: t.off, fade: t.clear }) }
+    }
+    g.menu.set_tags(move out)
+}
+
+// ---- The others ------------------------------------------------------------------------------------------------------------
+
+fn Game.mate(g: Game, id: u64) -> Option<u64> { for i in 0..g.mates.len() { if g.mates[i].id == id { return .Some(i) } }; .None }
+fn Game.drop_mates(mut g: Game) needs { crawler.Gl } {
+    if g.stage.len() > 0 { for m in g.mates { g.stage[0].drop_other(m.id) } }
+    g.mates.clear()
+}
+/// Builds the truck of someone who is new here, one a frame, and lets go of those who left.
+fn Game.build_mates(mut g: Game) needs { crawler.Gl } {
+    let gone = Vec.new<u64>()
+    let map = g.map.clone()
+    let order = g.others.to_build(g.net, map, mut gone)
+    for id in gone {
+        g.stage[0].drop_other(id)
+        if g.mate(id) is .Some(i) { let last = g.mates.len() - 1; if i < last { g.mates.swap(i, last) }; g.mates.truncate(last) }
+    }
+    let .Some(o) = order else { return }
+    let truck = known_truck(o.info.truck)
+    let picks = Vec.new<(str, str)>()
+    for c in o.info.build { picks.push((c.part.clone(), c.option.clone())) }
+    let b = chosen(truck, picks)
+    let (spec, model) = (craft.spec_of(truck, b), g.model(truck, b))
+    try { g.stage[0].fit_other(o.id, move model)? } catch { crawler.Broken { .. } => return }
+    g.others.fitted(o.id, net.Body { tyre: spec.tyre, roll: spec.sim.v_belt, half: spec.sim.v_row, tracks: spec.tracked, sunk: (spec.rise - spec.cg) / 1000.0, free: spec.sim.v_free, box: spec.box })
+    let car = crawler.Car { fit: crawler.Fit { tyre: spec.tyre, half: spec.sim.v_row, base: spec.base, track: spec.track, tracked: spec.tracked, belt: spec.sim.v_belt } }
+    if g.mate(o.id) is .Some(i) { g.mates[i].spec = spec; g.mates[i].car.fit = car.fit } else { g.mates.push(Mate { id: o.id, spec, car }) }
+}
+/// Puts the others where they are now, with all that moves on them and what they leave behind.
+fn Game.place_mates(mut g: Game, dt: f64) needs { crawler.Gl } {
+    let near = g.others.shining()
+    g.stage[0].pal.power = 0.0
+    for i in 0..g.others.all.len() {
+        let (id, seen, s, root, lamps, far) = { let o: view net.Other = g.others.all[i]; (o.id, o.seen, o.state, o.root, o.lamps, o.far) }
+        let .Some(k) = g.mate(id) else { continue }
+        for n in 0..g.stage[0].others.len() {
+            if g.stage[0].others[n].id != id { continue }
+            g.stage[0].others[n].shown = seen
+            if !seen { break }
+            let rear = g.mates[k].spec.sim.v_rear_steer
+            g.stage[0].others[n].model.pose(craft.Pose { front_y: s.front_y, rear_y: s.rear_y, front_tilt: s.front_tilt, rear_tilt: s.rear_tilt, steer: s.steer, rear_steer: rear, wheel: s.wheel_angle, left: s.angle_l, right: s.angle_r, turret: s.turret })
+            let q = heli.Rot { x: s.quat[0], y: s.quat[1], z: s.quat[2], w: s.quat[3] }
+            g.stage[0].others[n].stand(crawler.of3(root), q)
+            if far < 5.0 {
+                let fit = g.mates[k].car.fit
+                let m = crawler.Motion.at(crawler.Running {
+                    at: crawler.of3(s.pos), turn: q, vel: crawler.of3(s.vel), spin: s.omega[1], front: [s.front_y, s.front_tilt], rear: [s.rear_y, s.rear_tilt], steer: s.steer, rear_steer: rear, axle_y: g.mates[k].spec.sim.v_axle_y,
+                    right: if fit.tracked { s.wheel_r } else { s.wheel }, left: if fit.tracked { s.wheel_l } else { s.wheel },
+                }, fit)
+                g.stage[0].live_other(mut g.mates[k].car, m, dt)
+            }
+            let car = g.mates[k].car
+            g.stage[0].others[n].dirt = [car.mud, car.dust, car.wet, car.light]
+            g.stage[0].others[n].lit = lamps
+            if near is .Some(b) && b == i { g.stage[0].pal = g.stage[0].others[n].lights(if g.stage[0].park.world.outdoor { 8.0 } else { 18.0 }) }
+        }
+    }
+}

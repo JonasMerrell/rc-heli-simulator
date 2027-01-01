@@ -1,0 +1,766 @@
+/// A map: the park, a hall of 18 by 14 m on up to four levels, or a place outdoors. All light but that of the main spots or
+/// the sun is baked; that one is live, so the truck casts and catches real shadows. Only what is in view is drawn, and
+/// with less detail the further away it is.
+namespace crawler
+
+const CHUNK: u64 = 50
+const RATES: [u64; 4] = [1, 2, 5, 10]
+/// Numbers per copy of a rock or plant: three rows of its place, its tint, and which row of the light table is its.
+const COPY: u64 = 14
+
+/// What something is made of: a shader, its pictures and numbers. `front`: seen from the front only.
+@derive(Copy)
+struct Stuff { program: u64, deep: u64, map: u32 = 0, bump: u32 = 0, table: u32 = 0, paint: [f32; 4] = [1.0, 1.0, 1.0, 1.0], look: [f32; 4] = [1.0, 0.9, 0.0, 0.7], front: bool = false, casts: bool = true, clear: bool = false, glows: bool = false }
+/// One metre of ground, with its triangles at four rates, and then four times with fewer (tools/thin.py).
+@derive(Copy)
+struct Square { array: u32, ball: [f64; 4], from: [u64; 8], n: [i32; 8] }
+/// A piece of a building or of a cave's roof: where its triangles start and how many corners they have, four times from all
+/// to few, and then five times with fewer.
+@derive(Copy)
+struct Tile { array: u32, stuff: u64, at: [f64; 3], ball: [f64; 4], from: [u64; 9], n: [i32; 9], wide: bool }
+/// Copies of one thing that stand close together, the biggest first.
+@derive(Copy)
+struct Bunch { from: u64, n: u64, most: f64, ball: [f64; 4] }
+/// One way to draw a herd, one per picture it needs.
+@derive(Copy)
+struct Mesh { array: u32, stuff: u64, from: u64, n: i32, wide: bool }
+struct Crowd { buffer: u32, meshes: Vec<Mesh>, live: Vec<f32>, n: u64 }
+/// `crowds`: near, far, and then four times with fewer triangles, if there are such.
+struct Herd { big: bool, green: bool, has_far: bool, thin: bool, size: Vec<f64>, copies: Vec<f32>, bunches: Vec<Bunch>, crowds: Vec<Crowd> }
+
+/// All shaders in use, each made once.
+/// `triangles` and `goes`: how much was drawn with them since the picture began.
+pub struct Shaders { all: Vec<Program>, by: Map<str, u64>, now: u64, triangles: u64, goes: u64 }
+fn Shaders.new() -> Shaders { Shaders { all: Vec.new<Program>(), by: Map.new<str, u64>(), now: std.u64.MAX, triangles: 0, goes: 0 } }
+fn Shaders.count(mut s: Shaders, corners: i32, copies: u64) { s.triangles += (corners / 3).to_u64() * copies; s.goes += 1 }
+fn Shaders.find(s: Shaders, key: str) -> Option<u64> { s.by.lookup(key) }
+fn Shaders.add(mut s: Shaders, key: str, vert: str, frag: str) -> u64 needs { Gl } fails { Broken } {
+    let i = s.all.len()
+    try { s.all.push(Program.make(vert, frag)?) } catch { Broken { what } => fail Broken { what: "shader $key: $what" } }
+    s.by.insert(key.clone(), i)
+    s.now = std.u64.MAX
+    i
+}
+fn Shaders.take(mut s: Shaders, i: u64) needs { Gl } { if s.now != i { Gl.use_program(s.all[i].id); s.now = i } }
+
+pub struct Park {
+    world: World
+    land: Land
+    dir: heli.Vec3
+    sun: heli.Vec3
+    peak: f64
+    span: f64
+    stuffs: Vec<Stuff>
+    squares: Vec<Square>
+    ground: u64
+    tiles: Vec<Tile>
+    herds: Vec<Herd>
+    maps: u32, normals: u32, soils: u32, light: u32, sky: u32
+    sky_shader: u64
+    /// What to draw now: per square its rate, per tile how many triangles, both -1 for not in view.
+    rate: Vec<i32>
+    show: Vec<i32>
+    last: Mat
+    beat: u64
+    /// How far away things are taken to be when they choose how coarse they may be, for small things and for shapes.
+    pub detail: f64
+    /// 2: all triangles, 1: as many as one sees, 0: the fewest.
+    pub shapes: u64
+    falls: Vec<Fall>
+    /// Where something burns, and how big.
+    fires: Vec<[f64; 4]>
+}
+
+const ROUGH: [(str, f64); 8] = [("white", 0.5), ("steel", 0.35), ("black", 0.8), ("iron", 0.6), ("red", 0.5), ("yellow", 0.5), ("green", 0.5), ("blue", 0.5)]
+fn is_road(k: str) -> bool { k == "road" || k == "curb" || k == "plain" || k.contains("pad") || k.contains("oval") || k.contains("track") }
+
+fn Shaders.deep(mut s: Shaders, defs: str) -> u64 needs { Gl } fails { Broken } {
+    let key = "deep $defs"
+    if s.find(key) is .Some(i) { return i }
+    s.add(key, "$HEAD$defs${DEEP_VERT.replace("//@belt", craft.belt_glsl()).replace("//@card", CARD_AT)}", "$HEAD$defs$DEEP_FRAG")?
+}
+fn Shaders.land(mut s: Shaders, roof: bool, w: World) -> u64 needs { Gl } fails { Broken } {
+    let key = "land $roof"
+    if s.find(key) is .Some(i) { return i }
+    let defs = std.bytes.Bytes.new()
+    defs.push_str("#define MIRROR\n#define BAKED\n")
+    defs.push_str(if roof { "#define ROOF\n#define TWOSIDED\n" } else { "#define BAKED_HERE\n" })
+    if w.kinds[1] == "snow" { defs.push_str("#define SNOWY\n") }
+    if w.kinds[2] == "ice" { defs.push_str("#define ICY\n") }
+    let d = std.text.from_utf8_lossy(defs)
+    let o = Own { defs: d.clone(), decl: "$LIT$LAND_DECL$NOISE$PRINTS$WATER_READ$WATER_GROUND", map: LAND_MAP, rough: LAND_ROUGH, normal: LAND_NORMAL, after: UNDER_AFTER }
+    let i = s.add(key, solid_vert(d, if roof { ROOF_VERT_DECL } else { LAND_VERT_DECL }, if roof { ROOF_VERT_MAIN } else { LAND_VERT_MAIN }), solid_frag(o))?
+    Gl.set_vec3s(s.all[i].at("gains"), 5, w.gains)
+    i
+}
+fn Shaders.thing(mut s: Shaders, uv: bool, bump: bool, road: bool, front: bool) -> u64 needs { Gl } fails { Broken } {
+    let key = "thing $uv $bump $road $front"
+    if s.find(key) is .Some(i) { return i }
+    let d = "#define BAKED\n${if uv { "#define UV\n" } else { "" }}${if bump { "#define NORMALS\n" } else { "" }}${if road { "#define MIRROR\n" } else { "" }}${if front { "" } else { "#define TWOSIDED\n" }}"
+    let o = if road { Own { defs: d.clone(), decl: "$THING_DECL$NOISE$PRINTS", map: ROAD_MAP, rough: ROAD_ROUGH } } else { Own { defs: d.clone(), decl: THING_DECL, map: THING_MAP } }
+    s.add(key, solid_vert(d, THING_VERT_DECL, THING_VERT_MAIN), solid_frag(o))?
+}
+fn Shaders.chute(mut s: Shaders) -> u64 needs { Gl } fails { Broken } {
+    if s.find("chute") is .Some(i) { return i }
+    let d = "#define BAKED\n#define TWOSIDED\n#define CLEAR\n"
+    s.add("chute", solid_vert(d, CHUTE_VERT_DECL, CHUTE_VERT_MAIN), solid_frag(Own { defs: d, decl: "$NOISE$CHUTE_DECL", map: CHUTE_MAP, rough: CHUTE_ROUGH, normal: CHUTE_NORMAL }))?
+}
+fn Shaders.stone(mut s: Shaders, uv: bool, bump: bool, own: bool) -> u64 needs { Gl } fails { Broken } {
+    let key = "stone $uv $bump $own"
+    if s.find(key) is .Some(i) { return i }
+    let d = "#define BAKED\n#define COPIES\n#define TWOSIDED\n${if uv { "#define UV\n" } else { "" }}${if bump { "#define NORMALS\n" } else { "" }}${if own { "#define OWN\n" } else { "" }}"
+    s.add(key, solid_vert(d, STONE_VERT_DECL, STONE_VERT_MAIN), solid_frag(Own { defs: d.clone(), decl: "$STONE_DECL$WATER_READ$WATER_GROUND", map: STONE_MAP, rough: STONE_ROUGH, after: UNDER_AFTER }))?
+}
+fn Shaders.leaf(mut s: Shaders) -> u64 needs { Gl } fails { Broken } {
+    if s.find("leaf") is .Some(i) { return i }
+    let d = "#define BAKED\n#define COPIES\n#define UV\n#define LEAF\n#define ALPHATEST\n#define CLEAR\n#define TWOSIDED\n"
+    s.add("leaf", solid_vert(d, LEAF_VERT_DECL, LEAF_VERT_MAIN), solid_frag(Own { defs: d, decl: LEAF_DECL, map: LEAF_MAP }))?
+}
+/// Pictures of plants on a square that turns towards you: the one from the nearest of eight sides and three heights.
+fn Shaders.card(mut s: Shaders) -> u64 needs { Gl } fails { Broken } {
+    if s.find("card") is .Some(i) { return i }
+    let d = "#define BAKED\n#define COPIES\n#define UV\n#define LEAF\n#define ALPHATEST\n#define CLEAR\n#define QUICK\n"
+    s.add("card", solid_vert(d, LEAF_VERT_DECL, CARD_VERT_MAIN), solid_frag(Own { defs: d, decl: LEAF_DECL, map: LEAF_MAP }))?
+}
+fn Shaders.glow(mut s: Shaders) -> u64 needs { Gl } fails { Broken } {
+    if s.find("glow") is .Some(i) { return i }
+    s.add("glow", "$HEAD$GLOW_VERT", "$HEAD$GLOW_FRAG")?
+}
+
+fn color(c: std.json.Cursor, key: str) -> Option<[f32; 4]> fails { std.json.Bad } {
+    let .Some(a) = c.opt_field(key)? else { return .None }
+    if a.kind()? is .Null { return .None }
+    let n = numbers(a)?
+    .Some([n[0].to_f32(), n[1].to_f32(), n[2].to_f32(), 1.0])
+}
+fn flag(c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let .Some(a) = c.opt_field(key)? else { return false }
+    match a.kind()? { .Bool => a.as_bool()?, .Null => false, .Number => a.as_f64()? != 0.0,   .Str => true, _ => true }
+}
+
+/// Gives numbers to the graphics chip and says what they are: which attribute, how many, of what kind.
+fn attribute(i: u32, n: i32, kind: u32, normal: bool, stride: u64, from: u64) needs { Gl } {
+    Gl.enable_attribute(i)
+    Gl.attribute(i, n, kind, if normal { 1 } else { 0 }, stride.to_i32(), size(from))
+}
+fn load_i16(v: [i16]) needs { Gl } { Gl.bind_buffer(ARRAY, new_buffer()); Gl.fill_i16(ARRAY, size(v.len() * 2), v, STATIC) }
+fn load_u8(v: [u8]) needs { Gl } { Gl.bind_buffer(ARRAY, new_buffer()); Gl.fill(ARRAY, size(v.len()), v, STATIC) }
+/// Triangles; says whether they need four bytes a corner.
+/// Lists of triangles with fewer of them, as tools/thin.py wrote them: where each starts in `to`, after what is there already.
+fn more_lists(p: Pack, c: std.json.Cursor, mut to: Vec<u32>, mut from: [u64], mut n: [i32]) fails { std.json.Bad } {
+    let wide = c.index(2)?.as_u64()? != 0
+    let counts = numbers(c.index(1)?)?
+    let all: u64 = 0
+    for i in 0..counts.len() { from[i] = to.len() + all; n[i] = counts[i].to_i32(); all += counts[i].to_u64() }
+    let b = p.bytes((c.index(0)?.as_u64()?, all), if wide { 4 } else { 2 })
+    let v: u32 = 0
+    for i in 0..all { v = if wide { v.wrapping_add(u32_at(b, 4 * i)) } else { (v + u16_at(b, 2 * i)) & 0xFFFF }; to.push(v) }
+}
+fn load_index(v: [u32], corners: u64) -> bool needs { Gl } {
+    Gl.bind_buffer(INDEX, new_buffer())
+    if corners > 65535 { Gl.fill_u32(INDEX, size(v.len() * 4), v, STATIC); return true }
+    let s = Vec.with_capacity<u16>(v.len())
+    for x in v { s.push(x.to_u16()) }
+    Gl.fill_u16(INDEX, size(s.len() * 2), s, STATIC)
+    false
+}
+
+pub fn Park.build(files: Files, key: str, mut shelf: Shelf, mut shaders: Shaders) -> Park needs { Gl } fails { Broken } {
+    let p = Pack.open(files.read("$key.bin")?)?
+    try { Park.lay(p, key, files, mut shelf, mut shaders)? } catch { Broken { what } => fail Broken { what }, _ => fail Broken { what: "the description of $key is damaged" } }
+}
+
+fn Park.lay(p: Pack, key: str, files: Files, mut shelf: Shelf, mut shaders: Shaders) -> Park needs { Gl } fails { Broken, std.json.Bad } {
+    let c = p.about()
+    let world = World.read(c)?
+    let pre = world.pre.clone()
+    let land = Land.read(p, world, Picture.read(files.read("${pre}_light.webp")?)?)?
+    let span = c.field("span")?.as_f64()?
+    let light = shelf.get(files, "${pre}_light", false, CLAMP)?
+    let maps = layered(files, ["${pre}_cover", "${pre}_tone", "${pre}_moss"], land.w, land.h, false)?
+    let soils = layered(files, world.soils, 1024, 1024, true)?
+    let normals = land.slopes()
+    let sky = if world.outdoor { sky_picture(files, "${pre}_sky")? } else { 0 }
+    let stuffs = Vec.new<Stuff>()
+    let deep = shaders.deep("")?
+    stuffs.push(Stuff { program: shaders.land(false, world)?, deep, look: [1.0, 0.9, 0.0, 0.7], front: true })
+    // The same with fewer triangles, if tools/thin.py has made them.
+    let thin = Vec.new<Pack>()
+    if files.has("${key}_thin.bin") { thin.push(Pack.open(files.read("${key}_thin.bin")?)?) }
+    let about = if thin.len() > 0 { thin[0].about() } else { std.json.Cursor.new("{\"squares\":[],\"tiles\":[],\"herds\":[]}") }
+    let squares = land.squares(thin, about.field("squares")?)?
+    let (more_tiles, more_herds) = (about.field("tiles")?, about.field("herds")?)
+    let tiles = Vec.new<Tile>()
+    let fires = Vec.new<[f64; 4]>()
+    let shapes = c.field("shapes")?
+    while shapes.next_elem()? is .Some(s) {
+        let k = s.field("k")?.as_str()?
+        // Painted foam: the waves make their own now.
+        if k == "paint:coast_foam" { continue }
+        let stuff = stuffs.len()
+        stuffs.push(stuff_of(s, k, world, files, mut shelf, mut shaders)?)
+        let list = s.field("tiles")?
+        while list.next_elem()? is .Some(t) {
+            if k == "fire" { let b = numbers(t.field("ball")?)?; fires.push([b[0], b[1], b[2], b[3]]) }
+            tiles.push(lay_tile(p, t, stuff, stuffs[stuff].glows, thin, more_tiles.next_elem()?)?)
+        }
+    }
+    let herds = Vec.new<Herd>()
+    let flock = c.field("flock")?
+    while flock.next_elem()? is .Some(f) { herds.push(gather(p, f, land, files, mut shelf, mut shaders, mut stuffs, thin, more_herds.next_elem()?)?) }
+    let falls = Vec.new<Fall>()
+    let fs = c.field("falls")?
+    while fs.next_elem()? is .Some(f) { let (a, b) = (numbers(f.field("a")?)?, numbers(f.field("b")?)?); falls.push(Fall.of([a[0], a[1]], [b[0], b[1]], f.field("top")?.as_f64()?, f.field("bottom")?.as_f64()?, f.f64_or("amount", 1.0)?)) }
+    let (sun, dir) = (three(c, "sun")?, three(c, "dir")?)
+    let sky_shader = if world.outdoor { shaders.add("sky", "$HEAD${FULL_VERT.replace("p, 0., 1.", "p, 1., 1.")}", "$HEAD$SKY_FRAG")? } else { 0 }
+    land.falls = falls.clone()
+    Gl.bind_array(0)
+    let (rate, show) = (Vec.filled<i32>(squares.len(), -1), Vec.filled<i32>(tiles.len(), -1))
+    Park { world, land, dir: dir.unit(), sun, peak: c.field("peak")?.as_f64()?, span, stuffs, squares, ground: 0, tiles, herds, maps, normals, soils, light, sky, sky_shader, rate, show, last: Mat.unit(), beat: 0, detail: 1.0, shapes: 2, falls, fires }
+}
+fn sky_picture(files: Files, name: str) -> u32 needs { Gl } fails { Broken } {
+    let p = Picture.read(files.read("$name.webp")?)?
+    p.flip()
+    let t = p.texture(false, REPEAT)
+    Gl.texture_option(FLAT, 0x2803, CLAMP)
+    t
+}
+
+/// Which way the ground faces, for the shader.
+fn Land.slopes(l: Land) -> u32 needs { Gl } {
+    let o = Vec.with_capacity<u16>(l.w2 * l.h2 * 2)
+    for b in 0..l.h2 { for a in 0..l.w2 {
+        let (u, v) = l.lean(a, b)
+        let k = 1.0 / std.f64.sqrt(u * u + 1.0 + v * v)
+        o.push((u * k).to_f32().to_f16().to_bits())
+        o.push((v * k).to_f32().to_f16().to_bits())
+    } }
+    let t = new_texture()
+    bind(15, FLAT, t)
+    Gl.pixel_store(0x0CF5, 4)
+    Gl.storage(FLAT, 1, RG16F, l.w2.to_i32(), l.h2.to_i32())
+    Gl.part_u16(FLAT, 0, 0, 0, l.w2.to_i32(), l.h2.to_i32(), RG, HALF, o)
+    options(FLAT, LINEAR, LINEAR, CLAMP)
+    t
+}
+/// How the ground falls off at a point of the coarse grid, sideways and towards you.
+fn Land.lean(l: Land, a: u64, b: u64) -> (f64, f64) {
+    let row = b * l.w2
+    let (a0, a1) = (if a > 0 { a - 1 } else { 0 }, std.num.min(a + 1, l.w2 - 1))
+    let (b0, b1) = (if b > 0 { b - 1 } else { 0 }, std.num.min(b + 1, l.h2 - 1))
+    let k = l.unit / 0.04
+    ((l.ground[row + a0].to_f64() - l.ground[row + a1].to_f64()) * k, (l.ground[b0 * l.w2 + a].to_f64() - l.ground[b1 * l.w2 + a].to_f64()) * k)
+}
+
+/// The ground: squares of 1 m, coarser with distance.
+fn Land.squares(l: Land, thin: [Pack], list: std.json.Cursor) -> Vec<Square> needs { Gl } fails { std.json.Bad } {
+    let more = list
+    let s = CHUNK + 1
+    let n = s * s
+    // The edge once more, 5 cm lower: a skirt that hides the cracks between squares of different detail.
+    let low = Vec.filled<u64>(n, 0)
+    let extra = n
+    for i in 0..s { for j in [i, (s - 1) * s + i, i * s, i * s + s - 1] { if low[j] == 0 { low[j] = extra; extra += 1 } } }
+    let out = Vec.new<Square>()
+    let cz: u64 = 0
+    while cz < l.h2 - 1 {
+        let cx: u64 = 0
+        while cx < l.w2 - 1 {
+            let at = Vec.filled<f32>(extra * 4, 0.0)
+            let (lo, hi) = (99.0f64, -99.0f64)
+            for b in 0..s { for a in 0..s {
+                let (x, z) = (cx + a, cz + b)
+                let y = l.ground[z * l.w2 + x].to_f64() * l.unit
+                lo = std.num.min(lo, y)
+                hi = std.num.max(hi, y)
+                let (u, v) = l.lean(x, z)
+                let k = 127.0 / std.f64.sqrt(u * u + 1.0 + v * v)
+                let normal = std.f32.from_bits(((u * k).to_i32().cast_unsigned() & 255) | ((k.to_i32().cast_unsigned() & 255) << 8) | (((v * k).to_i32().cast_unsigned() & 255) << 16))
+                let i = b * s + a
+                for j in [i, low[i]] {
+                    if j == 0 && i != 0 { continue }
+                    at[j * 4] = (l.x + x.to_f64() * 0.02).to_f32()
+                    at[j * 4 + 1] = (if j == i { y } else { y - 0.05 }).to_f32()
+                    at[j * 4 + 2] = (l.z + z.to_f64() * 0.02).to_f32()
+                    at[j * 4 + 3] = normal
+                }
+            } }
+            let index = Vec.new<u32>()
+            let (from, count): ([u64; 8], [i32; 8]) = ([0; 8], [0; 8])
+            for e in 0..4u64 {
+                let r = RATES[e]
+                from[e] = index.len()
+                let b: u64 = 0
+                while b < CHUNK {
+                    let a: u64 = 0
+                    while a < CHUNK {
+                        let (p, q, u, v) = (b * s + a, b * s + a + r, (b + r) * s + a, (b + r) * s + a + r)
+                        // Each square folds along the diagonal whose ends are level with each other, so that cliffs get no teeth.
+                        let flat = if e < 2 { std.f32.abs(at[p * 4 + 1] - at[v * 4 + 1]) <= std.f32.abs(at[q * 4 + 1] - at[u * 4 + 1]) } else { (a / r + b / r) % 2 == 0 }
+                        for i in if flat { [p, u, v, p, v, q] } else { [p, u, q, q, u, v] } { index.push(i.to_u32()) }
+                        a += r
+                    }
+                    b += r
+                }
+                let a: u64 = 0
+                while a < CHUNK {
+                    for (p, q) in [(a + r, a), ((s - 1) * s + a, (s - 1) * s + a + r), (a * s, (a + r) * s), ((a + r) * s + s - 1, a * s + s - 1)] { for i in [p, low[p], q, q, low[p], low[q]] { index.push(i.to_u32()) } }
+                    a += r
+                }
+                count[e] = (index.len() - from[e]).to_i32()
+            }
+            if more.next_elem()? is .Some(m) { more_lists(thin[0], m, mut index, mut from[4..8], mut count[4..8])? } else { for e in 0..4u64 { from[4 + e] = from[e]; count[4 + e] = count[e] } }
+            let array = new_array()
+            Gl.bind_array(array)
+            Gl.bind_buffer(ARRAY, new_buffer())
+            Gl.fill_f32(ARRAY, size(at.len() * 4), at, STATIC)
+            attribute(0, 3, F32, false, 16, 0)
+            attribute(1, 4, I8, true, 16, 12)
+            let _ = load_index(index, extra)
+            out.push(Square { array, ball: [l.x + (cx + 25).to_f64() * 0.02, (lo + hi) / 2.0, l.z + (cz + 25).to_f64() * 0.02, std.f64.sqrt(0.72 * 0.72 + ((hi - lo) / 2.0 + 0.05) * ((hi - lo) / 2.0 + 0.05))], from, n: count })
+            cx += CHUNK
+        }
+        cz += CHUNK
+    }
+    out
+}
+
+fn stuff_of(s: std.json.Cursor, k: str, world: World, files: Files, mut shelf: Shelf, mut shaders: Shaders) -> Stuff needs { Gl } fails { Broken, std.json.Bad } {
+    let uu = s.f64_or("uu", 1.0)?.to_f32()
+    if color(s, "glow")? is .Some(g) {
+        let m: f32 = if k == "lamp" { 14.0 } else if k == "bulb" { 9.0 } else if k == "fire" { 8.0 } else { 5.0 }
+        return Stuff { program: shaders.glow()?, deep: 0, paint: [g[0] * m, g[1] * m, g[2] * m, 1.0], front: true, casts: false, glows: true }
+    }
+    if k == "roof" { return Stuff { program: shaders.land(true, world)?, deep: shaders.deep("")?, front: true } }
+    if k == "paint:stream" { return Stuff { program: shaders.chute()?, deep: shaders.deep("")?, look: [uu, 0.08, 0.0, 1.2], clear: true } }
+    let road = is_road(k)
+    let front = road || k == "banner" || k == "mural" || k == "cloth" || k == "black"
+    let rough = 0.9f64
+    for r in ROUGH { if r.0 == k { rough = r.1 } }
+    let tex = s.opt_str("tex")?
+    let bump = flag(s, "n")? && k != "rockrod" && k != "cloth"
+    let paint: [f32; 4] = if k == "cloth" { [0.184475, 0.168269, 0.149960, 1.0] } else { color(s, "color")? ?? [1.0, 1.0, 1.0, 1.0] }
+    let (map, normal) = if tex is .Some(t) { (shelf.get(files, t, true, REPEAT)?, if bump { shelf.get(files, "${t}_n", false, REPEAT)? } else { 0 }) } else { (0u32, 0u32) }
+    Stuff {
+        program: shaders.thing(map != 0, normal != 0, road, front)?, deep: shaders.deep(if !world.outdoor && (k == "black" || k == "plank") { "#define INSIDE\n" } else { "" })?, map, bump: normal, paint,
+        look: [uu, rough.to_f32(), if k == "steel" { 0.7 } else { 0.0 }, if road { 1.0 } else { 0.7 }], front, casts: k != "iron" && k != "mural" && k != "banner" && k != "cloth",
+    }
+}
+
+fn lay_tile(p: Pack, t: std.json.Cursor, stuff: u64, glows: bool, thin: [Pack], more: Option<std.json.Cursor>) -> Tile needs { Gl } fails { std.json.Bad } {
+    let array = new_array()
+    Gl.bind_array(array)
+    load_i16(columns16(p.bytes(span(t, "p")?, 2), 3, 4))
+    attribute(0, 4, I16, true, 8, 0)
+    load_u8(columns8(p.bytes(span(t, "d")?, 1), 3, 4))
+    attribute(1, 4, I8, true, 4, 0)
+    if !glows {
+        load_i16(columns16(p.bytes(span(t, "u")?, 2), 2, 2))
+        attribute(2, 2, I16, false, 4, 0)
+        load_u8(columns8(p.bytes(span(t, "c")?, 1), 3, 4))
+        attribute(3, 4, U8, true, 4, 0)
+        load_u8(columns8(p.bytes(span(t, "h")?, 1), 3, 4))
+        attribute(4, 4, U8, true, 4, 0)
+        if t.opt_field("m")? is .Some(m) { if m.kind()? is .Array { load_u8(columns8(p.bytes(span(t, "m")?, 1), 4, 4)); attribute(5, 4, U8, true, 4, 0) } }
+    }
+    let long = flag(t, "wide")?
+    let index = steps(p.bytes(span(t, "i")?, if long { 4 } else { 2 }), long)
+    let (at, ball, keep) = (numbers(t.field("at")?)?, numbers(t.field("ball")?)?, numbers(t.field("keep")?)?)
+    let (from, n): ([u64; 9], [i32; 9]) = ([0; 9], [0; 9])
+    n[0] = t.field("t")?.as_i64()?.to_i32() * 3
+    for i in 0..3u64 { n[1 + i] = keep[i].to_i32() * 3 }
+    for i in 4..9u64 { n[i] = n[std.num.min(i - 4, 3)] }
+    if more is .Some(m) { if m.kind()? is .Array { more_lists(thin[0], m, mut index, mut from[4..9], mut n[4..9])? } }
+    let wide = load_index(index, t.field("n")?.as_u64()?)
+    Tile { array, stuff, at: [at[0], at[1], at[2]], ball: [ball[0], ball[1], ball[2], ball[3]], from, n, wide }
+}
+
+// ---- Copies: rocks, props and plants ----------------------------------------------------------------------------------------
+
+@derive(Copy)
+struct Order { home: u64, size: f64, i: u64 }
+
+fn gather(p: Pack, f: std.json.Cursor, land: Land, files: Files, mut shelf: Shelf, mut shaders: Shaders, mut stuffs: Vec<Stuff>, thin: [Pack], more: Option<std.json.Cursor>) -> Herd needs { Gl } fails { Broken, std.json.Bad } {
+    let n = f.field("count")?.as_u64()?
+    let at = p.bytes(span(f, "at")?, 4)
+    let tone = p.bytes(span(f, "tone")?, 1)
+    let (own, green, scale) = (flag(f, "big")?, flag(f, "green")?, f.field("size")?.as_f64()?)
+    let across = std.f64.ceil(land.w.to_f64() * land.cell / 1.5).to_i64() + 1
+    let deep = std.f64.ceil(land.h.to_f64() * land.cell / 1.5).to_i64()
+    let order = Vec.with_capacity<Order>(n)
+    for i in 0..n {
+        let q = i * 48
+        let (a, b, c) = (f32_at(at, q), f32_at(at, q + 12), f32_at(at, q + 24))
+        let row = std.num.clamp(std.f64.floor((f32_at(at, q + 44) - land.z) / 1.5).to_i64(), 0, deep)
+        let col = std.num.clamp(std.f64.floor((f32_at(at, q + 36) - land.x) / 1.5).to_i64(), 0, across - 1)
+        order.push(Order { home: (row * across + col).to_u64(), size: scale * std.f64.sqrt(a * a + b * b + c * c), i })
+    }
+    // Copies are kept by the square they stand in, the biggest first.
+    order.sort_by { a, b => if a.home != b.home { if a.home < b.home { .Less } else { .Greater } } else if a.size > b.size { .Less } else if a.size < b.size { .Greater } else if a.i < b.i { .Less } else { .Greater } }
+    let copies = Vec.with_capacity<f32>(n * COPY)
+    let sizes = Vec.with_capacity<f64>(n)
+    let bunches = Vec.new<Bunch>()
+    let homes = Vec.new<u64>()
+    for j in 0..n {
+        let o = order[j]
+        let q = o.i * 48
+        // The file has the three axes one after the other in rows of three, then the place.
+        for r in 0..3u64 { for k in 0..3u64 { copies.push((f32_at(at, q + (r * 3 + k) * 4) * scale).to_f32()) }; copies.push(f32_at(at, q + 36 + r * 4).to_f32()) }
+        copies.push(std.f32.from_bits(tone[o.i * 3].to_u32() | (tone[o.i * 3 + 1].to_u32() << 8) | (tone[o.i * 3 + 2].to_u32() << 16) | 0xFF000000))
+        copies.push(o.i.to_f32())
+        sizes.push(o.size)
+        let here = v3(f32_at(at, q + 36), f32_at(at, q + 40), f32_at(at, q + 44))
+        let l = bunches.len()
+        if l > 0 && homes[l - 1] == o.home {
+            let b = bunches[l - 1]
+            b.n += 1
+            b.most = std.num.max(b.most, o.size)
+            // The ball grows just so that it holds the new place too.
+            let mid = v3(b.ball[0], b.ball[1], b.ball[2])
+            let d = far(mid, here)
+            if d > b.ball[3] { let r = (d - b.ball[3]) / 2.0; let m = mid.add(here.sub(mid).scale(r / d)); b.ball = [m.x, m.y, m.z, b.ball[3] + r] }
+            bunches[l - 1] = b
+        } else { bunches.push(Bunch { from: j, n: 1, most: o.size, ball: [here.x, here.y, here.z, 0.0] }); homes.push(o.home) }
+    }
+    for i in 0..bunches.len() { let b = bunches[i]; b.ball[3] += b.most * 1.2; bunches[i] = b }
+
+    let corners = f.field("p")?.index(1)?.as_u64()? / 3
+    let buffers: [u32; 4] = [0; 4]
+    Gl.bind_array(0)
+    load_i16_to(columns16(p.bytes(span(f, "p")?, 2), 3, 4), mut buffers, 0)
+    let normals = columns8(p.bytes(span(f, "d")?, 1), 3, 4)
+    buffers[1] = new_buffer()
+    Gl.bind_buffer(ARRAY, buffers[1])
+    Gl.fill(ARRAY, size(normals.len()), normals, STATIC)
+    load_i16_to(columns16(p.bytes(span(f, "u")?, 2), 2, 2), mut buffers, 2)
+    let table: u32 = 0
+    if own {
+        let who = p.bytes(span(f, "who")?, 2)
+        let w = Vec.with_capacity<f32>(who.len() / 2)
+        for i in 0..who.len() / 2 { w.push(u16_at(who, 2 * i).to_f32()) }
+        buffers[3] = new_buffer()
+        Gl.bind_buffer(ARRAY, buffers[3])
+        Gl.fill_f32(ARRAY, size(w.len() * 4), w, STATIC)
+        let (lw, src) = (f.field("lw")?.as_u64()?, p.bytes(span(f, "light")?, 1))
+        let k = lw * n
+        let d = Vec.with_capacity<u8>(k * 4)
+        for i in 0..k { d.push(src[i]); d.push(src[k + i]); d.push(src[2 * k + i]); d.push(0) }
+        table = new_texture()
+        bind(15, FLAT, table)
+        Gl.storage(FLAT, 1, RGBA8, lw.to_i32(), n.to_i32())
+        Gl.part(FLAT, 0, 0, 0, lw.to_i32(), n.to_i32(), RGBA, U8, d)
+        options(FLAT, NEAREST, NEAREST, CLAMP)
+    }
+    let crowds = Vec.new<Crowd>()
+    for _i in 0..(if more.is_some() { 6u64 } else { 2 }) { crowds.push(Crowd { buffer: new_buffer(), meshes: Vec.new<Mesh>(), live: Vec.new<f32>(), n: 0 }) }
+    // Plants with fewer leaves have corners of their own.
+    let leaves = buffers
+    if more is .Some(m) { if green {
+        load_i16_to(columns16(thin[0].bytes(span(m, "p")?, 2), 3, 4), mut leaves, 0)
+        let d = columns8(thin[0].bytes(span(m, "d")?, 1), 3, 4)
+        leaves[1] = new_buffer()
+        Gl.bind_buffer(ARRAY, leaves[1])
+        Gl.fill(ARRAY, size(d.len()), d, STATIC)
+        load_i16_to(columns16(thin[0].bytes(span(m, "u")?, 2), 2, 2), mut leaves, 2)
+    } }
+    let more_groups = if more is .Some(m) { m.field("groups")? } else { std.json.Cursor.new("[]") }
+    let has_far = green
+    let uu = f.f64_or("uu", 1.0)?.to_f32()
+    let groups = f.field("groups")?
+    while groups.next_elem()? is .Some(g) {
+        let tex = g.opt_str("tex")?
+        let paint: [f32; 4] = color(g, "color")? ?? [1.0, 1.0, 1.0, 1.0]
+        let map = if tex is .Some(t) { shelf.get(files, t, true, REPEAT)? } else { 0 }
+        let bump = if tex is .Some(t) { if flag(g, "n")? && !green { shelf.get(files, "${t}_n", false, REPEAT)? } else { 0 } } else { 0 }
+        let stuff = stuffs.len()
+        stuffs.push(if green { Stuff { program: shaders.leaf()?, deep: shaders.deep("#define COPIES\n#define ALPHATEST\n")?, map, look: [uu, 0.8, 0.0, 0.6] } }
+            else { Stuff { program: shaders.stone(map != 0, bump != 0, own)?, deep: shaders.deep("#define COPIES\n")?, map, bump, table, paint, look: [uu, 0.88, 0.0, 0.7] } })
+        if g.field("far")?.index(0)?.index(1)?.as_u64()? > 0 { has_far = true }
+        for k in 0..2u64 {
+            let src = g.field(if k == 1 && !green { "far" } else { "near" })?
+            let (from, count) = (src.index(0)?.index(0)?.as_u64()?, src.index(0)?.index(1)?.as_u64()?)
+            if count == 0 { continue }
+            let long = src.index(1)?.as_bool()?
+            let array = copies_array(buffers, own, crowds[k].buffer)
+            Gl.bind_buffer(INDEX, new_buffer())
+            let b = p.bytes((from, count), if long { 4 } else { 2 })
+            Gl.fill(INDEX, size(b.len()), b, STATIC)
+            crowds[k].meshes.push(Mesh { array, stuff, from: 0, n: (if k == 1 && green { (count.to_f64() / 6.0 * 0.55).to_u64() * 6 } else { count }).to_i32(), wide: long })
+        }
+        let extra = more_groups.next_elem()?
+        if extra is .Some(m) {
+            let list = m.field("lists")?
+            let (index, from, n): (Vec<u32>, [u64; 4], [i32; 4]) = ([], [0; 4], [0; 4])
+            let kinds = numbers(list.index(1)?)?.len()
+            if kinds > 0 { more_lists(thin[0], list, mut index, mut from, mut n)? }
+            let wide = list.index(2)?.as_u64()? != 0
+            let all = new_buffer()
+            for k in 0..kinds {
+                let array = copies_array(if green { leaves } else { buffers }, own, crowds[2 + k].buffer)
+                Gl.bind_buffer(INDEX, all)
+                if k == 0 {
+                    if wide { Gl.fill_u32(INDEX, size(index.len() * 4), index, STATIC) } else { let s = Vec.with_capacity<u16>(index.len()); for x in index { s.push(x.to_u16()) }; Gl.fill_u16(INDEX, size(s.len() * 2), s, STATIC) }
+                }
+                crowds[2 + k].meshes.push(Mesh { array, stuff, from: from[k] * (if wide { 4 } else { 2 }), n: n[k], wide })
+            }
+            if m.opt_str("sheet")? is .Some(t) {
+                let picture = shelf.get(files, t, true, CLAMP)?
+                stuffs.push(Stuff { program: shaders.card()?, deep: shaders.deep("#define COPIES\n#define ALPHATEST\n#define CARD\n")?, map: picture, look: [1.0, 0.8, 0.0, 0.6] })
+                crowds[5].meshes.push(Mesh { array: card_array(numbers(m.field("about")?)?, crowds[5].buffer), stuff: stuffs.len() - 1, from: 0, n: 6, wide: false })
+            }
+        }
+    }
+    let _ = corners
+    Herd { big: own, green, has_far, thin: more.is_some(), size: sizes, copies, bunches, crowds }
+}
+/// How the corners of a thing and its copies are read.
+fn copies_array(buffers: [u32; 4], own: bool, copies: u32) -> u32 needs { Gl } {
+    let array = new_array()
+    Gl.bind_array(array)
+    Gl.bind_buffer(ARRAY, buffers[0])
+    attribute(0, 4, I16, true, 8, 0)
+    Gl.bind_buffer(ARRAY, buffers[1])
+    attribute(1, 4, I8, true, 4, 0)
+    Gl.bind_buffer(ARRAY, buffers[2])
+    attribute(2, 2, I16, false, 4, 0)
+    if own { Gl.bind_buffer(ARRAY, buffers[3]); attribute(10, 1, F32, false, 4, 0) }
+    each_copy(copies)
+    array
+}
+fn each_copy(copies: u32) needs { Gl } {
+    Gl.bind_buffer(ARRAY, copies)
+    for (i, m, kind, from) in [(6u32, 4i32, F32, 0u64), (7, 4, F32, 16), (8, 4, F32, 32), (9, 4, U8, 48), (11, 1, F32, 52)] { attribute(i, m, kind, kind == U8, COPY * 4, from); Gl.step_attribute(i, 1) }
+}
+/// The square for a plant's pictures. Its corners say which corner they are, where the plant's middle is, how far it reaches
+/// and how squarely its leaves face the sun.
+fn card_array(about: [f64], copies: u32) -> u32 needs { Gl } {
+    let v = Vec.new<f32>()
+    for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] { v.push(x); v.push(y); v.push(0.0); for k in 0..5u64 { v.push(about[k].to_f32()) } }
+    let array = new_array()
+    Gl.bind_array(array)
+    Gl.bind_buffer(ARRAY, new_buffer())
+    Gl.fill_f32(ARRAY, size(v.len() * 4), v, STATIC)
+    attribute(0, 3, F32, false, 32, 0)
+    attribute(1, 3, F32, false, 32, 12)
+    attribute(2, 2, F32, false, 32, 24)
+    let _ = load_index([0, 1, 2, 2, 1, 3], 4)
+    each_copy(copies)
+    array
+}
+fn load_i16_to(v: [i16], mut buffers: [u32; 4], i: u64) needs { Gl } { buffers[i] = new_buffer(); Gl.bind_buffer(ARRAY, buffers[i]); Gl.fill_i16(ARRAY, size(v.len() * 2), v, STATIC) }
+
+// ---- What to draw this frame ----------------------------------------------------------------------------------------------------
+
+/// Picks what is in view, or everything for the one time the big shadow map is drawn. `lit`: with the headlights on, what is
+/// near the truck is needed for their shadows too.
+pub fn Park.choose(mut p: Park, eye: Eye, all: bool, truck: heli.Vec3, lit: bool) needs { Gl } {
+    let look = eye.lens().mul(eye.view())
+    p.beat += 1
+    if !all && look.m == p.last.m { return }
+    p.last = look
+    let sight = Sight.of(look)
+    let zoom = eye.tall() / 0.42
+    // What is left out must not be larger than about a dot and a half of a fine screen, or three when it has to be fast.
+    let (thin, k) = (p.shapes < 2 && !all, zoom * (if p.shapes == 1 { 0.5 } else { 1.0 }))
+    let at = eye.at
+    for i in 0..p.squares.len() {
+        let b = p.squares[i].ball
+        if !all && !sight.sees(b, 0.0) && !(lit && near(b, truck)) { p.rate[i] = -1; continue }
+        let d = if all { 0.0 } else { std.num.max(0.0, far(v3(b[0], b[1], b[2]), at) - 0.7) * zoom }
+        if thin { let e = d / zoom * k; p.rate[i] = if e < 1.1 { 4 } else if e < 3.6 { 5 } else if e < 9.0 { 6 } else { 7 }; continue }
+        p.rate[i] = if d < 3.0 { 0 } else if d < 7.0 { 1 } else if d < 13.0 { 2 } else { 3 }
+    }
+    for i in 0..p.tiles.len() {
+        let t = p.tiles[i]
+        if !all && !sight.sees(t.ball, 0.0) && !(lit && near(t.ball, truck)) { p.show[i] = -1; continue }
+        let d = if all { 0.0 } else { std.num.max(0.0, far(v3(t.ball[0], t.ball[1], t.ball[2]), at) - t.ball[3]) * zoom }
+        if thin { let e = d / zoom * k; p.show[i] = if e < 0.5 { 4 } else if e < 2.4 { 5 } else if e < 6.0 { 6 } else if e < 13.0 { 7 } else { 8 }; continue }
+        p.show[i] = if d < 4.0 { 0 } else if d < 7.0 { 1 } else if d < 12.0 { 2 } else { 3 }
+    }
+    for h in mut p.herds { h.pick(sight, at, zoom, p.detail, if thin && h.thin { k } else { 0.0 }, all, truck, lit) }
+}
+fn near(b: [f64; 4], truck: heli.Vec3) -> bool { far(v3(b[0], b[1], b[2]), truck) - b[3] < 3.2 }
+/// `thin`: more than 0 if it is drawn with fewer triangles, and then how far away it is taken to be.
+fn Herd.pick(mut h: Herd, sight: Sight, at: heli.Vec3, zoom: f64, few: f64, thin: f64, all: bool, truck: heli.Vec3, lit: bool) needs { Gl } {
+    for c in mut h.crowds { c.live.clear() }
+    // Squares of how many times its own size a copy may be away.
+    let reach: [f64; 3] = if h.green { [6.0, 25.0, 80.0] } else { [36.0, 400.0, 3600.0] }
+    let off = if h.big { 2.6f64 } else if h.green { 2.2 } else { 1.6 }
+    for i in 0..h.bunches.len() {
+        let c = h.bunches[i]
+        if !all && !sight.sees(c.ball, 0.15) && !(lit && near(c.ball, truck)) { continue }
+        let d = if all { 0.0 } else { std.num.max(0.0, far(v3(c.ball[0], c.ball[1], c.ball[2]), at) - c.ball[3]) * zoom }
+        let least = d * 0.006 * few
+        if c.most < least { continue }
+        let k = c.n
+        while k > 0 && h.size[c.from + k - 1] < least { k -= 1 }
+        if k == 0 { continue }
+        if thin > 0.0 {
+            // Every copy chooses for itself.
+            for q in c.from..c.from + k {
+                let (o, s) = (q * COPY, h.size[q])
+                let (x, y, z) = (h.copies[o + 3].to_f64() - at.x, h.copies[o + 7].to_f64() - at.y, h.copies[o + 11].to_f64() - at.z)
+                let e = (x * x + y * y + z * z) * thin * thin / (s * s)
+                let l: u64 = if e < reach[0] { 2 } else if e < reach[1] { 3 } else if e < reach[2] { 4 } else { 5 }
+                add(mut h.crowds[l].live, h.copies.view_of()[o..o + COPY])
+            }
+            continue
+        }
+        let part = h.copies.view_of()[c.from * COPY..(c.from + k) * COPY]
+        { let l: u64 = if h.has_far && d > off { 1 } else { 0 }; add(mut h.crowds[l].live, part) }
+    }
+    for c in mut h.crowds { c.send() }
+}
+fn add(mut to: Vec<f32>, part: [f32]) { to.reserve(part.len()); for x in part { to.push(x) } }
+fn Crowd.send(mut c: Crowd) needs { Gl } {
+    c.n = c.live.len() / COPY
+    if c.n == 0 { return }
+    Gl.bind_buffer(ARRAY, c.buffer)
+    Gl.fill_f32(ARRAY, size(c.live.len() * 4), c.live, STREAM)
+}
+
+/// The pictures that all of a map's shaders read.
+fn Park.pictures(p: Park) needs { Gl } { bind(3, FLAT, p.light) }
+
+fn Stuff.use_it(s: Stuff, mut shaders: Shaders) needs { Gl } {
+    shaders.take(s.program)
+    let g = shaders.all.view_of()[s.program].paint
+    Gl.set_vec4(g, s.paint[0], s.paint[1], s.paint[2], s.paint[3])
+    Gl.set_vec4(shaders.all[s.program].look, s.look[0], s.look[1], s.look[2], s.look[3])
+    if s.map != 0 { bind(0, FLAT, s.map) }
+    if s.bump != 0 { bind(1, FLAT, s.bump) }
+    if s.table != 0 { bind(2, FLAT, s.table) }
+    if s.front { Gl.enable(CULLING) } else { Gl.disable(CULLING) }
+}
+fn Tile.model(t: Tile, span: f64) -> [f32; 16] {
+    let s = span.to_f32()
+    [s, 0.0, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 0.0, s, 0.0, t.at[0].to_f32(), t.at[1].to_f32(), t.at[2].to_f32(), 1.0]
+}
+
+fn Tile.draw(t: Tile, k: u64, mut shaders: Shaders) needs { Gl } {
+    if t.n[k] == 0 { return }
+    Gl.draw_indexed(TRIANGLES, t.n[k], if t.wide { U32 } else { U16 }, size(t.from[k] * (if t.wide { 4 } else { 2 })))
+    shaders.count(t.n[k], 1)
+}
+
+/// Everything solid, the nearest ground first.
+pub fn Park.draw(p: Park, mut shaders: Shaders, at: heli.Vec3) needs { Gl } {
+    Gl.cull(BACK)
+    p.pictures()
+    let now: u64 = std.u64.MAX
+    for i in 0..p.tiles.len() {
+        let t = p.tiles[i]
+        let s = p.stuffs[t.stuff]
+        if p.show[i] < 0 || s.clear { continue }
+        if now != t.stuff {
+            s.use_it(mut shaders)
+            if shaders.by.lookup("land true") is .Some(r) { if r == s.program { p.earth() } }
+            now = t.stuff
+        }
+        Gl.set_matrix(shaders.all[s.program].model, 1, 0, t.model(p.span))
+        Gl.bind_array(t.array)
+        t.draw(p.show[i].to_u64(), mut shaders)
+    }
+    for h in p.herds {
+        for crowd in h.crowds {
+            if crowd.n == 0 { continue }
+            for m in crowd.meshes {
+                p.stuffs[m.stuff].use_it(mut shaders)
+                if h.green { Gl.enable(COVERAGE) }
+                Gl.bind_array(m.array)
+                Gl.draw_copies(TRIANGLES, m.n, if m.wide { U32 } else { U16 }, size(m.from), crowd.n.to_i32())
+                shaders.count(m.n, crowd.n)
+                if h.green { Gl.disable(COVERAGE) }
+            }
+        }
+    }
+    p.stuffs[p.ground].use_it(mut shaders)
+    p.earth()
+    let order = Vec.new<(f64, u64)>()
+    for i in 0..p.squares.len() { if p.rate[i] >= 0 { let b = p.squares[i].ball; order.push((far(v3(b[0], b[1], b[2]), at), i)) } }
+    order.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let lies: u64 = 99
+    for o in order {
+        let q = p.squares[o.1]
+        let r = p.rate[o.1].to_u64()
+        if r != lies { lies = r; Gl.set_matrix(shaders.all[p.stuffs[p.ground].program].model, 1, 0, lying(r)) }
+        Gl.bind_array(q.array)
+        Gl.draw_indexed(TRIANGLES, q.n[r], U16, size(q.from[r] * 2))
+        shaders.count(q.n[r], 1)
+    }
+    Gl.disable(CULLING)
+}
+/// Ground with fewer triangles lies a bit lower, by as much as it may be wrong, so that it never comes through what lies on it.
+fn lying(rate: u64) -> [f32; 16] { let m = Mat.unit().gpu(); m[13] = match rate { 4 => -0.0015f32, 5 => -0.005, 6 => -0.016, 7 => -0.05, _ => 0.0 }; m }
+/// What only the ground reads: what covers it, which way it faces and what it is made of.
+fn Park.earth(p: Park) needs { Gl } {
+    bind(0, LAYERS, p.maps)
+    bind(1, LAYERS, p.soils)
+    bind(2, FLAT, p.normals)
+}
+/// What you can see through, after everything else.
+pub fn Park.draw_clear(p: Park, mut shaders: Shaders) needs { Gl } {
+    for i in 0..p.tiles.len() {
+        let t = p.tiles[i]
+        let s = p.stuffs[t.stuff]
+        if p.show[i] < 0 || !s.clear { continue }
+        s.use_it(mut shaders)
+        Gl.set_matrix(shaders.all[s.program].model, 1, 0, t.model(p.span))
+        Gl.bind_array(t.array)
+        t.draw(p.show[i].to_u64(), mut shaders)
+    }
+}
+pub fn Park.draw_sky(p: Park, mut shaders: Shaders, back: Mat, empty: u32) needs { Gl } {
+    if p.sky == 0 { return }
+    shaders.take(p.sky_shader)
+    bind(0, FLAT, p.sky)
+    let g: view Program = shaders.all.view_of()[p.sky_shader]
+    Gl.set_matrix(g.at("unproject"), 1, 0, back.gpu())
+    Gl.set_vec4(g.look, p.world.sky.to_f32(), 0.0, 0.0, 0.0)
+    Gl.bind_array(empty)
+    Gl.draw(TRIANGLES, 0, 3)
+}
+/// Everything that throws a shadow, as a lamp sees it.
+pub fn Park.draw_deep(p: Park, mut shaders: Shaders, light: Mat) needs { Gl } {
+    let sight = Sight.of(light)
+    let m = light.gpu()
+    let was: u64 = std.u64.MAX
+    for i in 0..p.squares.len() {
+        if p.rate[i] < 0 || !sight.sees(p.squares[i].ball, 0.0) { continue }
+        let s = p.stuffs[p.ground]
+        if was != 0 { s.use_deep(mut shaders, m); Gl.set_matrix(shaders.all[s.deep].model, 1, 0, Mat.unit().gpu()); was = 0 }
+        let r = p.rate[i].to_u64()
+        Gl.bind_array(p.squares[i].array)
+        Gl.draw_indexed(TRIANGLES, p.squares[i].n[r], U16, size(p.squares[i].from[r] * 2))
+        shaders.count(p.squares[i].n[r], 1)
+    }
+    for i in 0..p.tiles.len() {
+        let t = p.tiles[i]
+        let s = p.stuffs[t.stuff]
+        if p.show[i] < 0 || !s.casts || !sight.sees(t.ball, 0.0) { continue }
+        if was != t.stuff { s.use_deep(mut shaders, m); was = t.stuff }
+        Gl.set_matrix(shaders.all[s.deep].model, 1, 0, t.model(p.span))
+        Gl.bind_array(t.array)
+        t.draw(p.show[i].to_u64(), mut shaders)
+    }
+    for h in p.herds { for crowd in h.crowds {
+        if crowd.n == 0 { continue }
+        for q in crowd.meshes {
+            p.stuffs[q.stuff].use_deep(mut shaders, m)
+            Gl.bind_array(q.array)
+            Gl.draw_copies(TRIANGLES, q.n, if q.wide { U32 } else { U16 }, size(q.from), crowd.n.to_i32())
+            shaders.count(q.n, crowd.n)
+        }
+    } }
+    Gl.cull(BACK)
+}
+/// Things you see from the front only throw the shadow of their back, so that they never shade themselves.
+fn Stuff.use_deep(s: Stuff, mut shaders: Shaders, light: [f32; 16]) needs { Gl } {
+    shaders.take(s.deep)
+    Gl.set_matrix(shaders.all[s.deep].inverse, 1, 0, light)
+    Gl.set_vec4(shaders.all[s.deep].look, s.look[0], 0.0, 0.0, 0.0)
+    if s.map != 0 { bind(0, FLAT, s.map) }
+    if s.front { Gl.enable(CULLING); Gl.cull(FRONT) } else { Gl.disable(CULLING) }
+}
+/// The light of the place, for the truck.
+pub fn Park.bright_at(p: Park, at: heli.Vec3) -> f64 { bounded(p.land.bright(at.x, at.z), 0.5, 1.3) }

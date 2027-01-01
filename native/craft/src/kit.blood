@@ -1,0 +1,457 @@
+/// What all vehicles are made of: colours, shapes that join into few draw calls, and the shells of the bodies.
+/// Millimetres: x right, y up from level ground, z to the rear, from under the balance point.
+namespace craft
+
+/// A colour as 0xrrggbb to light, as shaders reckon with it.
+fn light(c: u32) -> [f64; 3] { [channel((c >> 16) & 255), channel((c >> 8) & 255), channel(c & 255)] }
+fn channel(c: u32) -> f64 {
+    let v = c.to_f64() / 255.0
+    if v < 0.04045 { v * 0.0773993808 } else { pow(v * 0.9478672986 + 0.0521327014, 2.4) }
+}
+/// Half as bright, rounded to whole steps.
+fn dimmed(c: u32) -> u32 {
+    let o: u32 = 0
+    for v in light(c) {
+        let h = v * 0.5
+        o = o * 256 + floor((if h < 0.0031308 { h * 12.92 } else { 1.055 * pow(h, 0.41666) - 0.055 }) * 255.0 + 0.5).to_u32()
+    }
+    o
+}
+/// What a shape is made of. Shapes of plain materials join into one mesh, which keeps colour, roughness and metal at every corner.
+@derive(Copy)
+enum Mat { Plain { rgb: [f64; 3], surf: [f64; 2] }, Coat { id: u64, map: bool } }
+fn plain(c: u32, rough: f64 = 0.6, metal: f64 = 0.0) -> Mat { .Plain { rgb: light(c), surf: [rough, metal] } }
+
+/// Points and triangles to a shape whose edges stay sharp where faces meet at more than about 40 degrees.
+fn creased(pos: [f32], idx: [u32], sharp: f64 = 0.77) -> Geo {
+    let (nt, nv) = (idx.len() / 3, pos.len() / 3)
+    let (faces, size) = (Vec.with_capacity<[f64; 3]>(nt), Vec.with_capacity<f64>(nt))
+    let start = Vec.filled<u64>(nv + 1, 0)
+    for t in 0..nt {
+        let a = at3(pos, idx[t * 3].to_u64())
+        let n = cross(less(at3(pos, idx[t * 3 + 1].to_u64()), a), less(at3(pos, idx[t * 3 + 2].to_u64()), a))
+        for k in 0..3u64 {
+            n[k] = n[k].to_f32().to_f64()
+            start[idx[t * 3 + k].to_u64() + 1] += 1
+        }
+        faces.push(n)
+        size.push(long(n).to_f32().to_f64())
+    }
+    for i in 0..nv { start[i + 1] += start[i] }
+    let (list, at) = (Vec.filled<u64>(idx.len(), 0), start.clone())
+    for i in 0..idx.len() {
+        let v = idx[i].to_u64()
+        list[at[v]] = i / 3
+        at[v] += 1
+    }
+    let g = Geo.new(idx.len())
+    for t in 0..nt {
+        if size[t] <= 1e-5 { continue }
+        for k in 0..3u64 {
+            let v = idx[t * 3 + k].to_u64()
+            let s: [f64; 3] = [0.0; 3]
+            for i in start[v]..start[v + 1] {
+                let f = list[i]
+                if size[f] > 1e-5 && dot(faces[f], faces[t]) > sharp * size[f] * size[t] { s = plus(s, faces[f]) }
+            }
+            let l = long(s)
+            if l == 0.0 { l = 1.0 }
+            g.corner(at3(pos, v), [s[0] / l, s[1] / l, s[2] / l])
+        }
+    }
+    g
+}
+/// The same for a closed shape, whose triangles are turned to face outwards first.
+fn solid(pos: [f32], move idx: Vec<u32>, sharp: f64 = 0.77) -> Geo {
+    let (q, v): (Vec<u32>, f64) = (idx, 0.0)
+    for t in 0..q.len() / 3 { v += dot(at3(pos, q[t * 3].to_u64()), cross(at3(pos, q[t * 3 + 1].to_u64()), at3(pos, q[t * 3 + 2].to_u64()))) }
+    if v < 0.0 { for t in 0..q.len() / 3 {
+         let a = q[t * 3]
+         q[t * 3] = q[t * 3 + 1]
+         q[t * 3 + 1] = a
+     } }
+    creased(pos, q, sharp)
+}
+fn six(mut idx: Vec<u32>, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) { for i in [a, b, c, d, e, f] { idx.push(i.to_u32()) } }
+
+/// A place that has no third measure.
+const OPEN: f64 = 1e300
+struct Sheet { t: f64 = 0.9, core: [f64; 3] = [0.0, 50.0, OPEN], sharp: f64 = 0.77 }
+/// A sheet with thickness, from a grid of points f(i, j). It gets thicker on the side of `core`.
+fn sheet(nu: u64, nv: u64, f: (f64, f64) -> [f64; 3], how: Sheet = Sheet {}) -> Geo {
+    let w = nv + 1
+    let n = (nu + 1) * w
+    let (p, idx) = (Vec.with_capacity<f32>(n * 6), Vec.new<u32>())
+    let sides = Vec.filled<f32>(n * 3, 0.0)
+    let facing: f64 = 0.0
+    for i in 0..=nu { for j in 0..=nv { for v in f(i.to_f64(), j.to_f64()) { p.push(v.to_f32()) } } }
+    for i in 0..nu { for j in 0..nv { for q in [[i * w + j, (i + 1) * w + j, i * w + j + 1], [(i + 1) * w + j, (i + 1) * w + j + 1, i * w + j + 1]] {
+        let a = at3(p, q[0])
+        let s = cross(less(at3(p, q[1]), a), less(at3(p, q[2]), a))
+        for k in q { put3(mut sides, k, plus(at3(sides, k), s)) }
+        facing += s[0] * (a[0] - how.core[0]) + s[1] * (a[1] - how.core[1]) + (if how.core[2] < OPEN { s[2] * (a[2] - how.core[2]) } else { 0.0 })
+        six(mut idx, q[0], q[1], q[2], q[0] + n, q[2] + n, q[1] + n)
+    } } }
+    let s = if facing > 0.0 { -how.t } else { how.t }
+    for i in 0..n {
+        let l = long(at3(sides, i))
+        if l < 1e-9 {
+            let from = at3(sides, if i % w != 0 { i - 1 } else { i })
+            put3(mut sides, i, from)
+            l = long(from)
+            if l == 0.0 { l = 1.0 }
+        }
+        for k in 0..3u64 { p.push((p[i * 3 + k].to_f64() + (sides[i * 3 + k].to_f64() / l) * s).to_f32()) }
+    }
+    let rim = Vec.new<[u64; 2]>()
+    for i in 0..nu {
+        rim.push([(i + 1) * w, i * w])
+        rim.push([i * w + nv, (i + 1) * w + nv])
+    }
+    for j in 0..nv {
+        rim.push([j, j + 1])
+        rim.push([nu * w + j + 1, nu * w + j])
+    }
+    for e in rim { six(mut idx, e[0], e[1], e[0] + n, e[1], e[1] + n, e[0] + n) }
+    solid(p, move idx, how.sharp)
+}
+
+/// A flat outline [u, v] with holes, put in place by `at(u, v)` and given a thickness.
+fn plate(outline: [[f64; 2]], holes: [Vec<[f64; 2]>], at: (f64, f64) -> [f64; 3], t: f64 = 1.0) -> Geo {
+    let (c, h) = ([q for q in outline], [q.clone() for q in holes])
+    if clockwise(c) { c.reverse() }
+    for i in 0..h.len() { if !clockwise(h[i]) { h[i].reverse() } }
+    let tri = triangulate(mut c, mut h)
+    let all: Vec<Vec<[f64; 2]>> = [c]
+    for q in h { all.push(q.clone()) }
+    let a = at(0.0, 0.0)
+    let side = scaled(unit(cross(less(at(1.0, 0.0), a), less(at(0.0, 1.0), a))), t)
+    let (p, back, idx) = (Vec.new<f32>(), Vec.new<f32>(), Vec.new<u32>())
+    for list in all { for q in list {
+         let w = at(q[0], q[1])
+         for k in 0..3u64 {
+             p.push(w[k].to_f32())
+             back.push((w[k] + side[k]).to_f32())
+         }
+     } }
+    let n = p.len() / 3
+    for v in back { p.push(v) }
+    for i in 0..tri.len() / 3 {
+        let (a, b, d) = (tri[i * 3].to_u64(), tri[i * 3 + 1].to_u64(), tri[i * 3 + 2].to_u64())
+        six(mut idx, a + n, b + n, d + n, a, d, b)
+    }
+    let o: u64 = 0
+    for q in all {
+        for i in 0..q.len() {
+            let (a, b) = (o + i, o + (i + 1) % q.len())
+            six(mut idx, a, b, b + n, a, b + n, a + n)
+        }
+        o += q.len()
+    }
+    solid(p, move idx)
+}
+
+/// An outline with round corners.
+fn rounded(points: [[f64; 2]], r: f64 = 0.0, n: u64 = 4) -> Vec<[f64; 2]> {
+    let out = Vec.new<[f64; 2]>()
+    let m = points.len()
+    for i in 0..m {
+        let (p, a, b) = (points[i], points[(i + m - 1) % m], points[(i + 1) % m])
+        let (la, lb) = (hypot(a[0] - p[0], a[1] - p[1]), hypot(b[0] - p[0], b[1] - p[1]))
+        let k = min(r, min(la * 0.49, lb * 0.49))
+        if k < 0.01 {
+            out.push(p)
+            continue
+        }
+        bend(mut out, p, a, b, k / la, k / lb, n)
+    }
+    out
+}
+/// A round corner at `p`, from its share `ka` of the way to `a` to `kb` of the way to `b`.
+fn bend(mut out: Vec<[f64; 2]>, p: [f64; 2], a: [f64; 2], b: [f64; 2], ka: f64, kb: f64, n: u64) {
+    let (s, e): ([f64; 2], [f64; 2]) = ([p[0] + (a[0] - p[0]) * ka, p[1] + (a[1] - p[1]) * ka], [p[0] + (b[0] - p[0]) * kb, p[1] + (b[1] - p[1]) * kb])
+    for j in 0..=n {
+        let t = j.to_f64() / n.to_f64()
+        let u = 1.0 - t
+        out.push([u * u * s[0] + 2.0 * u * t * p[0] + t * t * e[0], u * u * s[1] + 2.0 * u * t * p[1] + t * t * e[1]])
+    }
+}
+
+/// A wheel opening: its middle, how far it reaches along and up, and how square it is.
+@derive(Copy)
+struct Arch { z: f64, y: f64, rz: f64, ry: f64, p: f64 }
+/// The height of a wheel opening above z.
+fn Arch.top(a: Arch, z: f64) -> f64 {
+    let q = abs(z - a.z) / a.rz
+    if q >= 1.0 { -OPEN } else { a.y + a.ry * pow(1.0 - pow(q, a.p), 1.0 / a.p) }
+}
+/// Places in order, each one once.
+fn ordered(list: [f64]) -> Vec<f64> {
+    let q = [v for v in list]
+    q.sort_by { a, b => a.cmp(b) }
+    let o = Vec.new<f64>()
+    for v in q { if o.len() == 0 || o[o.len() - 1] != v { o.push(v) } }
+    o
+}
+/// Places along the truck to cut a panel, closer together at the wheel openings.
+fn cuts(z0: f64, z1: f64, arches: [Arch], step: f64 = 4.0) -> Vec<f64> {
+    let s: Vec<f64> = [z0, z1]
+    let z = z0 + step
+    while z < z1 - step / 3.0 {
+        let free = true
+        for a in arches { if abs(z - a.z) < a.rz + 1.0 { free = false } }
+        if free { s.push(z) }
+        z += step
+    }
+    for a in arches { for i in steps(27) {
+         let z = a.z - cos((i / 26.0) * PI) * a.rz * 0.99999
+         if z > z0 && z < z1 { s.push(z) }
+     } }
+    ordered(s)
+}
+
+struct Skin { across: bool = false, t: f64 = 0.9, core: [f64; 3] = [0.0, 50.0, OPEN] }
+/// Skin of a body. `line(z)` gives the half outline [x, y, radius] from the sill up; it is cut off at the wheel openings.
+/// across: goes over the middle to the other side.
+fn skin(zs: [f64], line: f64 -> Vec<[f64; 3]>, arches: [Arch], how: Skin = Skin {}) -> Vec<Geo> {
+    let rows = Vec.new<Vec<[f64; 2]>>()
+    for z in zs {
+        let raw = line(z)
+        let pts = Vec.new<[f64; 2]>()
+        for i in 0..raw.len() {
+            let p: [f64; 2] = [raw[i][0], raw[i][1]]
+            let more = i + 1 < raw.len()
+            let b: [f64; 2] = if more { [raw[i + 1][0], raw[i + 1][1]] } else { p }
+            if i > 0 && more && raw[i][2] > 0.0 {
+                let a: [f64; 2] = [raw[i - 1][0], raw[i - 1][1]]
+                let (la, lb) = (hypot(a[0] - p[0], a[1] - p[1]), hypot(b[0] - p[0], b[1] - p[1]))
+                let k = min(raw[i][2], min(la * 0.48, lb * 0.48))
+                bend(mut pts, p, a, b, k / la, k / lb, 4)
+            } else { pts.push(p) }
+            if more && i < 2 { pts.push([(p[0] + b[0]) / 2.0, (p[1] + b[1]) / 2.0]) }
+        }
+        let cut = -OPEN
+        for a in arches { cut = max(cut, a.top(z)) }
+        if cut > pts[0][1] {
+            let i: u64 = 0
+            while i + 1 < pts.len() && pts[i + 1][1] < cut { i += 1 }
+            let (a, b) = (pts[i], pts[if i + 1 < pts.len() { i + 1 } else { i }])
+            let t = if b[1] > a[1] { clamp((cut - a[1]) / (b[1] - a[1]), 0.0, 1.0) } else { 0.0 }
+            for j in 0..=i { pts[j] = [mix(a[0], b[0], t), min(cut, b[1])] }
+        }
+        rows.push(pts)
+    }
+    let (n, last) = (rows[0].len(), zs.len() - 1)
+    if how.across { return [sheet(last, 2 * n - 2, { i, j => across(rows[i.to_u64()], j.to_u64(), zs[i.to_u64()]) }, t: how.t, core: how.core)] }
+    let o = Vec.new<Geo>()
+    for s in SIDES { o.push(sheet(last, n - 1, { i, j => [s * rows[i.to_u64()][j.to_u64()][0], rows[i.to_u64()][j.to_u64()][1], zs[i.to_u64()]] }, t: how.t, core: how.core)) }
+    o
+}
+fn across(row: [[f64; 2]], j: u64, z: f64) -> [f64; 3] {
+    let n = row.len()
+    if j < n { [-row[j][0], row[j][1], z] } else {
+        let q = row[2 * n - 2 - j]
+        [q[0], q[1], z]
+    }
+}
+const SIDES: [f64; 2] = [-1.0, 1.0]
+
+/// A place on the edge of a wheel opening, `out` beyond it: w runs from the front (0) to the back (1).
+fn Arch.edge(a: Arch, w: f64, out: f64) -> f64 {
+    let c = cos(w * PI)
+    a.z - sign(c) * pow(abs(c), 2.0 / a.p) * (a.rz + out)
+}
+/// Where a wheel opening runs from the front (0) to the back (1), kept inside z0..z1 of the body.
+fn Arch.along(a: Arch, w: f64, z0: f64, z1: f64) -> f64 {
+    let (from, to): (f64, f64) = (0.0, 1.0)
+    while from < 0.5 && a.edge(from, 0.0) < z0 { from += 0.005 }
+    while to > 0.5 && a.edge(to, 0.0) > z1 { to -= 0.005 }
+    min(to, max(from, w))
+}
+struct Flare { from: f64 = 0.0, to: f64 = 1.0, floor: f64 = -1e300, z0: f64 = -999.0, z1: f64 = 999.0 }
+/// A strip along a wheel opening. profile: [out of the opening, out of the body] pairs. half(y, z): half width of the body there.
+fn flare(a: Arch, half: (f64, f64) -> f64, profile: [[f64; 2]], s: f64, how: Flare = Flare {}) -> Geo {
+    let (from, to) = (a.along(how.from, how.z0, how.z1), a.along(how.to, how.z0, how.z1))
+    sheet(30, profile.len() - 1, { i, j => a.strip(mix(from, to, i / 30.0), profile[j.to_u64()], half, s, how) }, core: [0.0, a.y, a.z])
+}
+fn Arch.strip(a: Arch, w: f64, q: [f64; 2], half: (f64, f64) -> f64, s: f64, how: Flare) -> [f64; 3] {
+    let z = min(how.z1, max(how.z0, a.edge(w, q[0])))
+    let y = max(how.floor, a.y + pow(sin(w * PI), 2.0 / a.p) * (a.ry + q[0]))
+    [s * (half(y, z) + q[1]), y, z]
+}
+/// The dark inside of a wheel opening, from x0 out to the skin.
+fn liner(a: Arch, half: (f64, f64) -> f64, x0: f64, s: f64, how: Flare = Flare {}) -> Geo {
+    let floor = if how.floor > -OPEN { how.floor } else { 40.0 }
+    let (from, to) = (a.along(0.02, how.z0, how.z1), a.along(0.98, how.z0, how.z1))
+    sheet(26, 1, { i, j =>
+        let q = a.strip(mix(from, to, i / 26.0), [0.6, -1.0], half, 1.0, Flare { floor: floor, z0: how.z0, z1: how.z1 })
+        [s * (if j > 0.0 { max(x0 + 1.0, q[0]) } else { x0 }), q[1], q[2]]
+    }, t: 0.7, core: [0.0, 200.0, a.z])
+}
+
+struct Dome { drop: f64 = 4.0, edge: f64 = 0.16, crown: f64 = 1.0 }
+fn fall(q: f64, edge: f64) -> f64 {
+    let k = max(0.0, (abs(q) - (1.0 - edge)) / edge)
+    1.0 - sqrt(max(0.0, 1.0 - k * k))
+}
+/// A roof: flat-topped, falling off at the rims. half: half width.
+fn dome(z0: f64, z1: f64, half: f64, y: f64, how: Dome = Dome {}) -> Geo {
+    let at: [f64; 15] = [-1.0, -0.985, -0.96, -0.92, -0.86, -0.6, -0.3, 0.0, 0.3, 0.6, 0.86, 0.92, 0.96, 0.985, 1.0]
+    sheet(14, 14, { i, j =>
+        let (u, w) = (at[j.to_u64()], at[i.to_u64()])
+        let k = min(1.0, hypot(fall(u, how.edge), fall(w, how.edge)))
+        [u * half, y + how.crown * (1.0 - u * u) - how.drop * k, mix(z0, z1, (w + 1.0) / 2.0)]
+    }, core: [0.0, y - 40.0, OPEN])
+}
+
+/// Smooth shading except over sharp edges, for shapes made by pushing out or turning an outline.
+fn soften(move g: Geo) -> Geo {
+    let ids = Map.new<u64, u32>()
+    let (pos, idx) = (Vec.new<f32>(), Vec.with_capacity<u32>(g.count()))
+    for i in 0..g.count() {
+        let key: u64 = 0
+        for v in at3(g.p, i) { key = key * 2097152 + (floor(v * 500.0 + 0.5) + 1048576.0).to_u64() }
+        let id = if ids.contains(key) { ids.get(key) ?? 0 } else {
+            let v = (pos.len() / 3).to_u32()
+            ids.insert(key, v)
+            for k in 0..3u64 { pos.push(g.p[i * 3 + k]) }
+            v
+        }
+        idx.push(id)
+    }
+    creased(pos, idx)
+}
+
+fn more(mut a: Vec<f32>, b: [f32]) { for v in b { a.push(v) } }
+/// Shapes of one material, joined.
+struct Bin { coat: u64, mixed: bool, map: bool, s: Shape }
+@derive(Copy)
+struct Piece { shape: u64, coat: u64, casts: bool, x: f64 }
+/// Collects shapes and joins those of one material, so a detailed part costs one draw call.
+struct Part { group: i64, mix: u64, bins: Vec<Bin> }
+fn Part.on(mut m: Model, up: i64, k: Kit) -> Part { Part { group: m.joint(up).to_i64(), mix: k.mix, bins: Vec.new<Bin>() } }
+fn Part.apart(k: Kit) -> Part { Part { group: -1, mix: k.mix, bins: Vec.new<Bin>() } }
+fn Part.add(mut p: Part, move geo: Geo, mat: Mat, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0) {
+    let g = geo.loose()
+    if x != 0.0 || y != 0.0 || z != 0.0 { g = g.by(moved(x, y, z)) }
+    let (coat, mixed, map) = match mat { .Plain { rgb, surf } => (p.mix, true, false), .Coat { id, map } => (id, false, map) }
+    let b: u64 = 0
+    while b < p.bins.len() && p.bins[b].coat != coat { b += 1 }
+    if b == p.bins.len() { p.bins.push(Bin { coat, mixed, map, s: Shape { p: [], n: [], uv: [], color: [], surf: [], link: [], idx: [] } }) }
+    let n = g.count()
+    more(mut p.bins[b].s.p, g.p)
+    more(mut p.bins[b].s.n, g.n)
+    if map { if g.uv.len() > 0 { more(mut p.bins[b].s.uv, g.uv) } else { for i in 0..n * 2 { p.bins[b].s.uv.push(0.0) } } }
+    if mat is .Plain { rgb, surf } {
+        if g.c.len() > 0 { more(mut p.bins[b].s.color, g.c) } else {
+            let c = [rgb[0].to_f32(), rgb[1].to_f32(), rgb[2].to_f32()]
+            for i in 0..n { for v in c { p.bins[b].s.color.push(v) } }
+        }
+        let (r, m) = (surf[0].to_f32(), surf[1].to_f32())
+        for i in 0..n {
+            p.bins[b].s.surf.push(r)
+            p.bins[b].s.surf.push(m)
+        }
+    }
+}
+fn Part.all(mut p: Part, list: [Geo], mat: Mat) { for g in list { p.add(g.clone(), mat) } }
+fn Part.put(mut p: Part, move geo: Geo, mat: Mat, m: Mat4) { p.add(geo.loose().by(m), mat) }
+fn Part.box(mut p: Part, w: f64, h: f64, d: f64, mat: Mat, x: f64, y: f64, z: f64, rx: f64 = 0.0, ry: f64 = 0.0, rz: f64 = 0.0) {
+    let g = box_geo(w, h, d)
+    if rx != 0.0 || ry != 0.0 || rz != 0.0 { g = g.by(turned(rx, ry, rz)) }
+    p.add(g, mat, x, y, z)
+}
+/// A box with soft edges.
+fn Part.block(mut p: Part, w: f64, h: f64, d: f64, r: f64, mat: Mat, x: f64, y: f64, z: f64, rx: f64 = 0.0, ry: f64 = 0.0, rz: f64 = 0.0) {
+    let s = rounded([[-w / 2.0 + r, -h / 2.0 + r], [w / 2.0 - r, -h / 2.0 + r], [w / 2.0 - r, h / 2.0 - r], [-w / 2.0 + r, h / 2.0 - r]], r, 2)
+    p.add(extrude(s, depth: d - 2.0 * r, size: r, thick: r, layers: 2).by(moved(0.0, 0.0, -d / 2.0 + r)).by(turned(rx, ry, rz)), mat, x, y, z)
+}
+/// A round bar from a to b, with radius r at a.
+fn Part.rod(mut p: Part, a: [f64; 3], b: [f64; 3], r: f64, mat: Mat, r2: f64 = -1.0, n: u64 = 12) {
+    let d = less(b, a)
+    let l = long(d)
+    p.add(cylinder(if r2 < 0.0 { r } else { r2 }, r, l, n).by(moved(0.0, l / 2.0, 0.0)).by(compose([0.0, 0.0, 0.0], from_up(unit(d)), ONES)), mat, a[0], a[1], a[2])
+}
+@derive(Copy, Eq)
+enum Axis { X, Y, Z }
+/// A round, flat thing facing along an axis.
+fn Part.disc(mut p: Part, r: f64, h: f64, mat: Mat, x: f64, y: f64, z: f64, axis: Axis = .Z, n: u64 = 16, r2: f64 = -1.0) {
+    let g = cylinder(r, if r2 < 0.0 { r } else { r2 }, h, n)
+    if axis == .Z { g = g.by(turn_x(-PI / 2.0)) }
+    if axis == .X { g = g.by(turn_z(-PI / 2.0)) }
+    p.add(g, mat, x, y, z)
+}
+fn Part.ball(mut p: Part, r: f64, mat: Mat, x: f64, y: f64, z: f64, sx: f64 = 1.0, sy: f64 = 1.0, sz: f64 = 1.0, n: u64 = 14) { p.add(sphere(r, n, floor(n.to_f64() * 0.65 + 0.5).to_u64()).by(stretched(sx, sy, sz)), mat, x, y, z) }
+/// A bent tube with round joints.
+fn Part.tube(mut p: Part, points: [[f64; 3]], r: f64, mat: Mat, n: u64 = 12) {
+    for i in 0..points.len() - 1 {
+        let q = points[i + 1]
+        p.rod(points[i], q, r, mat, r, n)
+        p.add(sphere(r, 10, 8), mat, q[0], q[1], q[2])
+    }
+    p.add(sphere(r, 10, 8), mat, points[0][0], points[0][1], points[0][2])
+}
+fn Part.wire(mut p: Part, points: [[f64; 3]], r: f64, mat: Mat, n: u64 = 28, m: u64 = 6) { p.add(tube_geo(n, r, m, { t => through(points, t) }), mat) }
+/// A side outline [z, y] pushed out to a width, with rounded edges. `half(y, z)` sets the width there.
+fn Part.side(mut p: Part, outline: [[f64; 2]], half: (f64, f64) -> f64, mat: Mat, round: f64 = 1.6) {
+    let g = extrude(outline, depth: 2.0 - round / 20.0, thick: round / 40.0, size: round, back: -round, layers: 3)
+    for i in 0..g.count() {
+        let q = at3(g.p, i)
+        put3(mut g.p, i, [clamp(q[2] - 1.0 + round / 40.0, -1.0, 1.0) * half(q[1], q[0]), q[1], q[0]])
+    }
+    p.add(soften(flip(g)), mat)
+}
+/// Moves all that is in it so far.
+fn Part.raise(mut p: Part, y: f64) {
+    for i in 0..p.bins.len() { for k in 0..p.bins[i].s.p.len() / 3 {
+        put3(mut p.bins[i].s.p, k, plus(at3(p.bins[i].s.p, k), [0.0, y, 0.0]))
+        put3(mut p.bins[i].s.n, k, unit(at3(p.bins[i].s.n, k)))
+    } }
+}
+/// One mesh for each material.
+fn Part.pieces(move p: Part, mut m: Model) -> Vec<Piece> {
+    let o = Vec.new<Piece>()
+    for b in move p.bins {
+        m.shapes.push(b.s)
+        o.push(Piece { shape: m.shapes.len() - 1, coat: b.coat, casts: !m.coats[b.coat].clear, x: 0.0 })
+    }
+    o
+}
+fn Part.build(move p: Part, mut m: Model) {
+    let up = p.group.to_u64()
+    for q in p.pieces(mut m) { m.part(up, q.shape, q.coat, q.casts) }
+}
+
+// ---- Materials
+/// How a vehicle looks and what is on it, with every choice made.
+pub struct Look {
+    paint: u32 = 0x7f9b79, roof: u32 = 0xece6d8, trim: u32 = 0x17181a, rims: str = "heat", tyres: str = "mud", finish: str = "satin", weights: str = "none", size: str = "standard", width: str = "standard", lift: str = "none"
+    rack: bool = false, lightbar: bool = false, spare: bool = false, snorkel: bool = false, bumper: bool = false
+    /// The tank's: colours of its hull, of turret or lid and of the wheels; "turret" or "lid".
+    hull: u32 = 0x8f8c86, cover: u32 = 0x8f8c86, wheels: u32 = 0x55585c, top: str = "turret"
+}
+struct Kit {
+    b: Look, mix: u64, paint: Mat, roof: Mat, inner: Mat, glass: Mat, lens: Mat, rim: Option<Mat>, wrap: Mat, word: Mat, letters: Mat
+    trim: Mat, black: Mat, print: Mat, plastic: Mat, dark: Mat, steel: Mat, silver: Mat, brass: Mat, purple: Mat, heavy: Mat, red: Mat, yellow: Mat, wire_black: Mat, orange: Mat, white: Mat, cloth: Mat, tan: Mat, amber: Mat, tail: Mat, rubber: Mat, lug: Mat
+}
+fn painted(b: Look, color: u32, satin: f64, printed: bool) -> Coat {
+    if b.finish == "gloss" { Coat { color: light(color), rough: 0.32, varnish: 1.0, varnish_rough: 0.05, printed: printed } }
+    else { Coat { color: light(color), rough: if b.finish == "worn" { 0.62 } else { satin }, worn: b.finish == "worn", printed: printed } }
+}
+fn Kit.new(mut m: Model, b: Look, printed: bool = false) -> Kit {
+    let paint = m.coat(painted(b, b.paint, 0.42, printed))
+    let roof = m.coat(painted(b, b.roof, 0.35, printed))
+    let mixed = m.coats.len()
+    m.coat(Coat { color: ONES, metal: 1.0, painted: true, mixed: true })
+    let glass = m.coat(Coat { color: light(0x1a2022), rough: 0.08, opacity: 0.38, clear: true })
+    m.lens = m.coats.len().to_i64()
+    let lens = m.coat(Coat { color: light(0xf4f3ea), rough: 0.08, metal: 0.1, shine: light(0xffd9a0), glow: 0.0 })
+    let rim: Option<Mat> = match b.rims { "heat" => .None, "silver" => .Some(plain(0xc3c7cb, 0.26, 0.9)), "gold" => .Some(plain(0xb58a35, 0.3, 0.9)), "white" => .Some(plain(0xe9e6dd, 0.4)), "yellow" => .Some(plain(0xd08f1f, 0.55)), _ => .Some(plain(0x17181a, 0.38, 0.4)) }
+    Kit {
+        b: b.clone(), mix: mixed, paint, roof, inner: plain(dimmed(b.paint), 0.7), glass, lens, rim, wrap: paint, word: paint, letters: paint
+        trim: plain(b.trim, 0.5), black: plain(0x17181a, 0.5), print: plain(0x1c1b1a, 0.9), plastic: plain(0x26231f, 0.75), dark: plain(0x0c0c0d, 0.95)
+        steel: plain(0xc9c9c6, 0.22, 0.95), silver: plain(0xa9b0b8, 0.35, 0.75), brass: plain(0xa98b47, 0.4, 0.8), purple: plain(0x5b2a9a, 0.3, 0.6), heavy: plain(0xc79b45, 0.28, 0.95)
+        red: plain(0xc2211b, 0.45), yellow: plain(0xf0b400, 0.45), wire_black: plain(0x101010, 0.5), orange: plain(0xd8691c, 0.5), white: plain(0xe6e4dd, 0.55), cloth: plain(0x3a3a38, 0.95), tan: plain(0x8a7452, 0.95), amber: plain(0xe07a12, 0.25), tail: plain(0xa80f12, 0.2)
+        rubber: plain(0x4b443a, 0.96), lug: plain(0x3b372f, 0.94)
+    }
+}

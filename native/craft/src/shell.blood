@@ -1,0 +1,144 @@
+/// Pieces of the bodies: panes in their frames, wings, hood and tub, the battery.
+namespace craft
+
+/// An outline made bigger by d all round.
+fn grown(pts: [[f64; 2]], d: f64) -> Vec<[f64; 2]> {
+    let m = pts.len()
+    let area: f64 = 0.0
+    for i in 0..m {
+        let (q, n) = (pts[i], pts[(i + 1) % m])
+        area += q[0] * n[1] - n[0] * q[1]
+    }
+    let a: f64 = if area > 0.0 { 1.0 } else { -1.0 }
+    let o = Vec.new<[f64; 2]>()
+    for i in 0..m {
+        let (q, l, n) = (pts[i], pts[(i + m - 1) % m], pts[(i + 1) % m])
+        let (ux, uy, vx, vy) = (q[0] - l[0], q[1] - l[1], n[0] - q[0], n[1] - q[1])
+        let (lu, lv) = (hypot(ux, uy), hypot(vx, vy))
+        if lu == 0.0 { lu = 1.0 }
+        if lv == 0.0 { lv = 1.0 }
+        let (x, y) = (uy / lu + vy / lv, -ux / lu - vx / lv)
+        let h = hypot(x, y)
+        if h == 0.0 { h = 1.0 }
+        let k = d / max(0.5, h / 2.0)
+        o.push([q[0] + a * (x / h) * k, q[1] + a * (y / h) * k])
+    }
+    o
+}
+struct Rubber { w: f64 = 0.8 }
+/// Glass in a rubber frame. at(u, v) puts the outline on the body.
+fn pane(mut p: Part, k: Kit, outline: [[f64; 2]], at: (f64, f64) -> [f64; 3], how: Rubber = Rubber {}) {
+    p.add(plate(outline, [], at, 0.3), k.glass)
+    p.add(plate(grown(outline, how.w), [grown(outline, -0.35)], at, 0.7), k.black)
+}
+/// A dark seam.
+fn line(mut p: Part, k: Kit, pts: [[f64; 3]]) { for i in 0..pts.len() - 1 { p.rod(pts[i], pts[i + 1], 0.32, k.dark, 0.32, 5) } }
+/// A wall of cloth with soft folds.
+fn curtain(mut p: Part, mat: Mat, at: (f64, f64, f64) -> [f64; 3], w: f64, h: f64) { p.add(sheet(24, 1, { i, j => at(i / 24.0 * w, j * h, sin(i / 24.0 * w * 1.5) * 0.7) }, t: 0.3), mat) }
+fn joined(a: [f64], b: [f64]) -> Vec<f64> {
+    let o = [v for v in a]
+    for v in b { o.push(v) }
+    o
+}
+fn joined2(a: [[f64; 2]], b: [[f64; 2]]) -> Vec<[f64; 2]> {
+    let o = [v for v in a]
+    for v in b { o.push(v) }
+    o
+}
+/// Part of a flattened circle, in m pieces.
+fn arc(r: f64, y: f64, a: f64, b: f64, m: f64) -> Vec<[f64; 2]> { [[cos(mix(a, b, i / m)) * r, y + sin(mix(a, b, i / m)) * r * 0.62] for i in steps(m.to_u64() + 1)] }
+/// A flat bar from a to b.
+fn along_bar(mut p: Part, what: Mat, a: [f64; 3], b: [f64; 3]) {
+    let d = less(b, a)
+    let l = long(d)
+    p.put(box_geo(l + 1.6, 5.0, 3.6), what, mat([d[0] / l, 0.0, 0.0, d[1] / l, 1.0, 0.0, d[2] / l, 0.0, 1.0], [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0]))
+}
+
+/// The battery in its printed wrap.
+fn battery(mut p: Part, k: Kit, x: f64, y: f64, z: f64, turn: f64 = 0.0) {
+    let m = turn_y(turn).with_place(x, y, z)
+    let top = plane(20.0, 58.0).by(turn_x(-PI / 2.0)).by(moved(0.0, 8.52, 0.0))
+    top.uv = [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0]
+    p.put(top, k.wrap, m)
+    p.put(box_geo(20.0, 17.0, 57.6), k.silver, m)
+    for e in SIDES { p.put(box_geo(19.8, 16.8, 0.4).by(moved(0.0, 0.0, e * 28.9)), k.wire_black, m) }
+}
+/// A part of the buggy's design, `x` -1: turned over for the other side.
+fn Goods.side_part(g: Goods, name: str, x: f64 = 1.0) -> Geo {
+    let q = g.mesh(name)
+    for i in 0..q.p.len() / 3 {
+        q.p[i * 3] = q.p[i * 3] * x.to_f32()
+        q.p[i * 3 + 1] = (q.p[i * 3 + 1].to_f64() + 43.0).to_f32()
+    }
+    if x < 0.0 { for i in 0..q.idx.len() / 3 {
+         let a = q.idx[i * 3]
+         q.idx[i * 3] = q.idx[i * 3 + 1]
+         q.idx[i * 3 + 1] = a
+     } }
+    creased(q.p, q.idx)
+}
+
+// ---- Scout and crew: a narrow hood between separate wings, and a tub
+fn tub_side(half: f64, y: f64) -> f64 { half - max(0.0, 58.0 - y) * 0.06 - max(0.0, y - 70.0) * 0.05 }
+fn hood_and_tub(mut p: Part, k: Kit, c: Cut, z0: f64, cowl: f64, tub_end: f64, hood_half: f64 -> f64, hood_top: f64 -> f64, hood_low: f64, half: f64, sill: f64, belt: f64) {
+    p.all(skin(cuts(z0, cowl, [], 3.0), { z =>
+        let (w, y) = (hood_half(z), hood_top(z))
+        [[w - 0.6, hood_low, 0.0], [w, y - 9.0, 0.0], [w - 0.4, y - 3.4, 4.0], [w - 5.0, y - 0.4, 4.0], [0.0, y + 0.7, 0.0]]
+    }, [], across: true, core: [0.0, 40.0, OPEN]), k.paint)
+    p.all(skin(cuts(cowl + 0.4, tub_end, c.arches, 4.0), { z => [[tub_side(half, sill), sill, 0.0], [tub_side(half, 58.0), 58.0, 0.0], [tub_side(half, 70.0), 70.0, 0.0], [tub_side(half, belt), belt, 2.6], [half - 5.0, belt + 0.6, 0.0]] }, c.arches), k.paint)
+    p.add(plate([[-half + 0.8, sill + 6.0 + c.trim * 2.4], [half - 0.8, sill + 6.0 + c.trim * 2.4], [half - 1.4, belt], [-half + 1.4, belt]], [], { x, y => [x, y, cowl + 1.0] }, 1.0), k.paint)
+}
+/// A wing standing out over a front wheel: path of its top [z, y], from x0 to x1, with the outer edge turned down.
+fn wing(mut p: Part, mat: Mat, s: f64, path: [[f64; 2]], x0: f64, x1: f64, down: f64 = 4.0) {
+    let w = rounded(path, 5.0, 4)
+    let last = w.len().to_f64() - 1.0
+    p.add(sheet(w.len() - 1, 5, { i, j =>
+        let e = min(1.0, 0.1 + 0.3 * min(i, last - i))
+        let q: [[f64; 2]; 6] = [[x0, 0.0], [mix(x0, x1, 0.5), 0.4], [x1 - 2.2, 0.2], [x1 - 0.6, -0.6], [x1, -min(2.0, down * e)], [x1 + 0.2, -down * e]]
+        let (at, edge) = (w[i.to_u64()], q[j.to_u64()])
+        [s * edge[0], at[1] + edge[1], at[0]]
+    }, t: 1.0, core: [0.0, 30.0, OPEN]), mat)
+}
+
+// ---- The pickup's own
+/// A wing: flat on top over the front wheel, falling back to the sill. g: how far to draw back from bigger tyres.
+fn front_wing(mut p: Part, mat: Mat, s: f64, g: f64) {
+    let line: [[f64; 2]; 10] = [[-84.0, 66.5], [-80.0, 70.5], [-55.0, 70.0], [-46.0 + g * 0.7, 65.0 + g * 0.5], [-33.0, 47.0 + g * 3.0], [-31.0, 44.0 + g * 3.0], [-34.0 + g * 0.3, 44.0 + g * 3.0], [-49.0 + g * 0.8, 62.0 + g * 0.7], [-57.0, 67.0], [-79.0, 67.4]]
+    let q = extrude([[a[0], a[1] + g * 0.9] for a in line], depth: 10.0, size: 0.6, thick: 0.6, layers: 2)
+    for i in 0..q.count() {
+        let a = at3(q.p, i)
+        let wide = if a[0] < -76.0 { max(0.35, (a[0] + 88.0) / 12.0) } else if a[0] > -44.0 { max(0.42, 1.0 - (a[0] + 44.0) / 20.0) } else { 1.0 }
+        put3(mut q.p, i, [s * (28.5 + a[2] * wide), a[1], a[0]])
+    }
+    if s > 0.0 { q = flip(q) }
+    p.add(soften(q), mat)
+}
+/// An outline pushed out by d, with sharp edges.
+fn slab(line: [[f64; 2]], d: f64) -> Geo { extrude(line, depth: d) }
+/// A bar with round ends.
+fn pill(w: f64, h: f64) -> Geo {
+    let (r, line) = (h / 2.0, Vec.new<[f64; 2]>())
+    line.push([-w / 2.0 + r, -r])
+    line.push([w / 2.0 - r, -r])
+    for i in steps(25) {
+        let a = -PI / 2.0 + i / 24.0 * PI
+        line.push([w / 2.0 - r + r * cos(a), r * sin(a)])
+    }
+    line.push([-w / 2.0 + r, r])
+    for i in steps(25) {
+        let a = PI / 2.0 + i / 24.0 * (PI * 1.5 - PI / 2.0)
+        line.push([-w / 2.0 + r + r * cos(a), r * sin(a)])
+    }
+    extrude(line, depth: 1.2, size: 0.5, thick: 0.5, layers: 2)
+}
+/// Flat glass at the side, from an outline [z, y].
+fn window_pane(line: [[f64; 2]], d: f64) -> Geo { slab([[-q[0], q[1]] for q in line], d).by(turn_y(PI / 2.0)) }
+/// The side of the bed, with the opening over the wheel.
+fn bed_panel(s: f64, lift: f64) -> Geo {
+    let g = window_pane([[19.0, 47.0], [40.0 - lift, 47.0], [54.0 - lift, 57.0 + lift * 0.4], [91.0, 57.0 + lift * 0.4], [91.0, 69.0], [19.0, 69.0]], 1.0)
+    for i in 0..g.count() {
+        let q = at3(g.p, i)
+        g.p[i * 3] = (s * (pickup_wide(q[2]) - 0.8) + q[0] * 0.6).to_f32()
+    }
+    g
+}

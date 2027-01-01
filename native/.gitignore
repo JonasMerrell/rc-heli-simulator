@@ -1,0 +1,5 @@
+build/
+target/
+.blood/
+# made by tools/stubs.sh
+desktop/lib/

@@ -1,0 +1,77 @@
+/// What Android does in its own way: names into addresses (there is no /etc/resolv.conf, so the system itself has to be
+/// asked) and the certificates it trusts.
+namespace wire
+
+pub shareable extern service Names {
+    fn ask(@ptr host: [u8], service: u64, @ptr wish: [u32], @ptr mut first: [u64]) -> i32 = "getaddrinfo";
+    fn done(first: u64) = "freeaddrinfo";
+    fn write(address: u64, size: u32, @ptr mut host: [u8], most: u32, service: u64, n: u32, flags: i32) -> i32 = "getnameinfo";
+    fn copy(@ptr mut to: [u64], from: u64, n: u64) -> u64 = "memcpy";
+    // Blood 0.0.25 can't list a folder on Android.
+    fn open_folder(@ptr path: [u8]) -> u64 = "opendir";
+    fn next_file(folder: u64) -> u64 = "readdir";
+    fn close_folder(folder: u64) -> i32 = "closedir";
+    fn length(from: u64) -> u64 = "strlen";
+    fn letters(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
+}
+pub layer PhoneLookup: http.HostLookup needs { Names } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let out = Vec.new<str>()
+        let name = std.bytes.of_str(host)
+        name.push(0)
+        let first: [u64; 1] = [0]
+        // Any kind of address, for a connection (SOCK_STREAM).
+        if Names.ask(name, 0, [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0], mut first) == 0 {
+            let at = first[0]
+            while at != 0 && out.len() < 16 {
+                // As Android's struct addrinfo has it: four numbers, the size of the address, a name, the address, the next one.
+                let a: [u64; 6] = [0; 6]
+                let _ = Names.copy(mut a, at, 48)
+                let t: [u8; 64] = [0; 64]
+                if Names.write(a[4], (a[2] & 0xFFFFFFFF).to_u32(), mut t, 64, 0, 0, 2) == 0 {
+                    let n: u64 = 0
+                    while n < 64 && t[n] != 0 { n += 1 }
+                    let s = std.text.from_utf8_lossy(t[0..n])
+                    if !out.contains(s) { out.push(s) }
+                }
+                at = a[5]
+            }
+            Names.done(first[0])
+        }
+        if out.len() == 0 { fail http.FetchError.NoAddress { host: host.clone() } }
+        out
+    }
+}
+/// The certificates Android trusts, one file for each. If the newer folder is there but can't be read, that is an error:
+/// the older one may still trust what Android no longer does.
+pub layer PhoneRoots: std.sys.TlsRoots needs { Names, std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let (new, old) = ("/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts")
+        let dir = if std.sys.Fs.exists(new)? { new } else { old }
+        let path = std.bytes.of_str(dir)
+        path.push(0)
+        let names = Vec.new<str>()
+        let folder = Names.open_folder(path)
+        if folder != 0 {
+            loop {
+                // The name of a file stands 19 bytes into Android's struct dirent.
+                let at = Names.next_file(folder)
+                if at == 0 { break }
+                let n = Names.length(at + 19)
+                let b = Vec.filled<u8>(n, 0)
+                if n > 0 { let _ = Names.letters(mut b, at + 19, n) }
+                let name = std.text.from_utf8_lossy(b)
+                if !name.starts_with(".") { names.push(name) }
+            }
+            let _ = Names.close_folder(folder)
+        }
+        let all = std.bytes.Bytes.new()
+        for name in names {
+            std.sys.Fs.read_into("$dir/$name", mut all)?
+            all.push_byte(10)
+        }
+        .Pem { bytes: all }
+    }
+}
+/// What `main` provides on Android instead of `Live`, after `std.sys.Host`.
+pub layer Phone = { Names, std.sys.Threads.Live, PhoneLookup, PhoneRoots }

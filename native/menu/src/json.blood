@@ -1,0 +1,179 @@
+/// JSON as a browser reads and writes it, so that what is kept stays the same letter for letter: keys keep their order,
+/// numbers and text are written the way JSON.stringify writes them.
+namespace menu
+
+@derive(Copy, Eq) pub enum Kind { Null, Yes, No, Num, Text, List, Obj }
+/// One value; a list keeps its items in `vals`, an object its keys beside them.
+pub struct Json { kind: Kind = Kind.Null, num: f64 = 0.0, s: str = "", keys: Vec<str> = [], vals: Vec<Json> = [] }
+
+@derive(Show)
+pub struct NotJson { at: u64 }
+
+struct Reader { at: u64, deep: u64 = 0 }
+
+pub fn Json.empty() -> Json { Json { kind: .Obj } }
+pub fn Json.of(s: str) -> Json { Json { kind: .Text, s: s.clone() } }
+pub fn Json.of_num(v: f64) -> Json { Json { kind: .Num, num: v } }
+pub fn Json.parse(s: str) -> Json fails { NotJson } {
+    let r = Reader { at: 0 }
+    let v = r.value(s)?
+    r.space(s)
+    if r.at < s.len() { fail NotJson { at: r.at } }
+    v
+}
+/// What was kept, or an empty object when there is nothing or it is damaged.
+pub fn Json.kept(s: str) -> Json {
+    let v = Json.parse(s) catch { _ => Json.empty() }
+    if v.kind == .Obj { return v }
+    Json.empty()
+}
+fn Reader.space(mut r: Reader, s: str) { while r.at < s.len() && (s.byte(r.at) == 32 || s.byte(r.at) == 10 || s.byte(r.at) == 13 || s.byte(r.at) == 9) { r.at += 1 } }
+fn Reader.next(r: Reader, s: str) -> u8 { if r.at < s.len() { s.byte(r.at) } else { 0 } }
+fn Reader.word(mut r: Reader, s: str, w: str) fails { NotJson } {
+    if !view_from(s, r.at).starts_with(w) { fail NotJson { at: r.at } }
+    r.at += w.len()
+}
+fn view_from(s: str, at: u64) -> view str { s[at..s.len()] }
+fn Reader.value(mut r: Reader, s: str) -> Json fails { NotJson } {
+    r.space(s)
+    r.deep += 1
+    if r.deep > 60 { fail NotJson { at: r.at } }
+    let c = r.next(s)
+    let got = if c == 123 {
+        r.at += 1
+        let keys: Vec<str> = []
+        let vals: Vec<Json> = []
+        r.space(s)
+        if r.next(s) == 125 { r.at += 1 } else {
+            while true {
+                r.space(s)
+                let k = r.text(s)?
+                r.space(s)
+                r.word(s, ":")?
+                let v = r.value(s)?
+                match index_of(keys, k) { .Some(i) => { vals[i] = move v }, .None => { keys.push(move k); vals.push(move v) } }
+                r.space(s)
+                if r.next(s) == 44 { r.at += 1 } else { r.word(s, "}")?; break }
+            }
+        }
+        Json { kind: .Obj, keys: move keys, vals: move vals }
+    } else if c == 91 {
+        r.at += 1
+        let items: Vec<Json> = []
+        r.space(s)
+        if r.next(s) == 93 { r.at += 1 } else {
+            while true {
+                items.push(r.value(s)?)
+                r.space(s)
+                if r.next(s) == 44 { r.at += 1 } else { r.word(s, "]")?; break }
+            }
+        }
+        Json { kind: .List, vals: move items }
+    } else if c == 34 { Json { kind: .Text, s: r.text(s)? } }
+    else if c == 116 { r.word(s, "true")?; Json { kind: .Yes } }
+    else if c == 102 { r.word(s, "false")?; Json { kind: .No } }
+    else if c == 110 { r.word(s, "null")?; Json {} }
+    else {
+        let from = r.at
+        while r.at < s.len() && (s.byte(r.at) == 45 || s.byte(r.at) == 43 || s.byte(r.at) == 46 || s.byte(r.at) == 69 || s.byte(r.at) == 101 || (s.byte(r.at) >= 48 && s.byte(r.at) <= 57)) { r.at += 1 }
+        let v = std.num.parse_f64(s[from..r.at]) catch { _ => fail NotJson { at: from } }
+        Json.of_num(v)
+    }
+    r.deep -= 1
+    got
+}
+fn hex(s: str, at: u64) -> u32 fails { NotJson } {
+    let v: u32 = 0
+    if at + 4 > s.len() { fail NotJson { at } }
+    for i in at..at + 4 {
+        let c = s.byte(i).to_u32()
+        let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { fail NotJson { at: i } }
+        v = v * 16 + d
+    }
+    v
+}
+fn Reader.text(mut r: Reader, s: str) -> str fails { NotJson } {
+    r.word(s, "\"")?
+    let out: Vec<u8> = []
+    while true {
+        if r.at >= s.len() { fail NotJson { at: r.at } }
+        let c = s.byte(r.at)
+        r.at += 1
+        if c == 34 { break }
+        if c != 92 { out.push(c); continue }
+        let e = r.next(s)
+        r.at += 1
+        if e == 110 { out.push(10) } else if e == 116 { out.push(9) } else if e == 114 { out.push(13) } else if e == 98 { out.push(8) } else if e == 102 { out.push(12) }
+        else if e == 117 {
+            let v = hex(s, r.at)?
+            r.at += 4
+            if v >= 0xD800 && v < 0xDC00 && r.at + 6 <= s.len() && s.byte(r.at) == 92 { v = 0x10000 + (v - 0xD800) * 1024 + (hex(s, r.at + 2)? & 1023); r.at += 6 }
+            let _ = out.push_scalar(v)
+        } else { out.push(e) }
+    }
+    out.into_str() catch { _ => fail NotJson { at: r.at } }
+}
+fn index_of(keys: Vec<str>, k: str) -> Option<u64> { for i in 0..keys.len() { if keys[i] == k { return .Some(i) } }; .None }
+
+/// A number the way JavaScript writes it.
+pub fn num_text(v: f64) -> str {
+    if v == 0.0 { return "0" }
+    if std.f64.abs(v) < 9.0e15 && std.f64.floor(v) == v { return "${v.to_i64()}" }
+    let t = "$v"
+    if t.ends_with(".0") { t = t[0..t.len() - 2].clone() }
+    let at = t.find("e-") catch { _ => return t }
+    let e = std.num.parse_u64(t[at + 2..t.len()]) ?? 0
+    if e > 6 { return t }
+    // 1.5e-5 becomes 0.000015.
+    let out = if v < 0.0 { "-0." } else { "0." }
+    for _i in 1..e { out.push("0") }
+    for i in 0..at { let c = t.byte(i); if c >= 48 && c <= 57 { out.push(t[i..i + 1]) } }
+    out
+}
+fn write_text(mut out: str, s: str) {
+    out.push("\"")
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != 34 && c != 92 && c >= 32 { continue }
+        out.push(s[from..i])
+        from = i + 1
+        if c == 34 { out.push("\\\"") } else if c == 92 { out.push("\\\\") } else if c == 10 { out.push("\\n") } else if c == 13 { out.push("\\r") } else if c == 9 { out.push("\\t") } else if c == 8 { out.push("\\b") } else if c == 12 { out.push("\\f") }
+        else { let d = "0123456789abcdef"; let (h, l) = ((c / 16).to_u64(), (c % 16).to_u64()); out.push("\\u00"); out.push(d[h..h + 1]); out.push(d[l..l + 1]) }
+    }
+    out.push(s[from..s.len()])
+    out.push("\"")
+}
+fn Json.write(j: Json, mut out: str) {
+    match j.kind {
+        .Null => out.push("null"), .Yes => out.push("true"), .No => out.push("false"),
+        .Num => out.push(num_text(j.num)), .Text => write_text(mut out, j.s),
+        .List => { out.push("["); for i in 0..j.vals.len() { if i > 0 { out.push(",") }; j.vals[i].write(mut out) }; out.push("]") },
+        .Obj => {
+            out.push("{")
+            for i in 0..j.keys.len() { if i > 0 { out.push(",") }; write_text(mut out, j.keys[i]); out.push(":"); j.vals[i].write(mut out) }
+            out.push("}")
+        }
+    }
+}
+pub fn Json.text(j: Json) -> str { let s = ""; j.write(mut s); s }
+
+pub fn Json.at(j: Json, key: str) -> Option<u64> { index_of(j.keys, key) }
+pub fn Json.has(j: Json, key: str) -> bool { j.at(key).is_some() }
+pub fn Json.str_or(j: Json, key: str, or: str) -> str {
+    let .Some(i) = j.at(key) else { return or.clone() }
+    match j.vals[i].kind { .Text => j.vals[i].s.clone(), .Num => num_text(j.vals[i].num), .Yes => "yes", .No => "no", _ => or.clone() }
+}
+pub fn Json.num_or(j: Json, key: str, or: f64) -> f64 {
+    let .Some(i) = j.at(key) else { return or }
+    match j.vals[i].kind { .Num => j.vals[i].num, .Text => std.num.parse_f64(j.vals[i].s) ?? or, _ => or }
+}
+/// Puts a value in, at its old place or at the end.
+pub fn Json.set(mut j: Json, key: str, move v: Json) {
+    match j.at(key) { .Some(i) => { j.vals[i] = move v }, .None => { j.keys.push(key.clone()); j.vals.push(move v) } }
+}
+pub fn Json.remove(mut j: Json, key: str) {
+    let .Some(i) = j.at(key) else { return }
+    let _ = j.keys.remove(i) catch { _ => return }
+    let _ = j.vals.remove(i) catch { _ => return }
+}

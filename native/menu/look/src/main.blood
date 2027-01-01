@@ -1,0 +1,226 @@
+/// Every screen of the menu as a picture, drawn by the processor from the same list a graphics card gets.
+///   look <folder with data.json and the cards> <out folder> [part of a scene's name]
+namespace look
+
+const XBOX: str = "Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e Product: 0b12)"
+const ODD: str = "Odd Stick (Vendor: 0001 Product: 0002)"
+const SONY: str = "DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 0ce6)"
+
+@derive(Show) struct Broken { what: str }
+struct Card { name: str, w: u64, h: u64, dots: Vec<u8> }
+
+/// The colour of a card around a spot, mixed over as much of it as one dot of the screen covers.
+fn Card.at(c: Card, u: f64, v: f64, du: f64, dv: f64) -> [f64; 4] {
+    let out: [f64; 4] = [0.0; 4]
+    let n: u64 = 4
+    for j in 0..n { for i in 0..n {
+        let x = (u + du * ((i.to_f64() + 0.5) / n.to_f64() - 0.5)) * c.w.to_f64() - 0.5
+        let y = (v + dv * ((j.to_f64() + 0.5) / n.to_f64() - 0.5)) * c.h.to_f64() - 0.5
+        let (x0, y0) = (std.f64.floor(x), std.f64.floor(y))
+        for k in 0..4u64 {
+            let (xi, yi) = (x0 + (k % 2).to_f64(), y0 + (k / 2).to_f64())
+            let part = (1.0 - std.f64.abs(x - xi)) * (1.0 - std.f64.abs(y - yi)) / (n * n).to_f64()
+            let at = (between(yi, c.h) * c.w + between(xi, c.w)) * 4
+            for q in 0..4u64 { out[q] += c.dots[at + q].to_f64() / 255.0 * part }
+        }
+    } }
+    out
+}
+fn between(v: f64, n: u64) -> u64 { std.f64.max(std.f64.min(v, n.to_f64() - 1.0), 0.0).to_u64() }
+
+/// The list in dots: red, green, blue and alpha, already multiplied, over the page's own dark brown.
+fn paint(list: menu.List, sheet: menu.Sheet, cards: Vec<Card>) -> Vec<u8> {
+    let (w, h) = (list.w.to_u64(), list.h.to_u64())
+    let out = Vec.filled<f32>(w * h * 3, 0.0)
+    let ground: [f32; 3] = [43.0 / 255.0, 42.0 / 255.0, 38.0 / 255.0]
+    for i in 0..w * h * 3 { out[i] = ground[i % 3] }
+    for r in list.runs {
+        let card: Option<u64> = .None
+        if r.tex is .Picture { name } { for i in 0..cards.len() { if cards[i].name == name { card = .Some(i) } } }
+        for t in 0..r.count / 3 {
+            let c: [[f64; 8]; 3] = [[0.0; 8]; 3]
+            for k in 0..3u64 { let at = list.marks[r.first + t * 3 + k].to_u64() * 8; for q in 0..8u64 { c[k][q] = list.verts[at + q].to_f64() } }
+            triangle(mut out, w, c, r.clip, sheet, cards, card)
+        }
+    }
+    let bytes = Vec.with_capacity<u8>(w * h * 4)
+    for i in 0..w * h { for k in 0..3u64 { bytes.push((std.f64.min(std.f64.max(out[i * 3 + k].to_f64(), 0.0), 1.0) * 255.0 + 0.5).to_u64().to_u8()) }; bytes.push(255) }
+    bytes
+}
+fn edge(a: [f64; 8], b: [f64; 8], x: f64, y: f64) -> f64 { (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]) }
+/// Is a dot right on this edge part of the triangle? Only of one of the two that share it.
+fn owns(a: [f64; 8], b: [f64; 8]) -> bool { let dy = b[1] - a[1]; dy < 0.0 || (dy == 0.0 && b[0] - a[0] > 0.0) }
+fn triangle(mut out: Vec<f32>, w: u64, c0: [[f64; 8]; 3], clip: [i64; 4], sheet: menu.Sheet, cards: Vec<Card>, card: Option<u64>) {
+    let c = c0
+    let area = edge(c[0], c[1], c[2][0], c[2][1])
+    if area == 0.0 { return }
+    if area < 0.0 { let t = c[1]; c[1] = c[2]; c[2] = t; area = -area }
+    let x0 = std.num.max(std.f64.floor(std.f64.min(std.f64.min(c[0][0], c[1][0]), c[2][0])).to_i64(), clip[0])
+    let y0 = std.num.max(std.f64.floor(std.f64.min(std.f64.min(c[0][1], c[1][1]), c[2][1])).to_i64(), clip[1])
+    let x1 = std.num.min(std.f64.ceil(std.f64.max(std.f64.max(c[0][0], c[1][0]), c[2][0])).to_i64(), clip[2])
+    let y1 = std.num.min(std.f64.ceil(std.f64.max(std.f64.max(c[0][1], c[1][1]), c[2][1])).to_i64(), clip[3])
+    let own: [bool; 3] = [owns(c[1], c[2]), owns(c[2], c[0]), owns(c[0], c[1])]
+    let side = menu.SHEET.to_f64()
+    // How much of the picture one dot covers; the cards are never turned.
+    let (du, dv) = (step_of(c, 4, 0), step_of(c, 5, 1))
+    for y in y0..y1 { for x in x0..x1 {
+        let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+        let e: [f64; 3] = [edge(c[1], c[2], px, py), edge(c[2], c[0], px, py), edge(c[0], c[1], px, py)]
+        if (e[0] < 0.0 || (e[0] == 0.0 && !own[0])) || (e[1] < 0.0 || (e[1] == 0.0 && !own[1])) || (e[2] < 0.0 || (e[2] == 0.0 && !own[2])) { continue }
+        let v: [f64; 8] = [0.0; 8]
+        for q in 2..8u64 { v[q] = (c[0][q] * e[0] + c[1][q] * e[1] + c[2][q] * e[2]) / area }
+        let at = (y.to_u64() * w + x.to_u64()) * 3
+        if card is .Some(i) {
+            let p = cards[i].at(v[2], v[3], du, dv)
+            for k in 0..3u64 { out[at + k] = (p[k] * v[4 + k] + out[at + k].to_f64() * (1.0 - p[3] * v[7])).to_f32() }
+        } else {
+            let d = sheet.dots[(v[3] * side).to_u64() * menu.SHEET + (v[2] * side).to_u64()].to_f64() / 255.0
+            for k in 0..3u64 { out[at + k] = (d * v[4 + k] + out[at + k].to_f64() * (1.0 - d * v[7])).to_f32() }
+        }
+    } }
+}
+fn step_of(c: [[f64; 8]; 3], q0: u64, axis: u64) -> f64 {
+    let q = q0 - 2
+    for i in 0..3u64 { for k in 0..3u64 { let d = c[k][axis] - c[i][axis]; if d > 1.0 { return std.f64.abs(c[k][q] - c[i][q]) / d } } }
+    0.0
+}
+
+// ---- The scenes ------------------------------------------------------------------------------------------------------------
+
+fn child(j: menu.Json, key: str) -> menu.Json { if j.at(key) is .Some(i) { j.vals[i].clone() } else { menu.Json.empty() } }
+fn maps_of(d: menu.Json) -> Vec<menu.MapCard> {
+    let out: Vec<menu.MapCard> = []
+    for m in child(d, "maps").vals { out.push(menu.MapCard { key: m.str_or("key", ""), title: m.str_or("title", ""), about: m.str_or("about", ""), picture: m.str_or("picture", ""), wide: m.num_or("wide", 3.0) }) }
+    out
+}
+fn garage_of(d: menu.Json, truck: str) -> menu.Garage {
+    let g = child(child(d, "garages"), truck)
+    let out = menu.Garage { standard: g.str_or("standard", "") }
+    for t in child(d, "trucks").vals { out.trucks.push(menu.TruckCard { key: t.str_or("key", ""), name: t.str_or("name", ""), about: t.str_or("about", "") }) }
+    for f in child(g, "facts").vals { out.facts.push(menu.Fact { label: f.str_or("label", ""), value: f.str_or("value", "") }) }
+    for q in child(g, "groups").vals {
+        let group = menu.Group { title: q.str_or("title", ""), parts: [] }
+        for p in child(q, "parts").vals {
+            let kind = p.str_or("kind", "")
+            let part = menu.Part { id: p.str_or("id", ""), label: p.str_or("label", ""), about: p.str_or("about", ""), kind: if kind == "swatches" { menu.PartKind.Swatches } else if kind == "check" { menu.PartKind.Check } else { menu.PartKind.List }, choices: [], chosen: p.str_or("chosen", "") }
+            for c in child(p, "choices").vals { part.choices.push(menu.Choice { id: c.str_or("id", ""), label: c.str_or("label", ""), colour: c.str_or("colour", ""), colour2: c.str_or("colour2", "") }) }
+            group.parts.push(move part)
+        }
+        out.groups.push(move group)
+    }
+    out
+}
+fn pad(id: str, standard: bool, axes: u64, buttons: u64) -> menu.Pad { menu.Pad { id: id.clone(), standard, axes: Vec.filled<f64>(axes, 0.0), buttons: Vec.filled<menu.Press>(buttons, menu.Press {}) } }
+/// Lets time go by with this controller plugged in.
+fn wait(mut m: menu.Menu, pads: [menu.Pad], ms: u64) { for _i in 0..ms / 16 + 1 { m.set_pads(pads); let _ = m.step(0.016); let _ = m.draw() } }
+fn press(mut m: menu.Menu, p: menu.Pad, button: u64) {
+    let down = p.clone()
+    down.buttons[button] = menu.Press { pressed: true, value: 1.0 }
+    wait(mut m, [down], 100)
+    wait(mut m, [p.clone()], 100)
+}
+/// Presses what these words stand on.
+fn tap(mut m: menu.Menu, words: str) {
+    // The browser's pictures press things that are scrolled out of sight, too.
+    if m.is_open() && (words == "Left stick up" || words == "Set all, one by one") { m.show(6, 110.0) } else { let _ = m.draw() }
+    let at: Option<menu.Box> = .None
+    for w in m.words_there() { if w.0 == words && at.is_none() { at = .Some(w.1) } }
+    let .Some(b) = at else { return }
+    let (x, y) = (b.x + b.w / 2.0, b.y + b.h / 2.0)
+    m.pointer(1, .Down, x, y, .Mouse)
+    m.pointer(1, .Up, x, y, .Mouse)
+    m.pointer(1, .Move, 900.0, 5.0, .Mouse)
+    if words == "Left stick up" || words == "Set all, one by one" { m.show(6, 0.0) }
+}
+const SCENES: [str; 54] = ["graphics", "graphics_mid", "graphics_end", "graphics_fps", "hud_fps", "hud_fps_more", "board", "board_signs", "hud_spin", "pad_graphics", "help_fps", "drive", "drive_end", "garage", "garage_mid", "garage_end", "tank", "setup", "setup_mid", "setup_more", "setup_end", "help", "help_end", "help_triggers", "help_radio", "own_none", "own_xbox", "own_xbox_mid", "own_odd", "own_hear", "own_change", "pad_drive", "pad_setup", "pad_garage", "players", "players_wait", "players_on", "radio_none", "radio_xbox", "radio_wizard", "loading", "hud", "hud_note", "hud_radio", "hud_plain", "hud_tags", "list", "typing", "hud_say", "list_map", "keys", "own_end", "ticked", "help_pad"]
+
+fn scene(name: str, coarse: bool, size: [f64; 3], d: menu.Json) -> menu.Menu {
+    let truck = if name == "tank" { "tank" } else { "pickup" }
+    let looks = if name == "help_triggers" { "\"pad\":\"triggers\"," } else if name == "help_radio" { "\"pad\":\"radio\"," } else if name == "hud_plain" { "\"buttons\":\"plain\"," } else if name == "ticked" { "\"flipX\":\"yes\"," } else if name.ends_with("_fps_more") || name.ends_with("s_fps") || name == "help_fps" || name == "hud_spin" { "\"gFps\":\"more\"," } else if name == "hud_fps" { "\"gFps\":\"yes\"," } else { "" }
+    let m = menu.Menu.new(menu.Kept { settings: "{$looks\"map\":\"rocks\",\"truck\":\"$truck\",\"volume\":0,\"lamps\":\"off\",\"detail\":\"low\",\"name\":\"Robin\"}" }, 0.5, coarse)
+    m.note_words()
+    m.set_maps(maps_of(d))
+    m.set_garage(garage_of(d, truck))
+    m.resize(size[0], size[1], size[2], menu.Insets {})
+    m.set_full(coarse, false)
+    m.load_map()
+    if name != "loading" { m.set_ready() }
+    m.set_ride(menu.Ride { volts: 8.4, cells: 2.0, rolled: if name == "hud_say" { 1.0 } else { 0.0 } }, "road")
+    let own = name.starts_with("own")
+    let end = 1.0e6
+    if name == "drive_end" { m.show(0, end) } else if name == "garage" { m.show(1, 0.0) } else if name == "garage_mid" { m.show(1, 620.0) } else if name == "garage_end" { m.show(1, end) } else if name == "tank" { m.show(1, 420.0) }
+    else if name == "setup" { m.show(3, 0.0) } else if name == "setup_mid" { m.show(3, 640.0) } else if name == "ticked" { m.show(3, 700.0) } else if name == "setup_more" { m.show(3, 1250.0) } else if name == "setup_end" { m.show(3, end) }
+    else if name.starts_with("help") || own { m.show(6, if name == "help_end" { end } else if name == "help_pad" { 150.0 } else { 0.0 }) } else if name.starts_with("players") || name == "typing" { m.show(2, 0.0) } else if name.starts_with("radio") { m.show(5, 0.0) }
+    else if name == "graphics_mid" { m.show(4, 420.0) } else if name == "graphics_end" { m.show(4, end) } else if name.starts_with("graphics") || name == "pad_graphics" { m.show(4, 0.0) } else if name.starts_with("board") { m.show(2, 0.0) }
+    else if name == "pad_setup" || name == "list" { m.show(3, 0.0) } else if name == "pad_garage" { m.show(1, 0.0) }
+    m.set_speed(menu.Speed { fps: 59.6, low: 48.2, ms: 5.23, triangles: 1240000, draws: 412, w: 1920, h: 1080 })
+    let x = pad(XBOX, true, 4, 17)
+    let odd = pad(ODD, false, 3, 8)
+    if name.starts_with("own_x") || name == "own_change" || name == "own_end" || name == "radio_xbox" || name == "pad_drive" || name == "pad_garage" || name == "hud_radio" { wait(mut m, [x.clone()], 300) }
+    if name == "own_odd" || name == "own_hear" { wait(mut m, [odd.clone()], 300) }
+    if own { tap(mut m, "Your own"); if name == "own_none" { wait(mut m, [], 200) } else if name == "own_odd" || name == "own_hear" { wait(mut m, [odd.clone()], 200) } else { wait(mut m, [x.clone()], 200) } }
+    if name == "own_xbox_mid" { let p = x.clone(); p.axes[1] = -1.0; p.axes[0] = 0.5; wait(mut m, [p.clone()], 200); m.show(6, 420.0) }
+    if name == "own_end" { m.show(6, 900.0) }
+    if name == "own_hear" { tap(mut m, "Set all, one by one"); wait(mut m, [odd.clone()], 200) }
+    if name == "own_change" { tap(mut m, "Left stick up"); wait(mut m, [x.clone()], 200) }
+    if name == "pad_drive" || name == "pad_garage" { press(mut m, x, 13) }
+    if name == "pad_setup" { let s = pad(SONY, true, 4, 17); wait(mut m, [s.clone()], 300); press(mut m, s, 13); press(mut m, s, 13) }
+    if name == "pad_graphics" { wait(mut m, [x.clone()], 300); press(mut m, x, 13); press(mut m, x, 13) }
+    if name.starts_with("board") { wait(mut m, [x.clone()], 300); press(mut m, x, 13); press(mut m, x, 0); press(mut m, x, 15); press(mut m, x, 0); if name == "board_signs" { for _i in 0..3u64 { press(mut m, x, 13) }; press(mut m, x, 0) } }
+    if name == "players_wait" { m.set_net(menu.Net { status: .Connecting, name: "Robin", room: "everyone" }) }
+    if name == "players_on" { m.set_net(menu.Net { status: .On, name: "Robin", room: "garden", players: [menu.Player { id: 1, name: "Alex", truck: "Camper van", map: "rocks" }, menu.Player { id: 2, name: "Someone Long Na", truck: "Mini tank", map: "winter" }, menu.Player { id: 4, name: "Kim", truck: "Rock buggy", map: "none" }] }) }
+    if name == "radio_wizard" { let s = pad(ODD, false, 4, 8); wait(mut m, [s.clone()], 300); tap(mut m, "Set up the sticks"); wait(mut m, [s.clone()], 100) }
+    if name == "list" { tap(mut m, "Low: slow and strong") }
+    if name == "typing" { tap(mut m, "Robin"); let _ = m.key("End", true, false, false, false); m.text(" the 2nd") }
+    if name == "keys" { for _i in 0..9u64 { let _ = m.key("Tab", true, false, false, false) } }
+    if name.starts_with("hud") {
+        if name == "hud_radio" { let p = x.clone(); p.axes[0] = 0.2; wait(mut m, [p.clone()], 200); tap(mut m, "Drive"); m.stand_by(); wait(mut m, [p.clone()], 100) } else { m.stand_by(); wait(mut m, [], 100) }
+        if name == "hud_spin" { m.note("The wheels are just spinning. Back up and try another line."); m.set_tags([menu.Tag { x: 80.0, y: 40.0, name: "Alex", more: "12 m", id: 1 }]) }
+        if name == "hud_note" { tap(mut m, "Low gear") }
+        if name == "hud_tags" { m.set_tags([menu.Tag { x: 300.0, y: 200.0, name: "Alex", more: "12 m", id: 1 }, menu.Tag { x: 200.0, y: 300.0, name: "Robin", id: 2, fade: 0.8 }]) }
+    }
+    let _ = m.take_acts()
+    m
+}
+
+fn card_of(b: Vec<u8>, name: str) -> Card fails { Broken } {
+    let dots: Vec<u8> = []
+    try { let h = image.decode_into(b, image.Caps { max_pixels: 67108864 }, mut dots)?; Card { name: name.clone(), w: h.w.to_u64(), h: h.h.to_u64(), dots } } catch { _ => fail Broken { what: "card" } }
+}
+fn ms(from: u64) -> f64 { (std.perf.now_ns() - from).to_f64() / 1000000.0 }
+
+fn work() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Broken, menu.NotJson } {
+    let a = std.os.args()
+    let only = if a.len() > 2 { a[2].clone() } else { "" }
+    let d = menu.Json.parse(std.sys.Fs.read_text("${a[0]}/data.json")?)?
+    let cards: Vec<Card> = []
+    for m in maps_of(d) { cards.push(card_of(std.sys.Fs.read("${a[0]}/${m.picture}.png")?, m.picture)?) }
+    let screens: [(str, [f64; 3], bool); 9] = [("t360", [360.0, 780.0, 3.0], true), ("w780", [780.0, 360.0, 3.0], true), ("w568", [568.0, 320.0, 2.0], true), ("t320", [320.0, 568.0, 2.0], true), ("n640", [640.0, 700.0, 1.0], false), ("d720", [1280.0, 720.0, 1.0], false), ("d1080", [1920.0, 1080.0, 1.0], false), ("tall", [390.0, 844.0, 3.0], true), ("wide", [844.0, 390.0, 3.0], true)]
+    for s in screens { for name in SCENES {
+        let full = "${s.0}_$name"
+        if !full.contains(only) { continue }
+        let t0 = std.perf.now_ns()
+        let m = scene(name, s.2, s.1, d)
+        let _ = m.draw()
+        let first = ms(t0)
+        // How long a frame takes in which everything is laid out anew.
+        let t1 = std.perf.now_ns()
+        for i in 0..50u64 { m.note_words(); let _ = m.draw() }
+        let each = ms(t1) / 50.0
+        let text = "["
+        for w in m.words_there() { let j = menu.Json.of(w.0); if text.len() > 1 { text.push(",\n") }; text.push("{\"text\":${j.text()},\"at\":[${w.1.x},${w.1.y},${w.1.w},${w.1.h}]}") }
+        for b in m.places() { text.push(",\n{\"box\":1,\"at\":[${b.x},${b.y},${b.w},${b.h}]}") }
+        text.push("]")
+        std.sys.Fs.write("${a[1]}/$full.json", std.bytes.of_str(text))?
+        let list = m.draw()
+        let (w, h, corners, runs) = (list.w, list.h, list.verts.len() / 8, list.runs.len())
+        let copy = menu.List { w, h, verts: list.verts.clone(), marks: list.marks.clone(), runs: list.runs.clone() }
+        let b = paint(copy, m.sheet(), cards)
+        let png = try { image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: b })? } catch { _ => fail Broken { what: "picture" } }
+        std.sys.Fs.write("${a[1]}/$full.png", png)?
+        std.sys.Stdio.eprintln("$full: ${std.text.fmt_f64_fixed(first, 1)} ms to come up, ${std.text.fmt_f64_fixed(each, 3)} ms a frame, $corners corners, $runs runs")
+    } }
+}
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try { work()? } catch { _ => std.sys.Stdio.eprintln("that didn't work: a file is missing or damaged") }
+}

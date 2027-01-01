@@ -1,0 +1,146 @@
+/// A keyboard on the screen for typing with a controller: names, rooms and the address of a server.
+namespace menu
+
+/// Which key is chosen, and which letters are on them: `upper` for one capital, `signs` for signs and foreign letters.
+@derive(Copy, Eq) struct Keys { row: u64 = 1, col: u64 = 0, upper: bool = false, signs: bool = false }
+@derive(Copy, Eq) enum Special { Shift, Signs, Space, Erase, Done }
+
+const LETTERS: [str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl:", "zxcvbnm.-/"]
+const CAPITALS: [str; 4] = ["1234567890", "QWERTYUIOP", "ASDFGHJKL:", "ZXCVBNM.-/"]
+const SIGNS: [str; 4] = ["!?@#&%+*=_", "()[]'\",;<>", "äöüßéèêáàç", "ñøåæíóúîôû"]
+const LAST: u64 = 4
+/// The keys of the last row and how many of the others each one is wide.
+const SPECIALS: [(Special, f64); 5] = [(Special.Shift, 1.5), (Special.Signs, 1.5), (Special.Space, 3.4), (Special.Erase, 1.8), (Special.Done, 1.8)]
+
+fn Keys.letter(k: Keys, row: u64, col: u64) -> str {
+    let line = if k.signs { SIGNS[row] } else if k.upper { CAPITALS[row] } else { LETTERS[row] }
+    let at: u64 = 0
+    for _i in 0..col { at = step_from(line, at, false) }
+    line[at..step_from(line, at, false)].clone()
+}
+fn Keys.special(k: Keys) -> Option<Special> { if k.row == LAST { .Some(SPECIALS[k.col].0) } else { .None } }
+fn Keys.words(k: Keys, s: Special) -> str { match s { .Shift => "Shift", .Signs => if k.signs { "abc" } else { "!?ü" }, .Space => "Space", .Erase => "Erase", .Done => "Done" } }
+/// Where a key begins and how wide it is, in tenths of the row.
+fn key_span(row: u64, col: u64) -> (f64, f64) {
+    if row < LAST { return (col.to_f64(), 1.0) }
+    let x: f64 = 0.0
+    for i in 0..col { x += SPECIALS[i].1 }
+    (x, SPECIALS[col].1)
+}
+fn Keys.move_on(mut k: Keys, dir: u64) {
+    let n: u64 = if k.row == LAST { 5 } else { 10 }
+    if dir == TO_LEFT { k.col = (k.col + n - 1) % n; return }
+    if dir == TO_RIGHT { k.col = (k.col + 1) % n; return }
+    let (x, w) = key_span(k.row, k.col)
+    let mid = x + w / 2.0
+    k.row = (k.row + if dir == DOWN { 1 } else { LAST }) % (LAST + 1)
+    let least: f64 = 99.0
+    for i in 0..(if k.row == LAST { 5u64 } else { 10 }) { let (a, b) = key_span(k.row, i); let d = std.f64.abs(a + b / 2.0 - mid); if d < least - 0.01 { least = d; k.col = i } }
+}
+
+fn Menu.open_board(mut m: Menu) {
+    let .Field { n } = m.focus else { return }
+    m.caret = m.typed.len()
+    m.mark = m.caret
+    m.board = .Some(Keys { upper: n == 0 && m.typed.len() == 0 })
+    m.act(Act.Click)
+    m.stale = true
+}
+/// Keeps what was typed and goes back to the page.
+fn Menu.close_board(mut m: Menu) {
+    let w = m.focus
+    m.board = .None
+    m.unfocus()
+    m.set_focus(w, true)
+    m.act(Act.Click)
+}
+fn Menu.press_key(mut m: Menu, what: Special) {
+    let .Some(k) = m.board else { return }
+    let .Field { n } = m.focus else { return }
+    m.stale = true
+    if what == .Done { m.close_board(); return }
+    m.act(Act.Click)
+    match what {
+        .Shift => { m.board = .Some(Keys { upper: !k.upper, signs: false, ..k }) },
+        .Signs => { m.board = .Some(Keys { signs: !k.signs, upper: false, ..k }) },
+        .Space => m.type_in(n, " "),
+        .Erase => { if m.caret == m.mark { m.mark = step_from(m.typed, m.caret, true) }; m.type_in(n, "") },
+        _ => {}
+    }
+}
+/// One frame of the keyboard; `push`: choose, back, previous and next tab went down; `strong`: where the stick or D-pad goes.
+fn Menu.board_step(mut m: Menu, push: [bool; 4], strong: Option<u64>, now: f64) {
+    let .Some(k) = m.board else { return }
+    let .Field { n } = m.focus else { m.board = .None; m.stale = true; return }
+    if m.find(m.focus).is_none() { m.board = .None; m.stale = true; return }
+    // The same buttons as elsewhere, but here they do other things.
+    let usual = std.mem.take(mut m.hints)
+    for h in usual {
+        if h.words == "Choose" { m.hints.push(Hint { icons: h.icons.clone(), words: "Type" }) } else if h.words == "Back" { m.hints.push(Hint { icons: h.icons.clone(), words: "Erase" }) }
+        else if h.words == "Tabs" { if h.icons.len() == 2 { m.hints.push(Hint { icons: [h.icons[0]], words: "Shift" }); m.hints.push(Hint { icons: [h.icons[1]], words: "Space" }) } }
+        else { m.hints.push(Hint { icons: h.icons.clone(), words: "Done" }) }
+    }
+    if push[0] {
+        if k.special() is .Some(s) { m.press_key(s) } else {
+            m.type_in(n, k.letter(k.row, k.col))
+            m.board = .Some(Keys { upper: false, ..k })
+            m.act(Act.Click)
+        }
+    } else if push[1] { m.press_key(if m.typed.len() > 0 { Special.Erase } else { Special.Done }) }
+    else if push[2] { m.press_key(.Shift) } else if push[3] { m.press_key(.Space) }
+    let dir: Option<u64> = if strong != m.way { m.way = strong; m.again = now + FIRST; strong } else if strong.is_some() && now > m.again { m.again = now + AGAIN; strong } else { .None }
+    if dir is .Some(d) && m.board is .Some(q) { let j = q; j.move_on(d); m.board = .Some(j); m.stale = true }
+}
+
+/// Lies over the lower part of the menu, with the words above it.
+fn Menu.draw_board(mut m: Menu) {
+    let .Some(k) = m.board else { return }
+    let .Field { n } = m.focus else { return }
+    let gap: f64 = 4.0
+    let hints = m.hints_height()
+    let rest = 14.0 + 34.0 + 10.0 + gap * 4.0 + 12.0 + hints + 12.0 + m.safe.bottom
+    let high = within((m.h * 0.8 - rest) / 5.0, 24.0, 40.0)
+    let whole = rest + high * 5.0
+    let y = m.h - whole
+    let w = m.panel_width()
+    m.paint.area(box_of(0.0, y, w, whole), ink(0x151b17))
+    m.paint.area(box_of(0.0, y, w, 1.0), white(0.22))
+    // The words, their end in sight.
+    let label = if n == 0 { "Your name" } else if n == 1 { "Room" } else { "Server" }
+    let base = m.base(17.0, 34.0)
+    y += 14.0
+    let lw = m.paint.text(label, m.cx, y + base, plain(17.0), ink(DIM)) + 12.0
+    let b = box_of(m.cx + lw, y, m.cw - lw, 34.0)
+    m.paint.round(b, 6.0, 0.0, ink(0x232a25), 0)
+    m.paint.round(b, 6.0, 1.0, white(0.22), 0)
+    m.paint.clip(b.grown(-2.0))
+    let text = m.typed.clone()
+    let tw = m.paint.wide(text, plain(17.0))
+    let x = b.x + 9.0 - std.f64.max(tw + 20.0 - b.w, 0.0)
+    let _ = m.paint.text(text, x, y + base, plain(17.0), ink(INK))
+    m.paint.area(box_of(x + tw + 1.0, y + 8.0, 1.5, 19.0), ink(GREEN))
+    m.paint.unclip()
+    y += 44.0
+    let one = (m.cw + gap) / 10.0
+    for row in 0..=LAST {
+        for col in 0..(if row == LAST { 5u64 } else { 10 }) {
+            let (from, span) = key_span(row, col)
+            let q = box_of(m.cx + from * one, y, span * one - gap, high)
+            let at = row == k.row && col == k.col
+            let special: Option<Special> = if row == LAST { .Some(SPECIALS[col].0) } else { .None }
+            let lit = (special == .Some(Special.Shift) && k.upper) || (special == .Some(Special.Signs) && k.signs)
+            m.paint.round(q, 6.0, 0.0, if at { ink(GREEN) } else { white(if row == LAST { 0.14 } else { 0.08 }) }, 0)
+            if lit && !at { m.paint.round(q, 6.0, 2.0, ink(GREEN), 0) }
+            let t = Type { size: if row == LAST { 15.0 } else { 18.0 }, bold: at }
+            let words = if special is .Some(s) { k.words(s) } else { k.letter(row, col) }
+            let ww = m.paint.wide(words, t)
+            let up = m.base(t.size, high)
+            let _ = m.paint.text(words, q.x + (q.w - ww) / 2.0, q.y + up, t, ink(if at { ON_GREEN } else { INK }))
+            if at { m.paint.round(q.grown(2.0), 8.0, 2.0, white(1.0), 0) }
+        }
+        y += high + gap
+    }
+    m.draw_hints(y + 8.0)
+}
+/// What the chosen key is called, for a screen reader.
+fn Menu.key_name(m: Menu) -> str { if m.board is .Some(k) { if k.special() is .Some(s) { k.words(s) } else { k.letter(k.row, k.col) } } else { "" } }
